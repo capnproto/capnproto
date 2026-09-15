@@ -535,14 +535,14 @@ private:
                  ArrayPtr<const byte> writeBuffer,
                  ArrayPtr<const ArrayPtr<const byte>> morePieces,
                  kj::OneOf<ArrayPtr<const int>, Array<Own<AsyncCapabilityStream>>> capBuffer = {})
-        : fulfiller(fulfiller), pipe(pipe), writeBuffer(writeBuffer), morePieces(morePieces),
-          capBuffer(kj::mv(capBuffer)) {
+        : fulfiller(fulfiller), pipe(pipe.addRefToThis()), writeBuffer(writeBuffer),
+          morePieces(morePieces), capBuffer(kj::mv(capBuffer)) {
       KJ_REQUIRE(pipe.state == kj::none);
       pipe.state = *this;
     }
 
     ~BlockedWrite() noexcept(false) {
-      pipe.endState(*this);
+      pipe->endState(*this);
     }
 
     Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
@@ -551,7 +551,7 @@ private:
           return done.result;
         }
         KJ_CASE_ONEOF(retry, Retry) {
-          return pipe.tryRead(retry.buffer, retry.minBytes, retry.maxBytes)
+          return pipe->tryRead(retry.buffer, retry.minBytes, retry.maxBytes)
               .then([n = retry.alreadyRead](size_t amount) { return amount + n; });
         }
       }
@@ -628,7 +628,7 @@ private:
           return ReadResult { done.result, capCount };
         }
         KJ_CASE_ONEOF(retry, Retry) {
-          return pipe.tryReadWithFds(
+          return pipe->tryReadWithFds(
               retry.buffer, retry.minBytes, retry.maxBytes, fdBuffer, maxFds)
               .then([byteCount = retry.alreadyRead, capCount](ReadResult result) {
             result.byteCount += byteCount;
@@ -674,7 +674,7 @@ private:
           return ReadResult { done.result, capCount };
         }
         KJ_CASE_ONEOF(retry, Retry) {
-          return pipe.tryReadWithStreams(
+          return pipe->tryReadWithStreams(
               retry.buffer, retry.minBytes, retry.maxBytes, streamBuffer, maxStreams)
               .then([byteCount = retry.alreadyRead, capCount](ReadResult result) {
             result.byteCount += byteCount;
@@ -722,13 +722,13 @@ private:
         return canceler.wrap(promise.then([this,&output,amount,actual]() -> Promise<uint64_t> {
           canceler.release();
           fulfiller.fulfill();
-          pipe.endState(*this);
+          pipe->endState(*this);
 
           if (actual == amount) {
             // Oh, we had exactly enough.
             return actual;
           } else {
-            return pipe.pumpTo(output, amount - actual)
+            return pipe->pumpTo(output, amount - actual)
                 .then([actual](uint64_t actual2) { return actual + actual2; });
           }
         }, teeExceptionPromise<uint64_t>(fulfiller, canceler)));
@@ -758,8 +758,8 @@ private:
     void abortRead() override {
       canceler.cancel("abortRead() was called");
       fulfiller.reject(KJ_EXCEPTION(DISCONNECTED, "read end of pipe was aborted"));
-      pipe.endState(*this);
-      pipe.abortRead();
+      pipe->endState(*this);
+      pipe->abortRead();
     }
 
     Promise<void> write(ArrayPtr<const byte> buffer) override {
@@ -799,7 +799,7 @@ private:
 
   private:
     PromiseFulfiller<void>& fulfiller;
-    AsyncPipe& pipe;
+    Rc<AsyncPipe> pipe;
     ArrayPtr<const byte> writeBuffer;
     ArrayPtr<const ArrayPtr<const byte>> morePieces;
     kj::OneOf<ArrayPtr<const int>, Array<Own<AsyncCapabilityStream>>> capBuffer;
@@ -823,7 +823,7 @@ private:
         if (morePieces.size() == 0) {
           // All done writing.
           fulfiller.fulfill();
-          pipe.endState(*this);
+          pipe->endState(*this);
 
           if (totalRead >= minBytes) {
             // Also all done reading.
@@ -856,13 +856,13 @@ private:
   public:
     BlockedPumpFrom(PromiseFulfiller<uint64_t>& fulfiller, AsyncPipe& pipe,
                     AsyncInputStream& input, uint64_t amount)
-        : fulfiller(fulfiller), pipe(pipe), input(input), amount(amount) {
+        : fulfiller(fulfiller), pipe(pipe.addRefToThis()), input(input), amount(amount) {
       KJ_REQUIRE(pipe.state == kj::none);
       pipe.state = *this;
     }
 
     ~BlockedPumpFrom() noexcept(false) {
-      pipe.endState(*this);
+      pipe->endState(*this);
     }
 
     Promise<size_t> tryRead(void* readBuffer, size_t minBytes, size_t maxBytes) override {
@@ -884,13 +884,13 @@ private:
         if (pumpedSoFar == amount || actual < min) {
           // Either we pumped all we wanted or we hit EOF.
           fulfiller.fulfill(kj::cp(pumpedSoFar));
-          pipe.endState(*this);
+          pipe->endState(*this);
         }
 
         if (actual >= minBytes) {
           return actual;
         } else {
-          return pipe.tryRead(reinterpret_cast<byte*>(readBuffer) + actual,
+          return pipe->tryRead(reinterpret_cast<byte*>(readBuffer) + actual,
                               minBytes - actual, maxBytes - actual)
               .then([actual](size_t actual2) { return actual + actual2; });
         }
@@ -943,8 +943,8 @@ private:
         if (pumpedSoFar == amount || actual < n) {
           // Either we pumped all we wanted or we hit EOF.
           fulfiller.fulfill(kj::cp(pumpedSoFar));
-          pipe.endState(*this);
-          return pipe.pumpTo(output, amount2 - actual)
+          pipe->endState(*this);
+          return pipe->pumpTo(output, amount2 - actual)
               .then([actual](uint64_t actual2) { return actual + actual2; });
         }
 
@@ -982,8 +982,8 @@ private:
         fulfiller.reject(KJ_EXCEPTION(DISCONNECTED, "read end of pipe was aborted"));
       }
 
-      pipe.endState(*this);
-      pipe.abortRead();
+      pipe->endState(*this);
+      pipe->abortRead();
     }
 
     Promise<void> write(ArrayPtr<const byte> buffer) override {
@@ -1023,7 +1023,7 @@ private:
 
   private:
     PromiseFulfiller<uint64_t>& fulfiller;
-    AsyncPipe& pipe;
+    Rc<AsyncPipe> pipe;
     AsyncInputStream& input;
     uint64_t amount;
     uint64_t pumpedSoFar = 0;
@@ -1043,14 +1043,14 @@ private:
         PromiseFulfiller<ReadResult>& fulfiller, AsyncPipe& pipe,
         ArrayPtr<byte> readBuffer, size_t minBytes,
         kj::OneOf<ArrayPtr<OwnFd>, ArrayPtr<Own<AsyncCapabilityStream>>> capBuffer = {})
-        : fulfiller(fulfiller), pipe(pipe), readBuffer(readBuffer), minBytes(minBytes),
-          capBuffer(capBuffer) {
+        : fulfiller(fulfiller), pipe(pipe.addRefToThis()), readBuffer(readBuffer),
+          minBytes(minBytes), capBuffer(capBuffer) {
       KJ_REQUIRE(pipe.state == kj::none);
       pipe.state = *this;
     }
 
     ~BlockedRead() noexcept(false) {
-      pipe.endState(*this);
+      pipe->endState(*this);
     }
 
     Promise<size_t> tryRead(void* readBuffer, size_t minBytes, size_t maxBytes) override {
@@ -1076,8 +1076,8 @@ private:
     void abortRead() override {
       canceler.cancel("abortRead() was called");
       fulfiller.reject(KJ_EXCEPTION(DISCONNECTED, "read end of pipe was aborted"));
-      pipe.endState(*this);
-      pipe.abortRead();
+      pipe->endState(*this);
+      pipe->abortRead();
     }
 
     Promise<void> write(ArrayPtr<const byte> buffer) override {
@@ -1089,7 +1089,7 @@ private:
         }
         KJ_CASE_ONEOF(retry, Retry) {
           KJ_ASSERT(retry.moreData == nullptr);
-          return pipe.write(retry.data);
+          return pipe->write(retry.data);
         }
       }
       KJ_UNREACHABLE;
@@ -1170,20 +1170,21 @@ private:
               return READY_NOW;
             } else {
               // Write remaining pieces.
-              return pipe.write(retry.moreData);
+              return pipe->write(retry.moreData);
             }
           } else {
             // Unfortunately we have to execute a separate write() for the remaining part of this
             // piece, because we can't modify the pieces array.
-            auto promise = pipe.write(retry.data);
+            auto promise = pipe->write(retry.data);
             if (retry.moreData.size() == 0) {
               // No more pieces so that's it.
               return kj::mv(promise);
             } else {
               // Also need to write the remaining pieces.
-              auto& pipeRef = pipe;
-              return promise.then([pieces=retry.moreData,&pipeRef]() {
-                return pipeRef.write(pieces);
+              auto pipeRef = pipe.addRef();
+              return promise.then(
+                  [pieces=retry.moreData,pipe=kj::mv(pipeRef)]() mutable {
+                return pipe->write(pieces);
               });
             }
           }
@@ -1235,7 +1236,7 @@ private:
           // TODO(cleanup): We use another writeWithFds() call here only because it accepts `data`
           //   and `moreData` directly. After the stream API refactor, we should be able to avoid
           //   this.
-          return pipe.writeWithFds(retry.data, retry.moreData, nullptr);
+          return pipe->writeWithFds(retry.data, retry.moreData, nullptr);
         }
       }
       KJ_UNREACHABLE;
@@ -1277,7 +1278,7 @@ private:
           // TODO(cleanup): We use another writeWithStreams() call here only because it accepts
           //   `data` and `moreData` directly. After the stream API refactor, we should be able to
           //   avoid this.
-          return pipe.writeWithStreams(retry.data, retry.moreData, nullptr);
+          return pipe->writeWithStreams(retry.data, retry.moreData, nullptr);
         }
       }
       KJ_UNREACHABLE;
@@ -1300,13 +1301,14 @@ private:
           // We've read enough to close out this read (readSoFar >= minBytes).
           canceler.release();
           fulfiller.fulfill(kj::cp(readSoFar));
-          pipe.endState(*this);
+          pipe->endState(*this);
 
           if (actual < amount) {
             // We didn't read as much data as the pump requested, but we did fulfill the read, so
             // we don't know whether we reached EOF on the input. We need to continue the pump,
             // replacing the BlockedRead state.
-            return input.pumpTo(pipe, amount - actual)
+            return input.pumpTo(*pipe, amount - actual)
+                .attach(pipe.addRef())
                 .then([actual](uint64_t actual2) -> uint64_t { return actual + actual2; });
           } else {
             // We pumped as much data as was requested, so we can return that now.
@@ -1325,8 +1327,8 @@ private:
     void shutdownWrite() override {
       canceler.cancel("shutdownWrite() was called");
       fulfiller.fulfill(kj::cp(readSoFar));
-      pipe.endState(*this);
-      pipe.shutdownWrite();
+      pipe->endState(*this);
+      pipe->shutdownWrite();
     }
 
     Promise<void> whenWriteDisconnected() override {
@@ -1335,7 +1337,7 @@ private:
 
   private:
     PromiseFulfiller<ReadResult>& fulfiller;
-    AsyncPipe& pipe;
+    Rc<AsyncPipe> pipe;
     ArrayPtr<byte> readBuffer;
     size_t minBytes;
     kj::OneOf<ArrayPtr<OwnFd>, ArrayPtr<Own<AsyncCapabilityStream>>> capBuffer;
@@ -1358,7 +1360,7 @@ private:
             if (readSoFar.byteCount >= minBytes) {
               // We've read enough to close out this read.
               fulfiller.fulfill(kj::cp(readSoFar));
-              pipe.endState(*this);
+              pipe->endState(*this);
             }
             return Done();
           }
@@ -1370,7 +1372,7 @@ private:
           auto n = readBuffer.size();
           readSoFar.byteCount += n;
           fulfiller.fulfill(kj::cp(readSoFar));
-          pipe.endState(*this);
+          pipe->endState(*this);
           readBuffer.copyFrom(data.first(n));
 
           data = data.slice(n, data.size());
@@ -1393,13 +1395,13 @@ private:
   public:
     BlockedPumpTo(PromiseFulfiller<uint64_t>& fulfiller, AsyncPipe& pipe,
                   AsyncOutputStream& output, uint64_t amount)
-        : fulfiller(fulfiller), pipe(pipe), output(output), amount(amount) {
+        : fulfiller(fulfiller), pipe(pipe.addRefToThis()), output(output), amount(amount) {
       KJ_REQUIRE(pipe.state == kj::none);
       pipe.state = *this;
     }
 
     ~BlockedPumpTo() noexcept(false) {
-      pipe.endState(*this);
+      pipe->endState(*this);
     }
 
     Promise<size_t> tryRead(void* readBuffer, size_t minBytes, size_t maxBytes) override {
@@ -1425,8 +1427,8 @@ private:
     void abortRead() override {
       canceler.cancel("abortRead() was called");
       fulfiller.reject(KJ_EXCEPTION(DISCONNECTED, "read end of pipe was aborted"));
-      pipe.endState(*this);
-      pipe.abortRead();
+      pipe->endState(*this);
+      pipe->abortRead();
     }
 
     Promise<void> write(ArrayPtr<const byte> writeBuffer) override {
@@ -1444,14 +1446,14 @@ private:
         if (pumpedSoFar == amount) {
           // Done with pump.
           fulfiller.fulfill(kj::cp(pumpedSoFar));
-          pipe.endState(*this);
+          pipe->endState(*this);
         }
 
         if (actual == writeBuffer.size()) {
           return kj::READY_NOW;
         } else {
           KJ_ASSERT(pumpedSoFar == amount);
-          return pipe.write(writeBuffer.slice(actual));
+          return pipe->write(writeBuffer.slice(actual));
         }
       }, teeExceptionPromise<void>(fulfiller, canceler)));
     }
@@ -1478,7 +1480,7 @@ private:
       if (pumpedSoFar == amount) {
         // Done with pump.
         fulfiller.fulfill(kj::cp(pumpedSoFar));
-        pipe.endState(*this);
+        pipe->endState(*this);
       }
       return true;
     }
@@ -1509,7 +1511,7 @@ private:
       if (pumpedSoFar == amount) {
         // Done with pump.
         fulfiller.fulfill(kj::cp(pumpedSoFar));
-        pipe.endState(*this);
+        pipe->endState(*this);
       }
       return true;
     }
@@ -1536,8 +1538,8 @@ private:
             promise = canceler.wrap(promise.then([this,partial2]() {
               canceler.release();
               fulfiller.fulfill(kj::cp(amount));
-              pipe.endState(*this);
-              return pipe.write(partial2);
+              pipe->endState(*this);
+              return pipe->write(partial2);
             }, teeExceptionPromise<void>(fulfiller, canceler)));
             ++i;
           } else {
@@ -1545,15 +1547,15 @@ private:
             promise = canceler.wrap(promise.then([this]() {
               canceler.release();
               fulfiller.fulfill(kj::cp(amount));
-              pipe.endState(*this);
+              pipe->endState(*this);
             }, teeExceptionVoid(fulfiller, canceler)));
           }
 
           auto remainder = pieces.slice(i, pieces.size());
           if (remainder.size() > 0) {
-            auto& pipeRef = pipe;
-            promise = promise.then([&pipeRef,remainder]() {
-              return pipeRef.write(remainder);
+            auto pipeRef = pipe.addRef();
+            promise = promise.then([pipe=kj::mv(pipeRef),remainder]() mutable {
+              return pipe->write(remainder);
             });
           }
 
@@ -1573,7 +1575,7 @@ private:
           // Done pumping.
           canceler.release();
           fulfiller.fulfill(kj::cp(amount));
-          pipe.endState(*this);
+          pipe->endState(*this);
         }
       }, teeExceptionVoid(fulfiller, canceler)));
     }
@@ -1625,7 +1627,7 @@ private:
           KJ_ASSERT(pumpedSoFar <= amount);
           if (pumpedSoFar == amount) {
             fulfiller.fulfill(kj::cp(amount));
-            pipe.endState(*this);
+            pipe->endState(*this);
           }
 
           KJ_ASSERT(actual <= amount2);
@@ -1638,7 +1640,7 @@ private:
           } else {
             // We received all the bytes that were requested but it didn't complete the pump.
             KJ_ASSERT(pumpedSoFar == amount);
-            return input.pumpTo(pipe, amount2 - actual);
+            return input.pumpTo(*pipe, amount2 - actual).attach(pipe.addRef());
           }
         }, teeExceptionPromise<uint64_t>(fulfiller, canceler)));
       });
@@ -1647,8 +1649,8 @@ private:
     void shutdownWrite() override {
       canceler.cancel("shutdownWrite() was called");
       fulfiller.fulfill(kj::cp(pumpedSoFar));
-      pipe.endState(*this);
-      pipe.shutdownWrite();
+      pipe->endState(*this);
+      pipe->shutdownWrite();
     }
 
     Promise<void> whenWriteDisconnected() override {
@@ -1657,7 +1659,7 @@ private:
 
   private:
     PromiseFulfiller<uint64_t>& fulfiller;
-    AsyncPipe& pipe;
+    Rc<AsyncPipe> pipe;
     AsyncOutputStream& output;
     uint64_t amount;
     size_t pumpedSoFar = 0;

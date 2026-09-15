@@ -2349,6 +2349,45 @@ KJ_TEST("Userland pipe pumpTo less than write amount") {
   writePromise.wait(ws);
 }
 
+KJ_TEST("Userland pipe write promise outlives both endpoints") {
+  auto pipe = newOneWayPipe();
+  auto write = pipe.out->write("a"_kjb);
+
+  pipe.in = nullptr;
+  pipe.out = nullptr;
+  write = nullptr;
+}
+
+KJ_TEST("Userland pipe read promise outlives both endpoints") {
+  auto pipe = newOneWayPipe();
+  byte buffer;
+  auto read = pipe.in->tryRead(&buffer, 1, 1);
+
+  pipe.in = nullptr;
+  pipe.out = nullptr;
+  read = nullptr;
+}
+
+KJ_TEST("Userland pipe pumpTo promise outlives both source endpoints") {
+  auto source = newOneWayPipe();
+  auto destination = newOneWayPipe();
+  auto pump = source.in->pumpTo(*destination.out, 1);
+
+  source.in = nullptr;
+  source.out = nullptr;
+  pump = nullptr;
+}
+
+KJ_TEST("Userland pipe pumpFrom promise outlives both destination endpoints") {
+  auto source = newOneWayPipe();
+  auto destination = newOneWayPipe();
+  auto pump = KJ_REQUIRE_NONNULL(destination.out->tryPumpFrom(*source.in, 1));
+
+  destination.in = nullptr;
+  destination.out = nullptr;
+  pump = nullptr;
+}
+
 KJ_TEST("Userland pipe pumpFrom EOF on abortRead()") {
   kj::EventLoop loop;
   WaitScope ws(loop);
