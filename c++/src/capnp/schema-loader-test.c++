@@ -455,6 +455,379 @@ KJ_TEST("SchemaLoader placeholders are assumed to have caps") {
   //   computed the hints.
 }
 
+
+// Hand-built nodes for the group-scope regression tests below. Each builder fills `message` and
+// returns its root, ready to pass to SchemaLoader::load().
+//
+// The ids are arbitrary, with the high bit set like compiler-generated ids. The tests assemble
+// these two shapes, where `g: group X` is a field whose type is the group node X:
+//
+//   single-level                        nested
+//
+//   kRootId: struct, 1 data word        kRootId: struct, 1 data word
+//     g: group kGroupId                   g: group kGroupId
+//                                       kGroupId: group, 1 data word
+//   kGroupId: leaf group, 3 data words    g: group kInnerId
+//     x: UInt64 at word 2               kInnerId: leaf group, 3 data words
+//                                         x: UInt64 at word 2
+//
+// A test passes each group its true scope, or kDecoyId (a struct with no fields) to misscope it.
+// A group shares the storage of the struct at the root of its chain, so Root is deliberately
+// declared smaller than the leaf, and the leaf's only field sits past Root's declared size:
+//
+//   data word:  |    0    |    1    |    2    |
+//   Root:       |declared |<--- must grow --->|
+//   leaf group: |         |         |    x    |
+//
+// The loader must grow Root to three words; if it doesn't, writing x through a builder of Root
+// writes past the end of Root's allocation.
+namespace {
+constexpr uint64_t kRootId = 0xa000000000000001ull;   // top-level struct: the allocation root
+constexpr uint64_t kGroupId = 0xa000000000000002ull;  // group directly inside Root
+constexpr uint64_t kInnerId = 0xa000000000000003ull;  // group nested inside kGroupId
+constexpr uint64_t kDecoyId = 0xa000000000000004ull;  // unrelated struct used as a false scope
+
+schema::Node::Struct::Builder initStructNode(
+    MallocMessageBuilder& message, uint64_t id, kj::StringPtr name, uint dataWordCount) {
+  auto node = message.initRoot<schema::Node>();
+  node.setId(id);
+  node.setDisplayName(name);
+  auto structNode = node.initStruct();
+  structNode.setDataWordCount(dataWordCount);
+  structNode.setPointerCount(0);
+  return structNode;
+}
+
+void markGroup(MallocMessageBuilder& message, uint64_t scopeId) {
+  auto node = message.getRoot<schema::Node>();
+  node.setScopeId(scopeId);
+  node.getStruct().setIsGroup(true);
+}
+
+void addGroupField(schema::Node::Struct::Builder structNode, uint64_t groupId) {
+  auto field = structNode.initFields(1)[0];
+  field.setName("g");
+  field.setCodeOrder(0);
+  field.initGroup().setTypeId(groupId);
+}
+
+schema::Node::Reader plainStruct(MallocMessageBuilder& message, uint64_t id, kj::StringPtr name) {
+  // A one-word struct with no fields.
+  initStructNode(message, id, name, 1);
+  return message.getRoot<schema::Node>().asReader();
+}
+
+schema::Node::Reader structWithGroup(
+    MallocMessageBuilder& message, uint64_t id, kj::StringPtr name, uint64_t groupId) {
+  // A one-word struct whose only field is a group of type `groupId`.
+  addGroupField(initStructNode(message, id, name, 1), groupId);
+  return message.getRoot<schema::Node>().asReader();
+}
+
+schema::Node::Reader groupWithGroup(MallocMessageBuilder& message, uint64_t id,
+                                    kj::StringPtr name, uint64_t scopeId, uint64_t groupId) {
+  // A one-word group, scoped to `scopeId`, whose only field is a nested group of type `groupId`.
+  addGroupField(initStructNode(message, id, name, 1), groupId);
+  markGroup(message, scopeId);
+  return message.getRoot<schema::Node>().asReader();
+}
+
+schema::Node::Reader leafGroup(
+    MallocMessageBuilder& message, uint64_t id, kj::StringPtr name, uint64_t scopeId) {
+  // A three-word group, scoped to `scopeId`, whose only field is a UInt64 at offset 2: in bounds
+  // for the group's own size but outside any one-word struct the group might be attached to.
+  auto field = initStructNode(message, id, name, 3).initFields(1)[0];
+  field.setName("x");
+  field.setCodeOrder(0);
+  auto slot = field.initSlot();
+  slot.setOffset(2);
+  slot.initType().setUint64();
+  slot.initDefaultValue().setUint64(0);
+  markGroup(message, scopeId);
+  return message.getRoot<schema::Node>().asReader();
+}
+
+uint dataWordCount(const SchemaLoader& loader, uint64_t id) {
+  return loader.get(id).getProto().getStruct().getDataWordCount();
+}
+}  // namespace
+
+TEST(SchemaLoader, GroupScopeMismatchRejectedGroupFirst) {
+  // A group may not be attached to a struct other than the one that references it as a field.
+  // Here the group claims the decoy as its scope, but Root is the struct that actually references
+  // it. Root must be rejected rather than loaded smaller than the group it embeds -- otherwise
+  // DynamicStruct::Builder writes through the group would land outside Root's allocation.
+  SchemaLoader loader;
+  MallocMessageBuilder decoy, group, root;
+
+  loader.load(plainStruct(decoy, kDecoyId, "Decoy"));
+  loader.load(leafGroup(group, kGroupId, "Root.g", kDecoyId));
+  EXPECT_NONFATAL_FAILURE(loader.load(structWithGroup(root, kRootId, "Root", kGroupId)));
+
+  EXPECT_TRUE(loader.tryGet(kRootId) == nullptr);
+}
+
+TEST(SchemaLoader, GroupScopeMismatchRejectedOuterFirst) {
+  // Same invariant, opposite load order: the mismatch must be caught when the group itself loads.
+  SchemaLoader loader;
+  MallocMessageBuilder root, decoy, group;
+
+  loader.load(structWithGroup(root, kRootId, "Root", kGroupId));
+  loader.load(plainStruct(decoy, kDecoyId, "Decoy"));
+  EXPECT_NONFATAL_FAILURE(loader.load(leafGroup(group, kGroupId, "Root.g", kDecoyId)));
+
+  // Neither Root nor the decoy may have been grown to the group's declared size.
+  EXPECT_EQ(1u, dataWordCount(loader, kRootId));
+  EXPECT_EQ(1u, dataWordCount(loader, kDecoyId));
+}
+
+TEST(SchemaLoader, GroupScopeMatchGrowsParent) {
+  // A correctly scoped group must still load, and must grow its one-word parent to hold it.
+  SchemaLoader loader;
+  MallocMessageBuilder group, root;
+
+  loader.load(leafGroup(group, kGroupId, "Root.g", kRootId));
+  loader.load(structWithGroup(root, kRootId, "Root", kGroupId));
+
+  EXPECT_LE(3u, dataWordCount(loader, kRootId));
+  EXPECT_EQ(1u, loader.get(kRootId).getProto().getStruct().getFields().size());
+}
+
+TEST(SchemaLoader, NestedGroupSizeGrowsRootParent) {
+  // Root contains group g (scoped to Root), which contains group inner (scoped to g). Every
+  // scopeId is legitimate, but g declares one data word while inner declares three. A group shares
+  // its enclosing scope's storage, so inner's size must propagate past g all the way to Root;
+  // otherwise a builder of Root would write inner's slot outside Root's allocation. Loading
+  // outer-to-inner exercises the propagation that happens when inner grows the already-loaded g.
+  SchemaLoader loader;
+  MallocMessageBuilder root, group, inner;
+
+  loader.load(structWithGroup(root, kRootId, "Root", kGroupId));
+  loader.load(groupWithGroup(group, kGroupId, "Root.g", kRootId, kInnerId));
+  loader.load(leafGroup(inner, kInnerId, "Root.g.inner", kGroupId));
+
+  EXPECT_LE(3u, dataWordCount(loader, kRootId));
+}
+
+TEST(SchemaLoader, NestedGroupSizeGrowsRootParentInnerFirst) {
+  // Same schema, inner-to-outer, so each group instead pushes its size onto its scope as it loads.
+  SchemaLoader loader;
+  MallocMessageBuilder inner, group, root;
+
+  loader.load(leafGroup(inner, kInnerId, "Root.g.inner", kGroupId));
+  loader.load(groupWithGroup(group, kGroupId, "Root.g", kRootId, kInnerId));
+  loader.load(structWithGroup(root, kRootId, "Root", kGroupId));
+
+  EXPECT_LE(3u, dataWordCount(loader, kRootId));
+}
+
+TEST(SchemaLoader, NestedGroupMisscopedInnerRejected) {
+  // The inner group names the decoy as its scope instead of its true parent g. It must be
+  // rejected, and the real parents must stay at their declared one-word size.
+  SchemaLoader loader;
+  MallocMessageBuilder decoy, root, group, inner;
+
+  loader.load(plainStruct(decoy, kDecoyId, "Decoy"));
+  loader.load(structWithGroup(root, kRootId, "Root", kGroupId));
+  loader.load(groupWithGroup(group, kGroupId, "Root.g", kRootId, kInnerId));
+  EXPECT_NONFATAL_FAILURE(loader.load(leafGroup(inner, kInnerId, "Root.g.inner", kDecoyId)));
+
+  EXPECT_TRUE(loader.tryGet(kInnerId) == nullptr);
+  EXPECT_EQ(1u, dataWordCount(loader, kRootId));
+  EXPECT_EQ(1u, dataWordCount(loader, kGroupId));
+}
+
+// The tests below are imported from the upstream draft advisory fix for this vulnerability. They
+// use real schema types rather than hand-built nodes and cover the parts of the group-scope
+// invariant that the nested-group tests above do not: native (compiled-in) schema validation,
+// node-kind replacement, a zero-id parent, placeholder recovery, and a legitimate load that must
+// still be accepted.
+
+// Counts recoverable exceptions instead of throwing, to test the recovery path that a loader
+// running with exceptions disabled takes.
+class SwallowRecoverableExceptions final: public kj::ExceptionCallback {
+public:
+  void onRecoverableException(kj::Exception&&) override {
+    ++count;
+  }
+
+  uint count = 0;
+};
+
+// Swallows only the first recoverable exception and lets any later one throw, asserting that a
+// load hits exactly one.
+class SwallowFirstRecoverableException final: public kj::ExceptionCallback {
+public:
+  void onRecoverableException(kj::Exception&& exception) override {
+    if (swallowed) {
+      ExceptionCallback::onRecoverableException(kj::mv(exception));
+    } else {
+      swallowed = true;
+      ++count;
+    }
+  }
+
+  uint count = 0;
+
+private:
+  bool swallowed = false;
+};
+
+// TheUnion, rescoped to TestAllTypes, conflicts with TestLateUnion referencing it as a group.
+TEST(SchemaLoader, GroupScopeMismatchWithGroupLoadedFirst) {
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<test::TestLateUnion::TheUnion>().getProto());
+  auto group = builder.getRoot<schema::Node>();
+  group.setScopeId(typeId<TestAllTypes>());
+
+  SchemaLoader loader;
+  loader.load(group);
+  EXPECT_NONFATAL_FAILURE(loader.load(Schema::from<test::TestLateUnion>().getProto()));
+}
+
+TEST(SchemaLoader, GroupScopeMismatchWithParentLoadedFirst) {
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<test::TestLateUnion::TheUnion>().getProto());
+  auto group = builder.getRoot<schema::Node>();
+  group.setScopeId(typeId<TestAllTypes>());
+
+  SchemaLoader loader;
+  loader.load(Schema::from<test::TestLateUnion>().getProto());
+  EXPECT_NONFATAL_FAILURE(loader.load(group));
+}
+
+// A binary parent (TestLateUnion re-ided as TestAllTypes) claims TheUnion; the compiled-in
+// TheUnion, scoped to the real TestLateUnion, must then be rejected.
+TEST(SchemaLoader, GroupScopeMismatchWithNativeGroupLoadedSecond) {
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<test::TestLateUnion>().getProto());
+  auto parent = builder.getRoot<schema::Node>();
+  parent.setId(typeId<TestAllTypes>());
+
+  SchemaLoader loader;
+  loader.load(parent);
+  EXPECT_ANY_THROW(loader.loadCompiledTypeAndDependencies<test::TestLateUnion::TheUnion>());
+}
+
+// Same, recovering: the group stays a placeholder scoped to the binary parent that claimed it.
+TEST(SchemaLoader, GroupScopeMismatchWithNativeGroupLoadedSecondWithoutExceptions) {
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<test::TestLateUnion>().getProto());
+  auto parent = builder.getRoot<schema::Node>();
+  parent.setId(typeId<TestAllTypes>());
+
+  SchemaLoader loader;
+  loader.load(parent);
+
+  SwallowRecoverableExceptions callback;
+  loader.loadCompiledTypeAndDependencies<test::TestLateUnion::TheUnion>();
+
+  auto group = loader.get(typeId<test::TestLateUnion::TheUnion>()).getProto();
+  EXPECT_TRUE(group.isStruct());
+  EXPECT_TRUE(group.getStruct().getIsGroup());
+  EXPECT_EQ(typeId<TestAllTypes>(), group.getScopeId());
+  EXPECT_EQ(1, callback.count);
+}
+
+// A binary struct uses TheUnion's id as an enum type, creating an enum placeholder under that
+// id. The compiled-in TestLateUnion, which references the id as a group, must be rejected.
+TEST(SchemaLoader, NativeGroupRejectsWrongKindPlaceholderWithoutExceptions) {
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<TestAllTypes>().getProto());
+  auto node = builder.getRoot<schema::Node>();
+  bool found = false;
+  for (auto field: node.getStruct().getFields()) {
+    if (field.isSlot() && field.getSlot().getType().isEnum()) {
+      field.getSlot().getType().getEnum().setTypeId(
+          typeId<test::TestLateUnion::TheUnion>());
+      found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(found);
+
+  SchemaLoader loader;
+  loader.load(node);
+
+  SwallowRecoverableExceptions callback;
+  loader.loadCompiledTypeAndDependencies<test::TestLateUnion>();
+
+  auto loaded = loader.get(typeId<test::TestLateUnion>()).asStruct();
+  EXPECT_EQ(0, loaded.getFields().size());
+  EXPECT_EQ(1, callback.count);
+}
+
+// An enum loaded under a bound group's id must not replace the group.
+TEST(SchemaLoader, GroupCannotBeReplacedByAnotherNodeKindWithoutExceptions) {
+  SchemaLoader loader;
+  auto parent = loader.load(Schema::from<test::TestLateUnion>().getProto()).asStruct();
+  auto groupId = parent.getFieldByName("theUnion").getProto().getGroup().getTypeId();
+
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<TestEnum>().getProto());
+  auto replacement = builder.getRoot<schema::Node>();
+  replacement.setId(groupId);
+
+  SwallowRecoverableExceptions callback;
+  loader.load(replacement);
+
+  EXPECT_TRUE(loader.get(groupId).getProto().isStruct());
+  EXPECT_EQ(1, callback.count);
+}
+
+// A struct with id 0 cannot own a group, since 0 means "no scope".
+TEST(SchemaLoader, GroupCannotReferenceParentWithZeroIdWithoutExceptions) {
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<test::TestLateUnion>().getProto());
+  auto parent = builder.getRoot<schema::Node>();
+  parent.setId(0);
+
+  SchemaLoader loader;
+  SwallowFirstRecoverableException callback;
+  auto loaded = loader.load(parent).asStruct();
+
+  EXPECT_EQ(0, loaded.getFields().size());
+  EXPECT_EQ(1, callback.count);
+}
+
+// A legitimate schema evolution -- replacing the group field with a compatible slot -- must still
+// load, as must the group afterwards.
+TEST(SchemaLoader, GroupScopeAllowsCompatibleSlotReplacement) {
+  SchemaLoader loader;
+  loader.load(Schema::from<test::TestLateUnion>().getProto());
+
+  MallocMessageBuilder builder;
+  builder.setRoot(Schema::from<test::TestLateUnion>().getProto());
+  auto parent = builder.getRoot<schema::Node>();
+  auto field = parent.getStruct().getFields()[3];
+  auto groupField = Schema::from<test::TestLateUnion::TheUnion>()
+                        .getProto().getStruct().getFields()[0].getSlot();
+  auto slot = field.initSlot();
+  slot.setType(groupField.getType());
+  slot.setDefaultValue(groupField.getDefaultValue());
+  slot.setOffset(groupField.getOffset());
+
+  loader.load(parent);
+  loader.load(Schema::from<test::TestLateUnion::TheUnion>().getProto());
+}
+
+// Root claims TestEnum's id as a group field, so the compiled-in TestEnum must not load under that
+// id; otherwise Root's group field would have an enum as its type.
+TEST(SchemaLoader, NativeNonStructRejectedUnderGroupIdWithoutExceptions) {
+  SchemaLoader loader;
+  MallocMessageBuilder root;
+  loader.load(structWithGroup(root, kRootId, "Root", typeId<TestEnum>()));
+
+  SwallowRecoverableExceptions callback;
+  loader.loadCompiledTypeAndDependencies<TestEnum>();
+
+  auto loaded = loader.get(typeId<TestEnum>()).getProto();
+  EXPECT_TRUE(loaded.isStruct());
+  EXPECT_TRUE(loaded.getStruct().getIsGroup());
+  EXPECT_EQ(kRootId, loaded.getScopeId());
+  EXPECT_EQ(1, callback.count);
+}
+
 }  // namespace
 }  // namespace _ (private)
 }  // namespace capnp
