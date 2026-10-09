@@ -120,6 +120,64 @@ public:
   // so that allocating a struct that contains a group then getting the group node and setting
   // its fields can't possibly write outside of the allocated space.
 
+  // Group scope validation ---------------------------------------------------------------------
+  //
+  // A group node has no storage of its own; it is a typed view over the storage of the struct
+  // that contains it, reached through a field of kind GROUP. The loader must therefore enforce two
+  // things about every group, and must enforce them no matter which node loads first and no matter
+  // which path loads it (binary load(), native loadNative(), or a struct contrived for a type
+  // upgrade):
+  //
+  //   1. Identity: the group's self-declared scopeId must equal the struct that actually
+  //      references it as a group field, the referenced node must really be a group, and no two
+  //      structs may claim the same group. Without this a crafted group with large field offsets
+  //      could be attached to a smaller struct, and dynamic field access would write outside that
+  //      struct's allocation.
+  //   2. Size: the referencing struct -- and, for a chain of nested groups, the top-level struct
+  //      whose storage the whole chain shares -- must be at least as large as the group. That half
+  //      is handled by requireStructSize() plus the propagation in applyStructSizeRequirement().
+  //
+  // We learn a group's true scope only from the struct that references it, so the first time any
+  // path sees such a reference, we record a binding from the group's id (`groupId`) to the
+  // referencing struct's id (`parentId`). Four helpers maintain that binding. Two take a group
+  // reference, as a (groupId, parentId) pair; two take a node loaded under some id. In each pair,
+  // one mutates and the other checks:
+  //
+  //                         mutates                        checks
+  //   (groupId, parentId)   recordGroupReference():        isGroupReferenceValid():
+  //                         records the binding            may this binding be recorded?
+  //   node under an id      applyGroupScope():             isGroupScopeConsistent():
+  //                         makes the node match it        does the node match it?
+
+  void recordGroupReference(uint64_t groupId, uint64_t parentId);
+  // Record that the struct `parentId` references `groupId` as a group field. Requires
+  // isGroupReferenceValid(groupId, parentId). From then on, isGroupReferenceValid() rejects any
+  // other struct's reference to `groupId`, and isGroupScopeConsistent() rejects any node under
+  // `groupId` that is not a group scoped to `parentId`. If `groupId` is so far only a lazy
+  // placeholder, apply the binding to it with applyGroupScope(), so that it stays consistent until
+  // its real definition loads.
+
+  bool isGroupReferenceValid(uint64_t groupId, uint64_t parentId) const;
+  // Returns whether the struct `parentId` may reference `groupId` as a group field; that is,
+  // whether recordGroupReference(groupId, parentId) may be called. The reference is invalid if:
+  //   - `parentId` is 0 or `groupId` itself, neither of which can be a group's scope;
+  //   - a different struct is already recorded as referencing `groupId`;
+  //   - a node already loaded under `groupId` is not a struct; or
+  //   - a fully loaded node under `groupId` is not a group scoped to `parentId`. A lazy
+  //     placeholder is exempt, since its real definition has yet to load and will be checked by
+  //     isGroupScopeConsistent() when it does.
+
+  void applyGroupScope(schema::Node::Builder node) const;
+  // Make `node` satisfy isGroupScopeConsistent(): if a struct is recorded as referencing `node`'s
+  // id, mark `node` as a group scoped to that struct, in which case `node` must be a struct. Used
+  // on placeholder and contrived nodes that the loader synthesizes itself.
+
+  bool isGroupScopeConsistent(schema::Node::Reader node) const;
+  // Returns whether `node`, which is about to be loaded, agrees with the binding recorded for its
+  // id. If no struct is recorded as referencing the id, every node is consistent. If one is, only a
+  // group scoped to that struct is consistent; any other node under that id -- a group scoped
+  // elsewhere, a non-group struct, or a node of another kind -- is not.
+
   kj::Arena arena;
 
 private:
@@ -136,6 +194,10 @@ private:
     uint16_t pointerCount;
   };
   kj::HashMap<uint64_t, RequiredSize> structSizeRequirements;
+
+  kj::HashMap<uint64_t, uint64_t> groupScopes;
+  // Maps groupId to parentId for each group reference recorded by recordGroupReference(). See the
+  // "Group scope validation" block above.
 
   InitializerImpl initializer;
   BrandedInitializerImpl brandedInitializer;
@@ -159,6 +221,16 @@ private:
   // If the encoded node does not meet the given struct size requirements, make a new copy that
   // does.
   void applyStructSizeRequirement(_::RawSchema* raw, uint dataWordCount, uint pointerCount);
+
+  void validateNativeGroupScopes(
+      const _::RawSchema* nativeSchema, kj::HashSet<const _::RawSchema*>& seen) const;
+  // Recursively check group scope identity across a compiled-in (native) schema and all of its
+  // dependencies, before any of them are loaded. `seen` guards against dependency cycles. Throws if
+  // any group scope is inconsistent, so that a bad native schema is rejected whole rather than
+  // loaded half-way.
+
+  _::RawSchema* loadNativeUnchecked(const _::RawSchema* nativeSchema);
+  // The body of loadNative() once validateNativeGroupScopes() has approved the whole tree.
 
   const _::RawBrandedSchema* makeBranded(const _::RawSchema* schema,
       kj::ArrayPtr<const _::RawBrandedSchema::Scope> scopes);
@@ -223,12 +295,19 @@ public:
       KJ_REQUIRE(node.getIsGeneric(), "if parameter list is non-empty, isGeneric must be true");
     }
 
+    // If some already-loaded struct references this node as a group field, this node must itself
+    // be that group: a group struct scoped to the referencing struct. Checked here, uniformly for
+    // every node, so that a group loaded after its parent -- or a non-group node masquerading
+    // under a group's id -- is caught whatever its kind.
+    KJ_REQUIRE(loader.isGroupScopeConsistent(node),
+               "group node does not belong to the struct that references it");
+
     switch (node.which()) {
       case schema::Node::FILE:
         verifyVoid(node.getFile());
         break;
       case schema::Node::STRUCT:
-        validate(node.getStruct(), node.getScopeId());
+        validate(node.getStruct(), node.getScopeId(), node.getId());
         break;
       case schema::Node::ENUM:
         validate(node.getEnum());
@@ -274,6 +353,15 @@ public:
     return membersByDiscriminant.begin();
   }
 
+  void commitGroupReferences() {
+    // Record this node's group references in the loader. Call only after validation has
+    // succeeded: committing the references of a node that is then rejected would leave a stale
+    // binding that wrongly rejects a later, legitimate load.
+    for (auto& reference: groupReferences) {
+      loader.recordGroupReference(reference.groupId, reference.parentId);
+    }
+  }
+
 private:
   SchemaLoader::Impl& loader;
   Text::Reader nodeName;
@@ -288,6 +376,14 @@ private:
 
   kj::ArrayPtr<uint16_t> membersByDiscriminant;
 
+  struct GroupReference {
+    uint64_t groupId;
+    uint64_t parentId;
+  };
+  kj::Vector<GroupReference> groupReferences;
+  // Group references seen while validating this node, committed to the loader by
+  // commitGroupReferences() only if the node validates.
+
 #define VALIDATE_SCHEMA(condition, ...) \
   KJ_REQUIRE(condition, ##__VA_ARGS__)
 #define FAIL_VALIDATE_SCHEMA(...) \
@@ -299,7 +395,8 @@ private:
     });
   }
 
-  void validate(const schema::Node::Struct::Reader& structNode, uint64_t scopeId) {
+  void validate(const schema::Node::Struct::Reader& structNode, uint64_t scopeId,
+                uint64_t nodeId) {
     uint dataSizeInBits = structNode.getDataWordCount() * 64;
     uint pointerCount = structNode.getPointerCount();
 
@@ -371,10 +468,20 @@ private:
           break;
         }
 
-        case schema::Field::GROUP:
-          // Require that the group is a struct node.
-          validateTypeId(field.getGroup().getTypeId(), schema::Node::STRUCT);
+        case schema::Field::GROUP: {
+          uint64_t groupId = field.getGroup().getTypeId();
+
+          // A group shares storage with the struct that references it, so the group's scope must
+          // be exactly this struct. Validate the reference, require the referenced node to be a
+          // struct, then remember the binding (committed on success) so the group node itself is
+          // checked against this struct whenever it loads.
+          VALIDATE_SCHEMA(loader.isGroupReferenceValid(groupId, nodeId),
+              "group field's type is not a group scoped to this struct", groupId);
+          validateTypeId(groupId, schema::Node::STRUCT);
+          groupReferences.add(GroupReference{groupId, nodeId});
+
           break;
+        }
       }
 
       ++index;
@@ -387,8 +494,11 @@ private:
     if (structNode.getIsGroup()) {
       VALIDATE_SCHEMA(scopeId != 0, "group node missing scopeId");
 
-      // Require that the group's scope has at least the same size as the group, so that anyone
-      // constructing an instance of the outer scope can safely read/write the group.
+      // Identity (scopeId matches the struct that references this group) is enforced uniformly for
+      // every node by the isGroupScopeConsistent() check at the top of validate(). Here we only
+      // need the size requirement: the group's scope must be at least as large as the group, so
+      // that anyone constructing the scope can safely read/write the group. The grown size is
+      // propagated on up the scope chain in applyStructSizeRequirement().
       loader.requireStructSize(scopeId, structNode.getDataWordCount(),
                                structNode.getPointerCount());
 
@@ -1019,6 +1129,10 @@ private:
     node.setDisplayName(kj::str("(unknown type used in ", nodeName, ")"));
     auto structNode = node.initStruct();
 
+    // applyGroupScope() makes this a group node if the id is already bound as a group, so that the
+    // load below is consistent with that binding instead of being rejected.
+    loader.applyGroupScope(node);
+
     switch (type.which()) {
       case schema::Type::VOID:
         structNode.setDataWordCount(0);
@@ -1258,6 +1372,7 @@ _::RawSchema* SchemaLoader::Impl::load(const schema::Node::Reader& reader, bool 
     schema->dependencies = validator.makeDependencyArray(&schema->dependencyCount);
     schema->membersByName = validator.makeMemberInfoArray(&schema->memberCount);
     schema->membersByDiscriminant = validator.makeMembersByDiscriminantArray();
+    validator.commitGroupReferences();
 
     // Even though this schema isn't itself branded, it may have dependencies that are. So, we
     // need to set up the "dependencies" map under defaultBrand.
@@ -1278,6 +1393,39 @@ _::RawSchema* SchemaLoader::Impl::load(const schema::Node::Reader& reader, bool 
 }
 
 _::RawSchema* SchemaLoader::Impl::loadNative(const _::RawSchema* nativeSchema) {
+  // Compiled-in schemas are produced by the capnp compiler and so are normally trustworthy, but a
+  // native group can still collide with a binding established by an earlier (possibly hostile)
+  // binary load under the same id. Check the whole native tree for group-scope consistency before
+  // loading any of it, so a conflict rejects the native schema cleanly rather than part-way.
+  kj::HashSet<const _::RawSchema*> seen;
+  validateNativeGroupScopes(nativeSchema, seen);
+  return loadNativeUnchecked(nativeSchema);
+}
+
+void SchemaLoader::Impl::validateNativeGroupScopes(
+    const _::RawSchema* nativeSchema, kj::HashSet<const _::RawSchema*>& seen) const {
+  if (seen.contains(nativeSchema)) return;
+  seen.insert(nativeSchema);
+
+  auto nativeNode = readMessageUnchecked<schema::Node>(nativeSchema->encodedNode);
+  KJ_REQUIRE(isGroupScopeConsistent(nativeNode),
+      "group node does not belong to the struct that references it");
+  if (nativeNode.isStruct()) {
+    for (auto field: nativeNode.getStruct().getFields()) {
+      if (field.isGroup()) {
+        KJ_REQUIRE(isGroupReferenceValid(field.getGroup().getTypeId(), nativeNode.getId()),
+            "group field's type is not a group scoped to this struct");
+      }
+    }
+  }
+
+  for (uint i = 0; i < nativeSchema->dependencyCount; i++) {
+    validateNativeGroupScopes(nativeSchema->dependencies[i], seen);
+  }
+}
+
+_::RawSchema* SchemaLoader::Impl::loadNativeUnchecked(const _::RawSchema* nativeSchema) {
+  auto nativeNode = readMessageUnchecked<schema::Node>(nativeSchema->encodedNode);
   _::RawSchema* schema;
   bool shouldReplace;
   bool shouldClearInitializer;
@@ -1323,11 +1471,23 @@ _::RawSchema* SchemaLoader::Impl::loadNative(const _::RawSchema* nativeSchema) {
     // loading dependencies, so that cycles don't cause infinite loops!
     schema->canCastTo = nativeSchema;
 
+    // Record the group references this native struct makes, the way commitGroupReferences() does
+    // for a binary load, so later loads under those group ids are checked against this struct.
+    if (nativeNode.isStruct()) {
+      for (auto field: nativeNode.getStruct().getFields()) {
+        if (field.isGroup()) {
+          recordGroupReference(field.getGroup().getTypeId(), nativeNode.getId());
+        }
+      }
+    }
+
     // We need to set the dependency list to point at other loader-owned RawSchemas.
     kj::ArrayPtr<const _::RawSchema*> dependencies =
         arena.allocateArray<const _::RawSchema*>(schema->dependencyCount);
     for (uint i = 0; i < nativeSchema->dependencyCount; i++) {
-      dependencies[i] = loadNative(nativeSchema->dependencies[i]);
+      // Unchecked is safe: loadNative() checked this whole tree, dependencies included, before
+      // loading any of it, and the bindings recorded while loading it come from the same tree.
+      dependencies[i] = loadNativeUnchecked(nativeSchema->dependencies[i]);
     }
     schema->dependencies = dependencies.begin();
 
@@ -1350,7 +1510,8 @@ _::RawSchema* SchemaLoader::Impl::loadNative(const _::RawSchema* nativeSchema) {
 
     // Make sure the dependencies are loaded and compatible.
     for (uint i = 0; i < nativeSchema->dependencyCount; i++) {
-      loadNative(nativeSchema->dependencies[i]);
+      // Unchecked for the same reason as above.
+      loadNativeUnchecked(nativeSchema->dependencies[i]);
     }
   }
 
@@ -1372,6 +1533,7 @@ _::RawSchema* SchemaLoader::Impl::loadEmpty(
   auto node = builder.initRoot<schema::Node>();
   node.setId(id);
   node.setDisplayName(name);
+
   switch (kind) {
     case schema::Node::STRUCT: node.initStruct(); break;
     case schema::Node::ENUM: node.initEnum(); break;
@@ -1383,6 +1545,11 @@ _::RawSchema* SchemaLoader::Impl::loadEmpty(
       KJ_FAIL_REQUIRE("Not a type.");
       break;
   }
+
+  // A struct placeholder under an id bound as a group must be that group, or load() below would
+  // reject it. A placeholder of another kind under such an id is rejected by load(), since a
+  // hostile schema can request one.
+  if (node.isStruct()) applyGroupScope(node);
 
   return load(node, isPlaceholder);
 }
@@ -1960,6 +2127,65 @@ void SchemaLoader::Impl::requireStructSize(uint64_t id, uint dataWordCount, uint
   }
 }
 
+void SchemaLoader::Impl::recordGroupReference(uint64_t groupId, uint64_t parentId) {
+  KJ_ASSERT(isGroupReferenceValid(groupId, parentId));
+
+  // A group has exactly one enclosing scope; keep the first binding. A conflicting second
+  // reference is rejected earlier, by isGroupReferenceValid() at the referencing struct.
+  groupScopes.upsert(groupId, parentId, [](uint64_t&, uint64_t&&) {});
+
+  KJ_IF_SOME(schema, schemas.find(groupId)) {
+    if (schema->lazyInitializer != nullptr) {
+      MallocMessageBuilder builder;
+      builder.setRoot(readMessageUnchecked<schema::Node>(schema->encodedNode));
+      auto node = builder.getRoot<schema::Node>();
+      applyGroupScope(node);
+      auto words = makeUncheckedNode(node);
+      schema->encodedNode = words.begin();
+      schema->encodedSize = words.size();
+    }
+  }
+}
+
+bool SchemaLoader::Impl::isGroupReferenceValid(uint64_t groupId, uint64_t parentId) const {
+  // A group's scope is always some other struct, never nothing and never itself.
+  if (parentId == 0 || groupId == parentId) return false;
+
+  // If a struct is already recorded as referencing this group, it must be this one.
+  KJ_IF_SOME(recordedParentId, groupScopes.find(groupId)) {
+    if (parentId != recordedParentId) return false;
+  }
+
+  // A node already loaded under this id must be a struct. If it is fully loaded, rather than a
+  // lazy placeholder whose real definition is still to come, it must already be a group scoped to
+  // this struct.
+  KJ_IF_SOME(schema, schemas.find(groupId)) {
+    auto node = readMessageUnchecked<schema::Node>(schema->encodedNode);
+    if (!node.isStruct()) return false;
+    if (schema->lazyInitializer == nullptr) {
+      return node.getStruct().getIsGroup() && node.getScopeId() == parentId;
+    }
+  }
+
+  return true;
+}
+
+void SchemaLoader::Impl::applyGroupScope(schema::Node::Builder node) const {
+  KJ_IF_SOME(parentId, groupScopes.find(node.getId())) {
+    KJ_ASSERT(node.isStruct());
+    node.setScopeId(parentId);
+    node.getStruct().setIsGroup(true);
+  }
+  KJ_DASSERT(isGroupScopeConsistent(node));
+}
+
+bool SchemaLoader::Impl::isGroupScopeConsistent(schema::Node::Reader node) const {
+  KJ_IF_SOME(parentId, groupScopes.find(node.getId())) {
+    return node.isStruct() && node.getStruct().getIsGroup() && node.getScopeId() == parentId;
+  }
+  return true;
+}
+
 kj::ArrayPtr<word> SchemaLoader::Impl::makeUncheckedNode(schema::Node::Reader node) {
   size_t size = node.totalSize().wordCount + 1;
   kj::ArrayPtr<word> result = arena.allocateArray<word>(size);
@@ -2011,6 +2237,24 @@ void SchemaLoader::Impl::applyStructSizeRequirement(
     // invalidated it.  Just remake the unchecked message.
     raw->encodedNode = words.begin();
     raw->encodedSize = words.size();
+
+    // A group occupies its enclosing scope's storage rather than storage of its own, so growing a
+    // group means the scope that contains it must grow by at least as much. Propagate the new size
+    // up to the scope. Without this, a chain of nested groups (a group whose scope is itself a
+    // group) could force an intermediate group to grow while the real allocation root -- the
+    // top-level struct whose storage every group in the chain shares -- stayed small, leaving a
+    // reader or builder of that struct free to access past the end of the allocation.
+    //
+    // The group scope checks (see "Group scope validation" above) guarantee that a group reachable
+    // as a field has a scopeId equal to the struct that truly contains it, so following scopeId
+    // here walks the real nesting. This runs only on the branch where the node actually grew:
+    // struct sizes are monotonically non-decreasing and bounded, so even a maliciously constructed
+    // scope cycle can trigger only finitely many increases before the sizes converge.
+    if (structNode.getIsGroup()) {
+      requireStructSize(node.getScopeId(),
+          kj::max(structNode.getDataWordCount(), dataWordCount),
+          kj::max(structNode.getPointerCount(), pointerCount));
+    }
   }
 }
 
