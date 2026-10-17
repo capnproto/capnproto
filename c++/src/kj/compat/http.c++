@@ -2630,14 +2630,21 @@ public:
     recvData = recvData.slice(headerSize, recvData.size());
 
     size_t payloadLen = recvHeader.getPayloadLen();
+    auto opcode = recvHeader.getOpcode();
+    bool isData = opcode < OPCODE_FIRST_CONTROL;
+    if (!isData) {
+      if (payloadLen > 125) {
+        return errorHandler.handleWebSocketProtocolError({
+          1002, "Received control frame with payload larger than 125 bytes"
+        });
+      }
+    }
     if (payloadLen > maxSize) {
       return errorHandler.handleWebSocketProtocolError({
         1009, kj::str("Message is too large: ", payloadLen, " > ", maxSize)
       });
     }
 
-    auto opcode = recvHeader.getOpcode();
-    bool isData = opcode < OPCODE_FIRST_CONTROL;
     if (opcode == OPCODE_CONTINUATION) {
       if (fragments.empty()) {
         return errorHandler.handleWebSocketProtocolError({
@@ -2662,7 +2669,7 @@ public:
     kj::Maybe<size_t> originalMaxSize; // maxSize from first `receive()` call
     if (isFin) {
       size_t amountToAllocate;
-      if (recvHeader.isCompressed() || fragmentCompressed) {
+      if (isData && (recvHeader.isCompressed() || fragmentCompressed)) {
         // Add 4 since we append 0x00 0x00 0xFF 0xFF to the tail of the payload.
         // See: https://datatracker.ietf.org/doc/html/rfc7692#section-7.2.2
         amountToAllocate = payloadLen + 4;
