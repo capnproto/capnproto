@@ -2109,8 +2109,11 @@ public:
       }
       tee->branches.remove(*this);
 
-      KJ_DTOR_REQUIRE(sink == kj::none,
-          "destroying tee branch with operation still in-progress; probably going to segfault");
+      KJ_IF_SOME(s, sink) {
+        // The branch is being destroyed while a read or pump promise is still alive. Reject that
+        // promise; rejection also detaches the sink, so it never refers to this branch again.
+        s.reject(KJ_EXCEPTION(FAILED, "tee branch destroyed while an operation was in progress"));
+      }
     }
 
     Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
@@ -2252,10 +2255,10 @@ private:
     // A bit of a Frankenstein, avert your eyes. For one thing, it's more of a mixin than a base...
 
   public:
-    explicit SinkBase(PromiseFulfiller<T>& fulfiller, Maybe<Sink&>& sinkLink)
-        : fulfiller(fulfiller), sinkLink(sinkLink) {
-      KJ_ASSERT(sinkLink == kj::none, "sink initiated with sink already in flight");
-      sinkLink = *this;
+    explicit SinkBase(PromiseFulfiller<T>& fulfiller, Maybe<Sink&>& registration)
+        : fulfiller(fulfiller), sinkLink(registration) {
+      KJ_ASSERT(registration == kj::none, "sink initiated with sink already in flight");
+      registration = *this;
     }
     KJ_DISALLOW_COPY_AND_MOVE(SinkBase);
     ~SinkBase() noexcept(false) { detach(); }
@@ -2278,15 +2281,21 @@ private:
 
   private:
     void detach() {
-      KJ_IF_SOME(sink, sinkLink) {
-        if (&sink == this) {
-          sinkLink = kj::none;
+      KJ_IF_SOME(registration, sinkLink) {
+        KJ_IF_SOME(sink, registration) {
+          if (&sink == this) {
+            registration = kj::none;
+          }
         }
+        sinkLink = kj::none;
       }
     }
 
     PromiseFulfiller<T>& fulfiller;
-    Maybe<Sink&>& sinkLink;
+
+    Maybe<Maybe<Sink&>&> sinkLink;
+    // The owning branch's `sink` field, until this sink detaches. Once detached, the branch may be
+    // destroyed while this sink lives on, so we must not touch the field again.
   };
 
   class ReadSink final: public SinkBase<size_t> {
