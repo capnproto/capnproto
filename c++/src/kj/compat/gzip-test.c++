@@ -26,6 +26,10 @@
 #include <kj/debug.h>
 #include <stdlib.h>
 
+#if __linux__
+#include <sys/mman.h>
+#endif
+
 namespace kj {
 namespace {
 
@@ -161,6 +165,105 @@ KJ_TEST("gzip decompression") {
     KJ_EXPECT(gzip.readAllText() == "foobarfoobar");
   }
 }
+
+#if __linux__ && __SIZEOF_SIZE_T__ > 4
+KJ_TEST("gzip large output buffers report actual decompressed counts") {
+  constexpr size_t ZLIB_MAX = uInt(kj::maxValue);
+  constexpr size_t MAPPING_SIZE = ZLIB_MAX + 18;
+  // Reserve address space without committing 4 GiB of physical memory. Only the first and last
+  // pages are touched, for the output and the sentinel outside the supplied buffer, respectively.
+  void* memory = mmap(nullptr, MAPPING_SIZE, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  KJ_REQUIRE(memory != MAP_FAILED, "reserving gzip test output buffer failed");
+  KJ_DEFER(KJ_SYSCALL(munmap(memory, MAPPING_SIZE)));
+  auto output = kj::arrayPtr(static_cast<byte*>(memory), MAPPING_SIZE);
+  auto io = setupAsyncIo();
+
+  Vector<byte> input;
+  input.addAll(arrayPtr(FOOBAR_GZIP));
+  input.addAll(arrayPtr(FOOBAR_GZIP));
+  for (size_t size: {ZLIB_MAX + 1, ZLIB_MAX + 17}) {
+    // Cover sizes just above the native count limit, member boundaries, and a minimum
+    // larger than the entire decompressed stream (which must return a short EOF count).
+    for (size_t minimum: {size_t(1), size_t(7), size_t(13)}) {
+      size_t expected = minimum == 1 ? 6 : 12;
+      {
+        MockInputStream rawInput(input, kj::maxValue);
+        GzipInputStream gzip(rawInput);
+        // zlib may overwrite unused capacity, but must not write outside the supplied span.
+        memset(output.begin(), 0xa5, expected);
+        output[size] = 0xa5;
+        KJ_EXPECT(gzip.tryRead(output.first(size), minimum) == expected);
+        KJ_EXPECT(output.first(expected) == "foobarfoobar"_kjb.first(expected));
+        KJ_EXPECT(output[size] == 0xa5);
+        KJ_EXPECT(gzip.readAllText() == (expected == 6 ? "foobar" : ""));
+      }
+      {
+        MockAsyncInputStream rawInput(input, kj::maxValue);
+        GzipAsyncInputStream gzip(rawInput);
+        memset(output.begin(), 0xa5, expected);
+        output[size] = 0xa5;
+        KJ_EXPECT(gzip.tryRead(output.begin(), minimum, size).wait(io.waitScope) == expected);
+        KJ_EXPECT(output.first(expected) == "foobarfoobar"_kjb.first(expected));
+        KJ_EXPECT(output[size] == 0xa5);
+        KJ_EXPECT(gzip.readAllText().wait(io.waitScope) == (expected == 6 ? "foobar" : ""));
+      }
+    }
+    {
+      MockAsyncInputStream rawInput(input, kj::maxValue);
+      GzipAsyncInputStream gzip(rawInput);
+      byte first;
+      KJ_EXPECT(gzip.tryRead(&first, 1, 1).wait(io.waitScope) == 1);
+      KJ_EXPECT(first == 'f');
+      memset(output.begin(), 0xa5, 5);
+      output[size] = 0xa5;
+      KJ_EXPECT(KJ_ASSERT_NONNULL(gzip.tryReadSync(output.first(size), 1)) == 5);
+      KJ_EXPECT(output.first(5) == "oobar"_kjb);
+      KJ_EXPECT(output[size] == 0xa5);
+      memset(output.begin(), 0xa5, 6);
+      output[size] = 0xa5;
+      KJ_EXPECT(KJ_ASSERT_NONNULL(gzip.tryReadSync(output.first(size), 1)) == 6);
+      KJ_EXPECT(output.first(6) == "foobar"_kjb);
+      KJ_EXPECT(output[size] == 0xa5);
+      KJ_EXPECT(gzip.tryReadSync(output.first(size), 1) == kj::none);
+      KJ_EXPECT(gzip.tryRead(output.begin(), 1, size).wait(io.waitScope) == 0);
+    }
+  }
+}
+
+KJ_TEST("gzip writes accept spans beyond the native count limit") {
+  constexpr size_t ZLIB_MAX = uInt(kj::maxValue);
+  constexpr size_t MAPPING_SIZE = ZLIB_MAX + 17;
+  // Only the first page is populated. The rest is addressable demand-zero memory, not a resident
+  // 4 GiB allocation. Output-stream decompression stops at the end of the first gzip member.
+  void* memory = mmap(nullptr, MAPPING_SIZE, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  KJ_REQUIRE(memory != MAP_FAILED, "reserving gzip test input buffer failed");
+  KJ_DEFER(KJ_SYSCALL(munmap(memory, MAPPING_SIZE)));
+  memcpy(memory, FOOBAR_GZIP, sizeof(FOOBAR_GZIP));
+  auto input = kj::arrayPtr(static_cast<const byte*>(memory), MAPPING_SIZE);
+  auto io = setupAsyncIo();
+
+  for (size_t size: {ZLIB_MAX + 1, MAPPING_SIZE}) {
+    {
+      MockOutputStream rawOutput;
+      {
+        GzipOutputStream gzip(rawOutput, GzipOutputStream::DECOMPRESS);
+        gzip.write(input.first(size));
+      }
+      KJ_EXPECT(rawOutput.bytes.asPtr() == "foobar"_kjb);
+    }
+    {
+      MockAsyncOutputStream rawOutput;
+      GzipAsyncOutputStream gzip(rawOutput, GzipAsyncOutputStream::DECOMPRESS);
+      ArrayPtr<const byte> pieces[] = {input.first(size)};
+      gzip.write(pieces).wait(io.waitScope);
+      gzip.end().wait(io.waitScope);
+      KJ_EXPECT(rawOutput.bytes.asPtr() == "foobar"_kjb);
+    }
+  }
+}
+#endif
 
 KJ_TEST("async gzip decompression") {
   auto io = setupAsyncIo();
