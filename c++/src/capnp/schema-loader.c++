@@ -92,9 +92,8 @@ public:
 
   _::RawSchema* loadNative(const _::RawSchema* nativeSchema);
 
-  _::RawSchema* loadEmpty(uint64_t id, kj::StringPtr name, schema::Node::Which kind,
-                          bool isPlaceholder);
-  // Create a dummy empty schema of the given kind for the given id and load it.
+  _::RawSchema* loadEmpty(uint64_t id, kj::StringPtr name, schema::Node::Which kind);
+  // Create an empty placeholder schema of the given kind for the given id and load it.
 
   const _::RawBrandedSchema* makeBranded(
       const _::RawSchema* schema, schema::Brand::Reader proto,
@@ -709,7 +708,7 @@ private:
     }
 
     dependencies.upsert(id, loader.loadEmpty(
-        id, kj::str("(unknown type used by ", nodeName , ")"), expectedKind, true),
+        id, kj::str("(unknown type used by ", nodeName , ")"), expectedKind),
         [](auto&,auto&&) { /* ignore dupe */ });
   }
 
@@ -1527,7 +1526,7 @@ _::RawSchema* SchemaLoader::Impl::loadNativeUnchecked(const _::RawSchema* native
 }
 
 _::RawSchema* SchemaLoader::Impl::loadEmpty(
-    uint64_t id, kj::StringPtr name, schema::Node::Which kind, bool isPlaceholder) {
+    uint64_t id, kj::StringPtr name, schema::Node::Which kind) {
   word scratch[32]{};
   MallocMessageBuilder builder(scratch);
   auto node = builder.initRoot<schema::Node>();
@@ -1551,7 +1550,7 @@ _::RawSchema* SchemaLoader::Impl::loadEmpty(
   // hostile schema can request one.
   if (node.isStruct()) applyGroupScope(node);
 
-  return load(node, isPlaceholder);
+  return load(node, true);
 }
 
 const _::RawBrandedSchema* SchemaLoader::Impl::makeBranded(
@@ -1693,7 +1692,7 @@ SchemaLoader::Impl::makeBrandedDependencies(
           case schema::Field::GROUP: {
             const _::RawSchema* group = loadEmpty(
                 field.getGroup().getTypeId(),
-                "(unknown group type)", schema::Node::STRUCT, true);
+                "(unknown group type)", schema::Node::STRUCT);
             KJ_IF_SOME(b, bindings) {
               ADD_ENTRY(FIELD, i, makeBranded(group, b));
             } else {
@@ -1853,7 +1852,7 @@ void SchemaLoader::Impl::makeDep(_::RawBrandedSchema::Binding& result,
   } else {
     schema = loadEmpty(typeId,
         kj::str("(unknown type; seen as dependency of ", scopeName, ")"),
-        expectedKind, true);
+        expectedKind);
   }
   result.which = static_cast<uint8_t>(whichType);
   result.schema = makeBranded(schema, brand, brandBindings);
