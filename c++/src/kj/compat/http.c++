@@ -7880,6 +7880,24 @@ kj::Own<HttpClient> newHttpClient(HttpService& service) {
 
 namespace {
 
+kj::Promise<void> pumpWholeBody(
+    kj::AsyncInputStream& input, kj::Own<kj::AsyncOutputStream> output) {
+  // Pumps all of `input` to `output`. If the pump fails or is canceled, aborts `output` before
+  // destroying it, so that the incomplete body is not sent as if it were complete.
+  bool settled = false;
+  KJ_DEFER(if (!settled) {
+    output->abortWrite(KJ_EXCEPTION(DISCONNECTED, "HTTP body pump was canceled"));
+  });
+  KJ_TRY {
+    co_await input.pumpTo(*output);
+  } KJ_CATCH(exception) {
+    settled = true;
+    output->abortWrite(exception.clone());
+    kj::throwException(kj::mv(exception));
+  }
+  settled = true;
+}
+
 class HttpServiceAdapter final: public HttpService {
 public:
   HttpServiceAdapter(HttpClient& client): client(client) {}
@@ -7891,16 +7909,15 @@ public:
       auto innerReq = client.request(method, url, headers, requestBody.tryGetLength());
 
       auto promises = kj::heapArrayBuilder<kj::Promise<void>>(2);
-      promises.add(requestBody.pumpTo(*innerReq.body).ignoreResult()
-          .attach(kj::mv(innerReq.body)).eagerlyEvaluate(nullptr));
+      promises.add(pumpWholeBody(requestBody, kj::mv(innerReq.body)).eagerlyEvaluate(nullptr));
 
       promises.add(innerReq.response
           .then([&response](HttpClient::Response&& innerResponse) {
         auto out = response.send(
             innerResponse.statusCode, innerResponse.statusText, *innerResponse.headers,
             innerResponse.body->tryGetLength());
-        auto promise = innerResponse.body->pumpTo(*out);
-        return promise.ignoreResult().attach(kj::mv(out), kj::mv(innerResponse.body));
+        auto& body = *innerResponse.body;
+        return pumpWholeBody(body, kj::mv(out)).attach(kj::mv(innerResponse.body));
       }));
 
       return kj::joinPromisesFailFast(promises.finish());
@@ -7919,8 +7936,8 @@ public:
             auto out = response.send(
                 innerResponse.statusCode, innerResponse.statusText, *innerResponse.headers,
                 body->tryGetLength());
-            auto promise = body->pumpTo(*out);
-            return promise.ignoreResult().attach(kj::mv(out), kj::mv(body));
+            auto& bodyRef = *body;
+            return pumpWholeBody(bodyRef, kj::mv(out)).attach(kj::mv(body));
           }
         }
         KJ_UNREACHABLE;
@@ -7982,9 +7999,8 @@ public:
         KJ_IF_SOME(errorBody, status.errorBody) {
           auto out = response.reject(status.statusCode, status.statusText, *status.headers,
               errorBody->tryGetLength());
-          return errorBody->pumpTo(*out).then([](uint64_t) -> kj::Promise<void> {
-            return kj::READY_NOW;
-          }).attach(kj::mv(out), kj::mv(errorBody));
+          auto& errorBodyRef = *errorBody;
+          return pumpWholeBody(errorBodyRef, kj::mv(out)).attach(kj::mv(errorBody));
         } else {
           response.reject(status.statusCode, status.statusText, *status.headers, (uint64_t)0);
           return kj::READY_NOW;

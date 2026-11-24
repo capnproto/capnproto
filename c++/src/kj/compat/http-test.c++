@@ -5715,6 +5715,130 @@ KJ_TEST("HttpServer sends nothing when a service aborts its response before any 
   }
 }
 
+class IgnoringErrorHandler final: public HttpServerErrorHandler {
+  // Accepts application errors without logging, and without sending an error response.
+public:
+  kj::Promise<void> handleApplicationError(
+      kj::Exception exception, kj::Maybe<HttpService::Response&> response) override {
+    ++errorCount;
+    return kj::READY_NOW;
+  }
+
+  uint errorCount = 0;
+};
+
+KJ_TEST("newHttpService() adapter does not end a response cleanly when the inner body fails") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable table;
+
+  auto originPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto innerClient = newHttpClient(table, *originPipe.ends[0]);
+  auto adapter = newHttpService(*innerClient);
+
+  IgnoringErrorHandler errorHandler;
+  HttpServerSettings settings;
+  settings.errorHandler = errorHandler;
+  HttpServer server(timer, table, *adapter, settings);
+  auto clientPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto listening = server.listenHttp(kj::mv(clientPipe.ends[0]));
+
+  auto writing = clientPipe.ends[1]->write("GET / HTTP/1.1\r\nHost: synthetic\r\n\r\n"_kjb);
+  auto raw = clientPipe.ends[1]->readAllText();
+
+  // The origin sends one chunk of a chunked response, then disconnects before the last chunk.
+  expectRead(*originPipe.ends[1], "GET / HTTP/1.1\r\nHost: synthetic\r\n\r\n").wait(waitScope);
+  originPipe.ends[1]->write(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nprefix\r\n"_kjb).wait(waitScope);
+  originPipe.ends[1] = nullptr;
+
+  auto text = raw.wait(waitScope);
+  KJ_EXPECT(text.startsWith("HTTP/1.1 200 OK\r\n"), text);
+  KJ_EXPECT(text.endsWith("\r\n\r\n6\r\nprefix\r\n"), text);
+  KJ_EXPECT(errorHandler.errorCount == 1);
+  writing.wait(waitScope);
+  listening.wait(waitScope);
+}
+
+KJ_TEST("newHttpService() adapter does not end a request body cleanly when the outer body fails") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable table;
+
+  auto originPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto innerClient = newHttpClient(table, *originPipe.ends[0]);
+  auto adapter = newHttpService(*innerClient);
+  auto originRaw = originPipe.ends[1]->readAllText();
+
+  IgnoringErrorHandler errorHandler;
+  HttpServerSettings settings;
+  settings.errorHandler = errorHandler;
+  HttpServer server(timer, table, *adapter, settings);
+  auto clientPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto listening = server.listenHttp(kj::mv(clientPipe.ends[0]));
+
+  // The client sends one chunk of a chunked request body, then stops sending before the last
+  // chunk.
+  clientPipe.ends[1]->write(
+      "POST / HTTP/1.1\r\nHost: synthetic\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n"_kjb)
+      .wait(waitScope);
+  clientPipe.ends[1]->shutdownWrite();
+  clientPipe.ends[1]->readAllText().wait(waitScope);
+  listening.wait(waitScope);
+  KJ_EXPECT(errorHandler.errorCount == 1);
+
+  // A truncated request must not leave the connection looking reusable, or the next request
+  // would flush a terminating chunk for it.
+  KJ_EXPECT_THROW_MESSAGE("previous request body has been fully written",
+      innerClient->request(HttpMethod::GET, "/", HttpHeaders(table)));
+
+  adapter = nullptr;
+  innerClient = nullptr;
+  originPipe.ends[0] = nullptr;
+  auto text = originRaw.wait(waitScope);
+  KJ_EXPECT(text.startsWith("POST / HTTP/1.1\r\n"), text);
+  KJ_EXPECT(text.endsWith("\r\n\r\n3\r\nfoo\r\n"), text);
+}
+
+KJ_TEST("newHttpService() adapter aborts the request body when the request is canceled") {
+  class UnusedResponse final: public HttpService::Response {
+  public:
+    kj::Own<kj::AsyncOutputStream> send(uint statusCode, kj::StringPtr statusText,
+        const HttpHeaders& headers, kj::Maybe<uint64_t> expectedBodySize) override {
+      KJ_FAIL_ASSERT("unexpected response");
+    }
+    kj::Own<WebSocket> acceptWebSocket(const HttpHeaders& headers) override {
+      KJ_FAIL_ASSERT("unexpected WebSocket");
+    }
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto originPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto innerClient = newHttpClient(table, *originPipe.ends[0]);
+  auto adapter = newHttpService(*innerClient);
+  auto originRaw = originPipe.ends[1]->readAllText();
+
+  auto requestBody = kj::newOneWayPipe();
+  UnusedResponse response;
+  {
+    auto request = adapter->request(
+        HttpMethod::POST, "/", HttpHeaders(table), *requestBody.in, response);
+    requestBody.out->write("foo"_kjb).wait(waitScope);
+    // Dropping `request` cancels it while the request body is still being pumped.
+  }
+
+  KJ_EXPECT_THROW_MESSAGE("previous request body has been fully written",
+      innerClient->request(HttpMethod::GET, "/", HttpHeaders(table)));
+
+  adapter = nullptr;
+  innerClient = nullptr;
+  originPipe.ends[0] = nullptr;
+  auto text = originRaw.wait(waitScope);
+  KJ_EXPECT(text == "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n", text);
+}
+
 KJ_TEST("HttpServer rejects negative Content-Length") {
   KJ_HTTP_TEST_SETUP_IO;
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
