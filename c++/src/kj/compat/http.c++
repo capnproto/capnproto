@@ -2737,12 +2737,22 @@ public:
     inner.setCurrentWrapper(weakInner);
   }
   void abortWrite(kj::Exception&& exception) override {
+    // Marks the message broken, so the connection is closed rather than the body ended. Later
+    // operations on this stream fail with `exception`. A write or pump already in progress is not
+    // interrupted; it fails with `exception` the next time it touches this stream.
     if (finished || weakInner == kj::none) return;
     auto& inner = getInner();
     inner.unsetCurrentWrapper(weakInner);
     finished = true;
+    abortReason = kj::mv(exception);
     // Do not let a chunked writer's destructor finish an aborted body successfully.
     inner.abortBody();
+  }
+
+  Promise<void> whenWriteDisconnected() override {
+    // Once aborted, writes can no longer succeed, which is the condition this reports.
+    if (abortReason != kj::none) return kj::READY_NOW;
+    return getInner().whenWriteDisconnected();
   }
 
   ~HttpEntityBodyWriter() noexcept(false) {
@@ -2762,6 +2772,8 @@ protected:
   HttpOutputStream& getInner() {
     KJ_IF_SOME(i, weakInner) {
       return i;
+    } else KJ_IF_SOME(e, abortReason) {
+      kj::throwFatalException(e.clone());
     } else if (finished) {
       // This is a bug in the implementations in this file, not the app.
       KJ_FAIL_ASSERT("bug in KJ HTTP: tried to access inner stream after it had been released");
@@ -2779,9 +2791,20 @@ protected:
 
   inline bool alreadyDone() { return weakInner == kj::none; }
 
+  kj::Maybe<const kj::Exception&> getAbortReason() const { return abortReason; }
+
+  void throwIfAborted() {
+    // For checks that must come before any other error, so that an aborted body reports the
+    // abort reason.
+    KJ_IF_SOME(e, abortReason) {
+      kj::throwFatalException(e.clone());
+    }
+  }
+
 private:
   kj::Maybe<HttpOutputStream&> weakInner;
   bool finished = false;
+  kj::Maybe<kj::Exception> abortReason;
 };
 
 class HttpNullEntityWriter final: public kj::AsyncOutputStream {
@@ -2827,6 +2850,7 @@ public:
 
   Promise<void> write(ArrayPtr<const byte> buffer) override {
     if (buffer == nullptr) co_return;
+    throwIfAborted();
     KJ_REQUIRE(buffer.size() <= length, "overwrote Content-Length");
     length -= buffer.size();
 
@@ -2839,6 +2863,7 @@ public:
     for (auto& piece: pieces) size += piece.size();
 
     if (size == 0) co_return;
+    throwIfAborted();
     KJ_REQUIRE(size <= length, "overwrote Content-Length");
     length -= size;
 
@@ -2879,6 +2904,7 @@ public:
 
   Promise<uint64_t> pumpFrom(AsyncInputStream& input, uint64_t amount) {
     if (amount == 0) co_return 0;
+    throwIfAborted();
 
     bool overshot = amount > length;
     if (overshot) {
@@ -2920,10 +2946,6 @@ public:
     co_return actual;
   }
 
-  Promise<void> whenWriteDisconnected() override {
-    return getInner().whenWriteDisconnected();
-  }
-
 private:
   uint64_t length;
 };
@@ -2944,6 +2966,9 @@ public:
 
   Promise<void> write(ArrayPtr<const byte> buffer) override {
     if (buffer == nullptr) return kj::READY_NOW;  // can't encode zero-size chunk since it indicates EOF.
+    // Reject rather than throw: a pipe that delivers a pump's data by calling write() does not
+    // settle the pump if write() throws.
+    KJ_IF_SOME(e, getAbortReason()) return e.clone();
 
     auto header = kj::str(kj::hex(buffer.size()), "\r\n");
     auto parts = kj::heapArray<ArrayPtr<const byte>>(3);
@@ -2960,6 +2985,7 @@ public:
     for (auto& piece: pieces) size += piece.size();
 
     if (size == 0) return kj::READY_NOW;  // can't encode zero-size chunk since it indicates EOF.
+    KJ_IF_SOME(e, getAbortReason()) return e.clone();
 
     auto header = kj::str(kj::hex(size), "\r\n");
     auto partsBuilder = kj::heapArrayBuilder<ArrayPtr<const byte>>(pieces.size() + 2);
@@ -3020,17 +3046,14 @@ public:
     auto actual = co_await getInner().pumpBodyFrom(input, length);
 
     if (actual < length) {
-      getInner().abortBody();
-      KJ_FAIL_REQUIRE(
+      auto exception = KJ_EXCEPTION(FAILED,
           "value returned by input.tryGetLength() was greater than actual bytes transferred");
+      abortWrite(exception.clone());
+      kj::throwFatalException(kj::mv(exception));
     }
 
     getInner().writeBodyData(kj::str("\r\n"));
     co_return actual;
-  }
-
-  Promise<void> whenWriteDisconnected() override {
-    return getInner().whenWriteDisconnected();
   }
 };
 
