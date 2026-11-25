@@ -359,6 +359,8 @@ public:
     return kj::none;
   };
 
+  kj::Maybe<capnp::WebSocket::Client> getOut() { return out; }
+
 private:
   kj::Maybe<kj::Own<kj::WebSocket>> in;   // One end of a WebSocketPipe, used only for receiving.
   kj::Maybe<capnp::WebSocket::Client> out;  // Used only for sending.
@@ -1092,6 +1094,27 @@ private:
 
 capnp::HttpService::Client HttpOverCapnpFactory::kjToCapnp(kj::Own<kj::HttpService> service) {
   return kj::heap<CapnpToKjHttpServiceAdapter>(*this, kj::mv(service));
+}
+
+kj::Maybe<capnp::WebSocket::Client> HttpOverCapnpFactory::tryGetDownSocket(
+    kj::WebSocket& webSocket) {
+  KJ_IF_SOME(adapter, kj::dynamicDowncastIfAvailable<KjToCapnpWebSocketAdapter>(webSocket)) {
+    return adapter.getOut();
+  }
+  return kj::none;
+}
+
+HttpOverCapnpFactory::ServerWebSocket HttpOverCapnpFactory::newServerWebSocket(
+    capnp::WebSocket::Client downSocket) {
+  kj::Maybe<capnp::WebSocket::Client> upSocket;
+  auto webSocket = connectWebSocket([&](capnp::WebSocket::Client up) {
+    upSocket = kj::mv(up);
+    return kj::mv(downSocket);
+  });
+  return ServerWebSocket {
+    .webSocket = kj::mv(webSocket),
+    .upSocket = KJ_ASSERT_NONNULL(kj::mv(upSocket)),
+  };
 }
 
 // =======================================================================================

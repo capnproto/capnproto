@@ -95,6 +95,26 @@ public:
   // connected the same way, so a pump between the returned WebSocket and another one that
   // HttpOverCapnpFactory made shortens the path.
 
+  static kj::Maybe<capnp::WebSocket::Client> tryGetDownSocket(kj::WebSocket& webSocket);
+  // If `webSocket` was returned by `acceptWebSocket()` on the response of a request that arrived
+  // through `kjToCapnp()`, or by `newServerWebSocket()`, returns the capability it sends messages
+  // to: the `downSocket` that the client returned from `startWebSocket()`. Returns kj::none for
+  // any other WebSocket, including one wrapped by another implementation, and once the WebSocket
+  // has been disconnected.
+
+  struct ServerWebSocket {
+    kj::Own<kj::WebSocket> webSocket;
+    // Receives the messages the client sends to `upSocket`, and sends messages to `downSocket`.
+
+    capnp::WebSocket::Client upSocket;
+    // The capability the client sends its messages to.
+  };
+
+  static ServerWebSocket newServerWebSocket(capnp::WebSocket::Client downSocket);
+  // Like `connectWebSocket()`, for a peer whose capability is already in hand: for example, to
+  // continue a WebSocket on a new server whose client already hosts `downSocket`. Hand `upSocket`
+  // to the client to complete it.
+
 private:
   ByteStreamFactory& streamFactory;
   const kj::HttpHeaderTable& headerTable;
