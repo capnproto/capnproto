@@ -1471,45 +1471,44 @@ private:
 
       bool isSameConnection = false;
       bool needsEmbargo = false;
-      KJ_IF_SOME(rpcReplacement, connectionState->unwrapIfSameNetwork(*replacement)) {
-        if (rpcReplacement.isOnConnection(*connectionState)) {
-          isSameConnection = true;
+      KJ_IF_SOME(rpcReplacement, connectionState->unwrapIfSameConnection(*replacement)) {
+        isSameConnection = true;
 
-          // We resolved to some other RPC capability hosted by the same peer.
-          //
-          // It's possible we resolved to a remote promise. If *that* promise eventually resolves
-          // back to us, we'll need a disembargo. Luckily, we know that the other promise cannot have
-          // resolved yet, due to the requirement that a `CapDescriptor` cannot reference an
-          // already-resolved promise. So, we don't need to start a disembargo now; we can simply
-          // rely on the other promise applying a disembargo later. To make sure that happens,
-          // we need to propagate our `receivedCall` flag to it.
-          //
-          // (And if `rpcReplacement` is *not* a promise then no embargo is needed because the
-          // capability cannot resolve back to point to us later. It's remote over the same
-          // connection and therefore calls will stay ordered naturally.)
-          //
-          // Exception: The remote end may have resolved us to a capability that it *thought*
-          // pointed back to us, but that capability itself was a promise which we subsequently
-          // resolved *back* to the remote. In this case, even though we are resolving one promise
-          // to another on the same connection, an embargo is still needed, because the remote end
-          // didn't know that it was resolving back to itself and will be forwarding pipelined
-          // calls our way in the meantime.
-          needsEmbargo = rpcReplacement.promiseResolvedToThis(receivedCall);
-        } else {
-          // Resolved to a thard-party capability. The three-party handoff mechanism takes care
-          // of embargoing this.
-        }
+        // We resolved to some other RPC capability hosted by the same peer.
+        //
+        // It's possible we resolved to a remote promise. If *that* promise eventually resolves
+        // back to us, we'll need a disembargo. Luckily, we know that the other promise cannot have
+        // resolved yet, due to the requirement that a `CapDescriptor` cannot reference an
+        // already-resolved promise. So, we don't need to start a disembargo now; we can simply
+        // rely on the other promise applying a disembargo later. To make sure that happens,
+        // we need to propagate our `receivedCall` flag to it.
+        //
+        // (And if `rpcReplacement` is *not* a promise then no embargo is needed because the
+        // capability cannot resolve back to point to us later. It's remote over the same
+        // connection and therefore calls will stay ordered naturally.)
+        //
+        // Exception: The remote end may have resolved us to a capability that it *thought*
+        // pointed back to us, but that capability itself was a promise which we subsequently
+        // resolved *back* to the remote. In this case, even though we are resolving one promise
+        // to another on the same connection, an embargo is still needed, because the remote end
+        // didn't know that it was resolving back to itself and will be forwarding pipelined
+        // calls our way in the meantime.
+        needsEmbargo = rpcReplacement.promiseResolvedToThis(receivedCall);
+      } else if (replacement->isNull() || replacement->isError()) {
+        // Null or broken capabilities appear to be local capabilities, but they aren't really.
+        // Rather, they are capabilities that are "passed by value". Sending a disembargo to them
+        // wouldn't work since the other end doesn't see these capabilities as pointing back to
+        // us so wouldn't reflect the disembargo. Luckily, there's no need: call ordering is
+        // irrelevant for these since they are just going to reject all calls anyway, so we
+        // do not need to worry about embargoing them.
       } else {
-        if (replacement->isNull() || replacement->isError()) {
-          // Null or broken capabilities appear to be local capabilities, but they aren't really.
-          // Rather, they are capabilities that are "passed by value". Sending a disembargo to them
-          // wouldn't work since the other end doesn't see these capabilities as pointing back to
-          // us so wouldn't reflect the disembargo. Luckily, there's no need: call ordering is
-          // irrelevant for these since they are just going to reject all calls anyway, so we
-          // do not need to worry about embargoing them.
-        } else {
-          needsEmbargo = receivedCall;
-        }
+        // The new capability is local, or on another connection that we forward to. The peer
+        // can only have described the latter as `receiverHosted` or `receiverAnswer`, meaning
+        // one of our own exports or answers. (A `ThirdPartyCapDescriptor` produces a
+        // `DeferredThirdPartyClient` on this connection, which is handled above.) Either way,
+        // as far as the peer is concerned, the promise now points back to us, so calls we made
+        // on it earlier are on their way back to us, and new calls must not overtake them.
+        needsEmbargo = receivedCall;
       }
 
       // If the promise was used for streaming calls, it will have a `flowController` that might
@@ -1535,10 +1534,10 @@ private:
       }
 
       if (needsEmbargo && connectionState->connection.is<Connected>()) {
-        // The new capability is hosted locally, not on the remote machine.  And, we had made calls
-        // to the promise.  We need to make sure those calls echo back to us before we allow new
-        // calls to go directly to the local capability, so we need to set a local embargo and send
-        // a `Disembargo` to echo through the peer.
+        // The new capability is not hosted by the peer: it's local, or on another connection that
+        // we forward to. And, we had made calls to the promise.  We need to make sure those calls
+        // echo back to us before we allow new calls to go directly to the new capability, so we
+        // need to set a local embargo and send a `Disembargo` to echo through the peer.
 
         auto message = connectionState->connection.get<Connected>().connection->newOutgoingMessage(
             messageSizeHint<rpc::Disembargo>() + MESSAGE_TARGET_SIZE_HINT);
