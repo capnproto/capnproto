@@ -558,6 +558,10 @@ public:
       // All current questions complete with exceptions.
       kj::Vector<kj::Own<QuestionRef>> questionsToReject;
       questions.forEach([&](QuestionId id, Question& question) {
+        KJ_IF_SOME(vine, question.vine) {
+          clientsToRelease.add(kj::mv(vine));
+        }
+
         KJ_IF_SOME(questionRef, question.selfRef) {
           // QuestionRef still present.
 
@@ -726,6 +730,13 @@ private:
     // * The `Return` message had the `noFinishNeeded` hint.
     // * Our attempt to send the `Call` threw an exception, therefore the peer never even received
     //   the call in the first place and would not expect a `Finish`.
+
+    kj::Maybe<kj::Own<ClientHook>> vine;
+    // If this question is an `Accept`, the vine of the capability being accepted. The introducer
+    // finishes its `Provide` once we drop the vine, so we hold it until the `Accept` returns.
+    // That may be after we've sent `Finish`: calls pipelined on the `Accept` are still on their
+    // way, and they can only be delivered if the host can still match the `Accept` to the
+    // `Provide`.
 
     inline bool operator==(decltype(nullptr)) const {
       return !isAwaitingReturn && selfRef == kj::none;
@@ -2537,14 +2548,9 @@ private:
           QuestionId questionId;
           auto& question = other.questions.next(questionId);
           question.isAwaitingReturn = true;
-          auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Own<RpcResponse>>>();
-          auto questionRef = kj::refcounted<QuestionRef>(other, questionId, kj::mv(paf.fulfiller));
+          question.vine = kj::mv(vine);
+          auto questionRef = kj::refcounted<QuestionRef>(other, questionId, kj::none);
           question.selfRef = *questionRef;
-
-          // Drop the vine as soon as the Accept completes (or is canceled), which lets the
-          // introducer know that it can finish out the Provide.
-          tasks.add(paf.promise.then([vine = kj::mv(vine)](kj::Own<RpcResponse>&&) {},
-                                     [](kj::Exception&&) {}));
 
           // Send the Accept message.
           {
@@ -2562,7 +2568,9 @@ private:
             acceptMsg->send();
           }
 
-          // Construct the ClientHook representing all this.
+          // Construct the ClientHook representing all this. (The question holds the vine, and
+          // drops it when the Accept returns, which lets the introducer know that it can finish
+          // out the Provide.)
           return questionRef->newPipelinedPromise(nullptr);
         } else {
           // We've been introduced to ourselves. A corresponding `Provide` message will come
@@ -4425,6 +4433,7 @@ private:
     kj::Array<ExportId> exportsToRelease;
     KJ_DEFER(releaseExports(exportsToRelease));
     kj::Maybe<decltype(Answer::task)> promiseToRelease;
+    kj::Maybe<kj::Own<ClientHook>> vineToRelease;
 
     QuestionId questionId = ret.getAnswerId();
     if (questions.isHigh(questionId)) {
@@ -4461,6 +4470,7 @@ private:
     KJ_IF_SOME(question, questions.find(questionId)) {
       KJ_REQUIRE(question.isAwaitingReturn, "Duplicate Return.");
       question.isAwaitingReturn = false;
+      vineToRelease = kj::mv(question.vine);
 
       if (ret.getReleaseParamCaps()) {
         exportsToRelease = kj::mv(question.paramExports);
