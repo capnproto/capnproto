@@ -4212,8 +4212,8 @@ KJ_TEST("calls pipelined on a returned promise follow the export it resolves to"
 // stops at the first failed run and logs its operations, unless CAPNP_RPC_FUZZ_KEEP_GOING=1,
 // which makes it run them all and list the seeds that failed, to compare sweeps.
 //
-// The test doesn't run by default yet, because it still finds bugs. Set CAPNP_RPC_FUZZ_RUNS to
-// run it, and sweep many seeds after changing anything that affects ordering.
+// By default only a few runs happen, to keep this a small test. Sweep many more seeds with
+// CAPNP_RPC_FUZZ_RUNS after changing anything that affects ordering.
 
 class SplitMix64 {
 public:
@@ -4729,7 +4729,7 @@ uint64_t rpcFuzzEnv(const char* name, uint64_t defaultValue) {
 
 KJ_TEST("randomized call ordering and completion") {
   uint64_t firstSeed = rpcFuzzEnv("CAPNP_RPC_FUZZ_SEED", 1);
-  uint64_t runs = rpcFuzzEnv("CAPNP_RPC_FUZZ_RUNS", 0);
+  uint64_t runs = rpcFuzzEnv("CAPNP_RPC_FUZZ_RUNS", 20);
   bool dump = rpcFuzzEnv("CAPNP_RPC_FUZZ_DUMP", 0) != 0;
   uint steps = rpcFuzzEnv("CAPNP_RPC_FUZZ_STEPS", 150);
   bool keepGoing = rpcFuzzEnv("CAPNP_RPC_FUZZ_KEEP_GOING", 0) != 0;
