@@ -209,6 +209,14 @@ public:
   // Send the message, or at least put it in a queue to be sent later.  Note that the builder
   // returned by `getBody()` remains valid at least until the `OutgoingRpcMessage` is destroyed.
 
+  virtual void sendDeferred() { send(); }
+  // Like send(), for a message that reports a failure. What made a call fail often makes the vat
+  // send more, later in the same burst of work: a capability that the failure broke resolves to
+  // an error, for instance. The peer should have those messages by the time it acts on the
+  // failure. So an implementation that sometimes writes its queue while the event loop still has
+  // work queued (see WriteBatchTrigger) must write this message, and the rest of its queue, only
+  // once the event loop's queue is empty.
+
   virtual size_t sizeInWords() = 0;
   // Get the total size of the message, for flow control purposes. Although the caller could
   // also call getBody().targetSize(), doing that would walk the message tree, whereas typical
