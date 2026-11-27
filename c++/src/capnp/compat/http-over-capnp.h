@@ -63,10 +63,26 @@ public:
     // LEVEL_2, then your clients will have to stick to Cap'n Proto 1.x until those servers are all
     // updated.
 
-    LEVEL_2
+    LEVEL_2,
     // Use request(). This is more efficient than startRequest() but won't work with old peers that
     // only implement startRequest().
+
+    LEVEL_3
+    // When serving a request, send a response body of known, small size inside startResponse(),
+    // as `HttpResponse.inlineBody`, when the application has written all of it by the time the
+    // event loop next goes idle. This saves the calls that otherwise stream the body.
+    //
+    // This level does not break compatibility with a peer that fills in its own requests: a
+    // server only sends such a response to a client whose request says that it reads one
+    // (`HttpRequest.maxResponseForm`), and answers every other client as at LEVEL_2. The clients
+    // that this class makes say so, and read such responses, at every level. The exception is an
+    // intermediary that copies the `HttpRequest` it received into a request of its own and
+    // implements `ClientRequestContext` itself: it passes the announcement on, so it has to read
+    // `inlineBody`, or clear the field, before a server behind it uses this level.
   };
+
+  static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
+  // The largest response body that LEVEL_3 sends inline.
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);
@@ -83,6 +99,8 @@ public:
   // Returned headers may alias into `capnpHeaders`.
 
 private:
+  class InlineResponseBody;
+
   ByteStreamFactory& streamFactory;
   const kj::HttpHeaderTable& headerTable;
   OptimizationLevel peerOptimizationLevel;

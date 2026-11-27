@@ -156,6 +156,22 @@ struct HttpRequest {
 
   methodName @5 :Text;
   # The method's name, if `method` is `other`. Null otherwise.
+
+  maxResponseForm @6 :UInt8;
+  # The highest form of response that the client reads: one of the `responseForm` constants
+  # below. Each form includes the ones before it, and the server uses none above this one. A
+  # client that does not set the field, as one that predates it, gets `responseFormStreamed`.
+  #
+  # An intermediary that passes a request on with the value it received has to relay the response
+  # in whichever of those forms it arrives.
+
+  const responseFormStreamed :UInt8 = 0;
+  # `startResponse()` carries the status and headers, and returns the stream that the server
+  # writes the body to.
+
+  const responseFormInlineBody :UInt8 = 1;
+  # `startResponse()` may also carry the body, in `HttpResponse.inlineBody`, and then returns no
+  # stream.
 }
 
 struct HttpResponse {
@@ -168,6 +184,15 @@ struct HttpResponse {
     unknown @3 :Void;   # e.g. due to transfer-encoding: chunked
     fixed @4 :UInt64;   # e.g. due to content-length
   }
+
+  inlineBody @5 :Data;
+  # If non-null, the response body. `startResponse()` then returns no `body` stream. `bodySize` is
+  # `fixed`; if `inlineBody` is shorter than that, the body ended early, as if the stream had been
+  # dropped at that point.
+  #
+  # Only sent in `startResponse()`, and only if the request's `maxResponseForm` is at least
+  # `responseFormInlineBody`: a client that does not know this field returns a stream, which is
+  # then dropped unused, and sees the body end before its first byte.
 }
 
 enum HttpMethod {
