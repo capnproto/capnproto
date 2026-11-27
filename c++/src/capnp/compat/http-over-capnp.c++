@@ -440,6 +440,24 @@ public:
     return kj::READY_NOW;
   }
 
+  void deliverReturnedResponse(capnp::HttpResponse::Reader rpcResponse) {
+    // The response came back as the result of request() (LEVEL_4), not through startResponse().
+    KJ_REQUIRE(!sentResponse, "already called startResponse() or startWebSocket()");
+    sentResponse = true;
+
+    auto bodySize = rpcResponse.getBodySize();
+    kj::Maybe<uint64_t> expectedSize;
+    if (bodySize.isFixed()) {
+      expectedSize = bodySize.getFixed();
+    }
+
+    auto bodyStream = kjResponse.send(rpcResponse.getStatusCode(), rpcResponse.getStatusText(),
+        factory.capnpToKj(rpcResponse.getHeaders()), expectedSize);
+
+    // No stream comes with a returned response, so a null `inlineBody` is an empty body.
+    responsePumpTask = writeInlineBody(kj::mv(bodyStream), rpcResponse.getInlineBody());
+  }
+
   kj::Promise<void> startWebSocket(StartWebSocketContext context) override {
     KJ_REQUIRE(!sentResponse, "already called startResponse() or startWebSocket()");
     sentResponse = true;
@@ -636,7 +654,7 @@ public:
     setHttpMethod(metadata, method);
     metadata.setUrl(url);
     // Reading a response does not depend on the level, so this is the same at every level.
-    metadata.setMaxResponseForm(capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY);
+    metadata.setMaxResponseForm(capnp::HttpRequest::RESPONSE_FORM_RETURNED);
     metadata.adoptHeaders(factory.headersToCapnp(
         headers, Orphanage::getForMessageContaining(metadata)));
 
@@ -731,7 +749,10 @@ public:
     // Wait for the server to indicate completion. Meanwhile, if the
     // promise is canceled from the client side, we propagate cancellation naturally.
     KJ_TRY {
-      co_await pipeline;
+      auto results = co_await pipeline;
+      if (results.hasResponse()) {
+        context.deliverReturnedResponse(results.getResponse());
+      }
     } KJ_CATCH(exception) {
       if (exception.getType() == kj::Exception::Type::OVERLOADED &&
           context.hasStartedWebSocket()) {
@@ -871,6 +892,29 @@ void dontWaitForRpc(kj::Promise<T> promise) {
 
 }  // namespace
 
+struct HttpOverCapnpFactory::ReturnedResponse final: public kj::Refcounted {
+  // Where a complete response waits, at LEVEL_4, to see which comes first. If request() finishes,
+  // the response becomes the call's result. If the event loop goes idle, the response is sent
+  // with startResponse().
+
+  bool open = true;  // false once request() has finished, after which nothing more is held
+  kj::Maybe<StartResponseRequest> held;
+  kj::Promise<void> idleTask = nullptr;
+
+  void hold(StartResponseRequest request) {
+    held = kj::mv(request);
+    idleTask = kj::evalLast([this]() { sendHeld(); }).eagerlyEvaluate(nullptr);
+  }
+
+  void sendHeld() {
+    KJ_IF_SOME(h, held) {
+      auto request = kj::mv(h);
+      held = kj::none;
+      dontWaitForRpc(request.send());
+    }
+  }
+};
+
 class HttpOverCapnpFactory::InlineResponseBody final: public ExplicitEndOutputStream {
   // The body stream of a response that may be sent inside startResponse() (LEVEL_3).
   //
@@ -896,11 +940,14 @@ class HttpOverCapnpFactory::InlineResponseBody final: public ExplicitEndOutputSt
   // For an inline body, end() only needs to send the response if it is still pending.
   // After fallback, end() waits for the buffered bytes and forwards the close to the stream.
   // Dropping the writer also lets the buffered bytes drain before dropping the stream.
+  //
+  // If the response may be returned (LEVEL_4), a complete one is handed to `ReturnedResponse`
+  // rather than sent; see there.
 
 public:
   InlineResponseBody(HttpOverCapnpFactory& factory, StartResponseRequest request,
-                     uint64_t expectedSize)
-      : factory(factory),
+                     uint64_t expectedSize, kj::Maybe<kj::Own<ReturnedResponse>> returned)
+      : factory(factory), returned(kj::mv(returned)),
         state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none }),
         idleTask(kj::evalLast([this]() { startStreaming(); }).eagerlyEvaluate(nullptr)) {}
 
@@ -1004,11 +1051,12 @@ private:
   };
 
   struct Done {
-    // The response was sent with its body inline, or the sink was closed with end(). Nothing
-    // more can be written.
+    // The response left this object with its body inline, sent or handed to `returned`, or the
+    // sink was closed with end(). Nothing more can be written.
   };
 
   HttpOverCapnpFactory& factory;
+  kj::Maybe<kj::Own<ReturnedResponse>> returned;  // set if the response may be returned
   kj::OneOf<Pending, Streaming, Done> state;
 
   kj::Promise<void> idleTask;
@@ -1043,16 +1091,25 @@ private:
   }
 
   void sendInline(Pending& pending) {
+    bool complete = pending.buffered.size() == pending.expectedSize;
     pending.request.getResponse().setInlineBody(pending.buffered.asPtr());
     auto request = kj::mv(pending.request);
     auto disconnect = kj::mv(pending.earlyDisconnect);
     // The request has its own copy of the body, so this also frees the buffer.
     state = Done();
     idleTask = nullptr;
-    dontWaitForRpc(request.send());
     KJ_IF_SOME(d, disconnect) {
       d.fulfiller->fulfill(kj::NEVER_DONE);
     }
+    if (complete) {
+      KJ_IF_SOME(r, returned) {
+        if (r->open) {
+          r->hold(kj::mv(request));
+          return;
+        }
+      }
+    }
+    dontWaitForRpc(request.send());
   }
 
   void startStreaming() {
@@ -1143,7 +1200,8 @@ public:
       if (factory.peerOptimizationLevel >= LEVEL_3 &&
           maxResponseForm >= capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY &&
           s > 0 && s <= MAX_INLINE_BODY_SIZE) {
-        return kj::heap<InlineResponseBody>(factory, kj::mv(req), s);
+        return kj::heap<InlineResponseBody>(factory, kj::mv(req), s,
+            returned.map([](kj::Own<ReturnedResponse>& r) { return kj::addRef(*r); }));
       }
     }
 
@@ -1153,6 +1211,13 @@ public:
       dontWaitForRpc(kj::mv(pipeline));
       return result;
     } else {
+      // A response without a body is complete as it is.
+      KJ_IF_SOME(r, returned) {
+        if (r->open) {
+          r->hold(kj::mv(req));
+          return kj::heap<kj::NullStream>();
+        }
+      }
       dontWaitForRpc(req.send());
       return kj::heap<kj::NullStream>();
     }
@@ -1184,6 +1249,7 @@ public:
   uint8_t maxResponseForm;  // the request's `HttpRequest.maxResponseForm`
   capnp::HttpService::ClientRequestContext::Client clientContext;
   bool responseSent = false;
+  kj::Maybe<kj::Own<ReturnedResponse>> returned;  // set if the response may be returned
 };
 
 class HttpOverCapnpFactory::HttpOverCapnpConnectResponseImpl final :
@@ -1283,7 +1349,31 @@ public:
     }
 
     HttpServiceResponseImpl impl(factory, metadata, params.getContext());
+    if (factory.peerOptimizationLevel >= LEVEL_4 &&
+        impl.maxResponseForm >= capnp::HttpRequest::RESPONSE_FORM_RETURNED) {
+      impl.returned = kj::refcounted<ReturnedResponse>();
+    }
+    KJ_SILENCE_DANGLING_ELSE_BEGIN
+    // The KJ_IF_SOME inside KJ_DEFER warns of a dangling else, and silencing it inside KJ_DEFER
+    // does not help, as in kj/async.c++.
+    KJ_DEFER({
+      // If the handler failed or was canceled while a response was waiting, send the response
+      // the ordinary way, as it would have been sent already at a lower level.
+      KJ_IF_SOME(r, impl.returned) {
+        r->open = false;
+        r->sendHeld();
+        r->idleTask = nullptr;
+      }
+    });
+    KJ_SILENCE_DANGLING_ELSE_END
     co_await inner->request(impl.method, impl.url, impl.headers, *requestBody, impl);
+    KJ_IF_SOME(r, impl.returned) {
+      KJ_IF_SOME(held, r->held) {
+        results.setResponse(held.getResponse().asReader());
+        r->held = kj::none;
+        r->idleTask = nullptr;
+      }
+    }
   }
 
   kj::Promise<void> connect(ConnectContext context) override {
