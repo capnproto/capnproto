@@ -1112,6 +1112,463 @@ KJ_TEST("promise cap resolves between starting request and sending it") {
   KJ_EXPECT(n2 == 1, n2);
 }
 
+void stayBusy(kj::WaitScope& waitScope) {
+  // Lets the event loop run for many turns without ever going idle.
+  for (auto i KJ_UNUSED: kj::zeroTo(64)) {
+    kj::yield().wait(waitScope);
+  }
+}
+
+struct DueWrite {
+  // Watches one WriteBatchTrigger::whenDue() promise.
+
+  bool due = false;
+  kj::Promise<void> task;
+
+  DueWrite(WriteBatchTrigger& trigger, size_t queued)
+      : task(trigger.whenDue(queued).then([this]() { due = true; }).eagerlyEvaluate(nullptr)) {}
+};
+
+KJ_TEST("WriteBatchTrigger without a limit is due only when the event loop goes idle") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  KJ_ASSERT(WriteBatchTrigger::getLimit().max == 0);
+
+  WriteBatchTrigger trigger;
+  DueWrite write(trigger, 1);
+  trigger.queueGrew(1000);
+  stayBusy(waitScope);
+  KJ_EXPECT(!write.due);
+
+  waitScope.poll();
+  KJ_EXPECT(write.due);
+}
+
+KJ_TEST("WriteBatchTrigger with a limit is due when the queue fills, and adapts the limit") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+
+  // Starts a write with `queued` messages waiting, lets the queue grow to `grownTo` while the
+  // loop stays busy, and checks that only the last message makes the write due.
+  auto expectFullAt = [&](size_t queued, size_t grownTo) {
+    KJ_CONTEXT(queued, grownTo);
+    DueWrite write(trigger, queued);
+    while (queued < grownTo) {
+      stayBusy(waitScope);
+      KJ_EXPECT(!write.due);
+      trigger.queueGrew(++queued);
+    }
+    stayBusy(waitScope);
+    KJ_EXPECT(write.due);
+  };
+
+  // The limit starts at 2 and doubles each time a queue fills, up to 8.
+  expectFullAt(1, 2);
+  expectFullAt(1, 4);
+  expectFullAt(1, 8);
+  expectFullAt(1, 8);
+
+  // A queue that filled while the previous write was in progress is due at once.
+  expectFullAt(8, 8);
+
+  // Once the loop's queue has been empty, the limit is 2 again, whether or not a write was
+  // waiting.
+  waitScope.poll();
+  expectFullAt(1, 2);
+  {
+    DueWrite write(trigger, 3);
+    stayBusy(waitScope);
+    KJ_EXPECT(!write.due);
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  expectFullAt(1, 2);
+
+  // Growth reported after a write has taken the queue belongs to no write, so it does not count
+  // as a fill: the limit is still 4.
+  trigger.queueGrew(100);
+  expectFullAt(1, 4);
+
+  // Nor does growth reported after a write was abandoned while it waited.
+  waitScope.poll();
+  {
+    DueWrite write(trigger, 1);
+    stayBusy(waitScope);
+    KJ_EXPECT(!write.due);
+  }
+  trigger.queueGrew(100);
+  expectFullAt(1, 2);
+}
+
+KJ_TEST("WriteBatchTrigger's limit grows to `max` without overflowing") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  constexpr uint MAX = kj::maxValue;
+  WriteBatchTrigger::setLimit({.first = 3, .max = MAX});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+  // Each write is due at once and doubles the limit: 3, 6, 12 and so on.
+  size_t limit = 3;
+  for (auto i KJ_UNUSED: kj::zeroTo(40)) {
+    {
+      DueWrite below(trigger, limit - 1);
+      stayBusy(waitScope);
+      KJ_EXPECT(!below.due, limit);
+    }
+    DueWrite at(trigger, limit);
+    stayBusy(waitScope);
+    KJ_ASSERT(at.due, limit);
+    limit = limit > MAX / 2 ? MAX : limit * 2;
+  }
+  KJ_EXPECT(limit == MAX);
+}
+
+KJ_TEST("a WriteBatchTrigger can be destroyed before or after a promise that waits on it") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  {
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite write(*trigger, 1);
+    trigger = nullptr;
+    // The promise still resolves when the loop's queue is empty.
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  {
+    WriteBatchTrigger trigger;
+    { DueWrite write(trigger, 1); }
+    trigger.queueGrew(100);
+  }
+}
+
+KJ_TEST("a WriteBatchTrigger can be destroyed before a promise that no longer waits on it") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  {
+    // The queue filled.
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite write(*trigger, 1);
+    trigger->queueGrew(2);
+    trigger = nullptr;
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  {
+    // The queue is held.
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite write(*trigger, 1);
+    trigger->hold();
+    trigger = nullptr;
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  {
+    // A later promise took over.
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite first(*trigger, 1);
+    DueWrite second(*trigger, 1);
+    trigger = nullptr;
+    waitScope.poll();
+    KJ_EXPECT(first.due);
+    KJ_EXPECT(second.due);
+  }
+}
+
+KJ_TEST("a second WriteBatchTrigger::whenDue() takes over watching the queue") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+  DueWrite first(trigger, 1);
+  auto second = kj::heap<DueWrite>(trigger, 1);
+  trigger.queueGrew(2);
+  stayBusy(waitScope);
+  KJ_EXPECT(!first.due);
+  KJ_EXPECT(second->due);
+
+  // Dropping the second, which is no longer the waiter, leaves a later one in place.
+  DueWrite third(trigger, 1);
+  second = nullptr;
+  trigger.queueGrew(4);
+  stayBusy(waitScope);
+  KJ_EXPECT(third.due);
+
+  waitScope.poll();
+  KJ_EXPECT(first.due);
+}
+
+KJ_TEST("WriteBatchTrigger::hold() keeps a queue from filling until the event loop goes idle") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+  {
+    // A pending write stops watching the queue, and a new one doesn't start.
+    DueWrite pending(trigger, 1);
+    trigger.hold();
+    KJ_EXPECT(trigger.isHeld());
+    trigger.queueGrew(100);
+    DueWrite later(trigger, 100);
+    stayBusy(waitScope);
+    KJ_EXPECT(!pending.due);
+    KJ_EXPECT(!later.due);
+
+    waitScope.poll();
+    KJ_EXPECT(pending.due);
+    KJ_EXPECT(later.due);
+  }
+
+  // Once the loop's queue has been empty, the queue fills at 2 again.
+  KJ_EXPECT(!trigger.isHeld());
+  {
+    DueWrite write(trigger, 1);
+    trigger.queueGrew(2);
+    stayBusy(waitScope);
+    KJ_EXPECT(write.due);
+  }
+
+  // A write that was already due stays due, which is why it has to check isHeld().
+  {
+    DueWrite write(trigger, 1);
+    trigger.queueGrew(4);
+    trigger.hold();
+    stayBusy(waitScope);
+    KJ_EXPECT(write.due);
+    KJ_EXPECT(trigger.isHeld());
+  }
+  waitScope.poll();
+  KJ_EXPECT(!trigger.isHeld());
+}
+
+KJ_TEST("WriteBatchTrigger::hold() does nothing without a limit") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  KJ_ASSERT(WriteBatchTrigger::getLimit().max == 0);
+
+  WriteBatchTrigger trigger;
+  trigger.hold();
+  KJ_EXPECT(!trigger.isHeld());
+}
+
+class GatedTestInterfaceImpl final: public test::TestInterface::Server {
+  // foo() succeeds once `gates[i]` resolves, where `i` is its parameter. bar() fails once
+  // `gates[1]` resolves.
+
+public:
+  using Gates = kj::Maybe<kj::ForkedPromise<void>>[2];
+
+  explicit GatedTestInterfaceImpl(Gates& gates): gates(gates) {}
+
+  kj::Promise<void> foo(FooContext context) override {
+    return gate(context.getParams().getI()).then([context]() mutable {
+      context.getResults().setX("foo");
+    });
+  }
+
+  kj::Promise<void> bar(BarContext context) override {
+    return gate(1).then([]() { KJ_FAIL_REQUIRE("test exception"); });
+  }
+
+private:
+  Gates& gates;
+
+  kj::Promise<void> gate(uint index) {
+    return KJ_ASSERT_NONNULL(gates[index]).addBranch();
+  }
+};
+
+KJ_TEST("TwoPartyVatNetwork writes the return of a failed call only when the event loop goes "
+        "idle") {
+  WriteBatchTrigger::setLimit({.first = 2, .max = 4});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  auto pipe = kj::newTwoWayPipe();
+  GatedTestInterfaceImpl::Gates gates;
+  TwoPartyClient client(*pipe.ends[0]);
+  TwoPartyClient server(
+      *pipe.ends[1], kj::heap<GatedTestInterfaceImpl>(gates), rpc::twoparty::Side::SERVER);
+  auto cap = client.bootstrap().castAs<test::TestInterface>();
+
+  struct Call {
+    bool returned = false;
+    kj::Promise<void> task;
+
+    explicit Call(kj::Promise<void> promise)
+        : task(promise.then([this]() { returned = true; }, [this](kj::Exception&&) {
+            returned = true;
+          }).eagerlyEvaluate(nullptr)) {}
+  };
+
+  // Has the server answer `earlier` successful calls, keeps the loop busy, then has it answer
+  // the calls in `burst` in one burst, where 's' is a call that succeeds and 'f' one that fails,
+  // and keeps the loop busy again. Returns how many calls had returned by then.
+  auto returnedWhileBusy = [&](uint earlier, kj::StringPtr burst) {
+    KJ_CONTEXT(earlier, burst);
+    auto firstGate = kj::newPromiseAndFulfiller<void>();
+    auto secondGate = kj::newPromiseAndFulfiller<void>();
+    gates[0] = firstGate.promise.fork();
+    gates[1] = secondGate.promise.fork();
+
+    kj::Vector<kj::Own<Call>> calls;
+    auto succeed = [&](uint gate) {
+      auto request = cap.fooRequest();
+      request.setI(gate);
+      calls.add(kj::heap<Call>(request.send().ignoreResult()));
+    };
+    for (auto i KJ_UNUSED: kj::zeroTo(earlier)) succeed(0);
+    for (char c: burst) {
+      if (c == 's') {
+        succeed(1);
+      } else {
+        calls.add(kj::heap<Call>(cap.barRequest().send().ignoreResult()));
+      }
+    }
+    // The loop goes idle with every call delivered and no return queued.
+    waitScope.poll();
+
+    firstGate.fulfiller->fulfill();
+    stayBusy(waitScope);
+    secondGate.fulfiller->fulfill();
+    stayBusy(waitScope);
+    uint returned = 0;
+    for (auto& call: calls) returned += call->returned;
+
+    waitScope.poll();
+    for (auto& call: calls) KJ_EXPECT(call->returned);
+    return returned;
+  };
+
+  // Two returns fill the queue, and are written while the loop is busy.
+  KJ_EXPECT(returnedWhileBusy(0, "ss") == 2);
+
+  // Not if the queue also holds the return of a failed call, wherever that is in the queue.
+  KJ_EXPECT(returnedWhileBusy(0, "ff") == 0);
+  KJ_EXPECT(returnedWhileBusy(0, "ssf") == 0);
+
+  // The return of a failed call stops only the write that would have taken it.
+  KJ_EXPECT(returnedWhileBusy(2, "f") == 2);
+}
+
+KJ_TEST("TwoPartyVatNetwork holds a queue that a deferred message joins after it filled") {
+  WriteBatchTrigger::setLimit({.first = 2, .max = 4});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  auto pipe = kj::newTwoWayPipe();
+  TwoPartyVatNetwork network(*pipe.ends[0], rpc::twoparty::Side::CLIENT);
+  MallocMessageBuilder vatId;
+  vatId.initRoot<rpc::twoparty::VatId>().setSide(rpc::twoparty::Side::SERVER);
+  auto connection = KJ_ASSERT_NONNULL(network.connect(vatId.getRoot<rpc::twoparty::VatId>()));
+  connection->setIdle(false);
+
+  bool written = false;
+  kj::byte buffer[1024]{};
+  auto read = pipe.ends[1]->tryRead(buffer, 1, sizeof(buffer)).then([&](size_t) {
+    written = true;
+  }).eagerlyEvaluate(nullptr);
+  auto newMessage = [&]() {
+    auto message = connection->newOutgoingMessage(8);
+    message->getBody().initAs<rpc::Message>().initAbort().setReason("test");
+    return message;
+  };
+
+  // The write is scheduled, and waits for the queue to fill.
+  newMessage()->send();
+  stayBusy(waitScope);
+  KJ_EXPECT(!written);
+
+  // The second message fills the queue. The deferred one joins it before the write runs.
+  newMessage()->send();
+  newMessage()->sendDeferred();
+  stayBusy(waitScope);
+  KJ_EXPECT(!written);
+
+  waitScope.poll();
+  KJ_EXPECT(written);
+}
+
+KJ_TEST("TwoPartyVatNetwork writes a full queue before the event loop goes idle") {
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  for (bool limited: {false, true}) {
+    KJ_CONTEXT(limited);
+    WriteBatchTrigger::setLimit(
+        limited ? WriteBatchTrigger::Limit{.first = 2, .max = 4} : WriteBatchTrigger::Limit{});
+
+    kj::EventLoop loop;
+    kj::WaitScope waitScope(loop);
+    auto pipe = kj::newTwoWayPipe();
+
+    int callCount = 0;
+    TwoPartyClient client(*pipe.ends[0]);
+    TwoPartyClient server(*pipe.ends[1], kj::heap<TestInterfaceImpl>(callCount),
+        rpc::twoparty::Side::SERVER);
+
+    // Get the bootstrap exchange out of the way, and everything it queued written.
+    auto cap = client.bootstrap().castAs<test::TestInterface>();
+    cap.whenResolved().wait(waitScope);
+    waitScope.poll();
+
+    kj::Vector<kj::Promise<void>> calls;
+    auto call = [&](uint count) {
+      for (auto i KJ_UNUSED: kj::zeroTo(count)) {
+        auto request = cap.fooRequest();
+        request.setI(123);
+        request.setJ(true);
+        calls.add(request.send().ignoreResult());
+      }
+      stayBusy(waitScope);
+    };
+    // How many calls have reached the server, given how many would have with the limit.
+    auto expectDelivered = [&](int withLimit, int without) {
+      KJ_EXPECT(callCount == (limited ? withLimit : without), callCount, withLimit, without);
+    };
+
+    // One call is not a full queue, so it waits while the loop stays busy. The second fills it.
+    call(1);
+    expectDelivered(0, 0);
+    call(1);
+    expectDelivered(2, 0);
+
+    // That write started full, so the limit is now 4, where it stays.
+    call(3);
+    expectDelivered(2, 0);
+    call(1);
+    expectDelivered(6, 0);
+    call(3);
+    expectDelivered(6, 0);
+
+    // When the loop goes idle everything is written, and the limit is 2 again.
+    waitScope.poll();
+    expectDelivered(9, 9);
+    call(1);
+    expectDelivered(9, 9);
+    call(1);
+    expectDelivered(11, 9);
+
+    kj::joinPromises(calls.releaseAsArray()).wait(waitScope);
+    KJ_EXPECT(callCount == 11);
+  }
+}
+
 KJ_TEST("write error propagates to read error") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
