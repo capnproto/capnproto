@@ -1112,6 +1112,122 @@ KJ_TEST("promise cap resolves between starting request and sending it") {
   KJ_EXPECT(n2 == 1, n2);
 }
 
+void stayBusy(kj::WaitScope& waitScope) {
+  // Lets the event loop run for many turns without ever going idle.
+  for (auto i KJ_UNUSED: kj::zeroTo(64)) {
+    kj::yield().wait(waitScope);
+  }
+}
+
+struct DueWrite {
+  // Watches one WriteBatchTrigger::whenDue() promise.
+
+  bool due = false;
+  kj::Promise<void> task;
+
+  DueWrite(WriteBatchTrigger& trigger, size_t queued)
+      : task(trigger.whenDue(queued).then([this]() { due = true; }).eagerlyEvaluate(nullptr)) {}
+};
+
+KJ_TEST("WriteBatchTrigger without a limit is due only when the event loop goes idle") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  KJ_ASSERT(WriteBatchTrigger::getLimit().max == 0);
+
+  WriteBatchTrigger trigger;
+  DueWrite write(trigger, 1);
+  trigger.queueGrew(1000);
+  stayBusy(waitScope);
+  KJ_EXPECT(!write.due);
+
+  waitScope.poll();
+  KJ_EXPECT(write.due);
+}
+
+KJ_TEST("WriteBatchTrigger with a limit is due when the queue fills, and adapts the limit") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+
+  // Starts a write with `queued` messages waiting, lets the queue grow to `grownTo` while the
+  // loop stays busy, and checks that only the last message makes the write due.
+  auto expectFullAt = [&](size_t queued, size_t grownTo) {
+    KJ_CONTEXT(queued, grownTo);
+    DueWrite write(trigger, queued);
+    while (queued < grownTo) {
+      stayBusy(waitScope);
+      KJ_EXPECT(!write.due);
+      trigger.queueGrew(++queued);
+    }
+    stayBusy(waitScope);
+    KJ_EXPECT(write.due);
+  };
+
+  // The limit starts at 2 and doubles each time a queue fills, up to 8.
+  expectFullAt(1, 2);
+  expectFullAt(1, 4);
+  expectFullAt(1, 8);
+  expectFullAt(1, 8);
+
+  // A queue that filled while the previous write was in progress is due at once.
+  expectFullAt(8, 8);
+
+  // Once the loop's queue has been empty, the limit is 2 again, whether or not a write was
+  // waiting.
+  waitScope.poll();
+  expectFullAt(1, 2);
+  {
+    DueWrite write(trigger, 3);
+    stayBusy(waitScope);
+    KJ_EXPECT(!write.due);
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  expectFullAt(1, 2);
+
+  // Growth reported after a write has taken the queue belongs to no write, so it does not count
+  // as a fill: the limit is still 4.
+  trigger.queueGrew(100);
+  expectFullAt(1, 4);
+
+  // Nor does growth reported after a write was abandoned while it waited.
+  waitScope.poll();
+  {
+    DueWrite write(trigger, 1);
+    stayBusy(waitScope);
+    KJ_EXPECT(!write.due);
+  }
+  trigger.queueGrew(100);
+  expectFullAt(1, 2);
+}
+
+KJ_TEST("WriteBatchTrigger's limit grows to `max` without overflowing") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  constexpr uint MAX = kj::maxValue;
+  WriteBatchTrigger::setLimit({.first = 3, .max = MAX});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+  // Each write is due at once and doubles the limit: 3, 6, 12 and so on.
+  size_t limit = 3;
+  for (auto i KJ_UNUSED: kj::zeroTo(40)) {
+    {
+      DueWrite below(trigger, limit - 1);
+      stayBusy(waitScope);
+      KJ_EXPECT(!below.due, limit);
+    }
+    DueWrite at(trigger, limit);
+    stayBusy(waitScope);
+    KJ_ASSERT(at.due, limit);
+    limit = limit > MAX / 2 ? MAX : limit * 2;
+  }
+  KJ_EXPECT(limit == MAX);
+}
+
 KJ_TEST("write error propagates to read error") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);

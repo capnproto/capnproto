@@ -87,6 +87,112 @@ void TwoPartyVatNetwork::useAdaptiveFlowControl() {
   adaptiveFlowControlEnabled = true;
 }
 
+static WriteBatchTrigger::Limit writeBatchLimit;
+
+void WriteBatchTrigger::setLimit(Limit limit) {
+  KJ_REQUIRE(limit.max == 0 || (limit.first >= 1 && limit.first <= limit.max),
+      "invalid write batch limit", limit.first, limit.max);
+  writeBatchLimit = limit;
+}
+
+WriteBatchTrigger::Limit WriteBatchTrigger::getLimit() {
+  return writeBatchLimit;
+}
+
+class WriteBatchTrigger::FullWaiter {
+  // The adapter of a whenDue() promise that waits for the queue to fill. It is the trigger's
+  // waiter from when it is created until it is fulfilled, replaced or destroyed, so a promise
+  // that resolved another way or was dropped stops watching the queue by itself.
+  //
+  // The waiter refers to the trigger exactly while the trigger refers to it, so either may be
+  // destroyed first, at any time.
+
+public:
+  FullWaiter(kj::PromiseFulfiller<void>& fulfiller, WriteBatchTrigger& trigger)
+      : fulfiller(fulfiller), trigger(trigger) {
+    trigger.waiter = *this;
+  }
+  ~FullWaiter() noexcept(false) {
+    KJ_IF_SOME(t, trigger) {
+      t.waiter = kj::none;
+    }
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(FullWaiter);
+
+  void fulfill() { fulfiller.fulfill(); }
+  void detach() { trigger = kj::none; }
+
+private:
+  kj::PromiseFulfiller<void>& fulfiller;
+  kj::Maybe<WriteBatchTrigger&> trigger;
+};
+
+WriteBatchTrigger::~WriteBatchTrigger() noexcept(false) {
+  detachWaiter();
+}
+
+void WriteBatchTrigger::detachWaiter() {
+  KJ_IF_SOME(w, waiter) {
+    w.detach();
+    waiter = kj::none;
+  }
+}
+
+size_t WriteBatchTrigger::threshold() const {
+  return grownLimit == 0 ? writeBatchLimit.first : grownLimit;
+}
+
+void WriteBatchTrigger::filled() {
+  auto max = writeBatchLimit.max;
+  auto limit = kj::min(threshold(), max);
+  if (limit < max) {
+    grownLimit = limit > max / 2 ? max : limit * 2;
+    resetWhenQueueEmpty();
+  }
+}
+
+void WriteBatchTrigger::resetWhenQueueEmpty() {
+  if (!resetPending) {
+    resetPending = true;
+    reset = kj::evalLast([this]() {
+      grownLimit = 0;
+      held = false;
+      resetPending = false;
+    }).eagerlyEvaluate(nullptr);
+  }
+}
+
+void WriteBatchTrigger::hold() {
+  if (writeBatchLimit.max != 0) {
+    held = true;
+    detachWaiter();
+    resetWhenQueueEmpty();
+  }
+}
+
+kj::Promise<void> WriteBatchTrigger::whenDue(size_t queued) {
+  // Even a write that is already due replaces the previous waiter.
+  detachWaiter();
+  if (writeBatchLimit.max == 0 || held) {
+    return kj::yieldUntilQueueEmpty();
+  }
+  if (queued >= threshold()) {
+    filled();
+    return kj::READY_NOW;
+  }
+  return kj::yieldUntilQueueEmpty().exclusiveJoin(kj::newAdaptedPromise<void, FullWaiter>(*this));
+}
+
+void WriteBatchTrigger::queueGrew(size_t queued) {
+  KJ_IF_SOME(w, waiter) {
+    if (queued >= threshold()) {
+      w.fulfill();
+      detachWaiter();
+      filled();
+    }
+  }
+}
+
 MessageStream& TwoPartyVatNetwork::getStream() {
   KJ_SWITCH_ONEOF(stream) {
     KJ_CASE_ONEOF(s, MessageStream*) {
