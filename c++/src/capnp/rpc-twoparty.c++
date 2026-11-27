@@ -277,22 +277,31 @@ public:
     }
 
     // Instead of sending each new message as soon as possible, we attempt to batch together small
-    // messages by delaying when we send them using evalLast. This allows us to group together
-    // related small messages, reducing the number of syscalls we make.
+    // messages by delaying when we send them until the event loop goes idle or enough of them
+    // are waiting (see WriteBatchTrigger). This allows us to group together related small
+    // messages, reducing the number of syscalls we make.
     auto& previousWrite = KJ_ASSERT_NONNULL(network.previousWrite, "already shut down");
     bool alreadyPendingSend = !network.queuedMessages.empty();
     network.currentQueueSize += message.sizeInWords() * sizeof(word);
     network.queuedMessages.add(addRefToThis());
     if (alreadyPendingSend) {
-      // The first send sets up an evalLast that will clear out queuedMessages when it's sent.
+      // The first send sets up a delayed write that will clear out queuedMessages when it's sent.
       // If queuedMessages is non-empty, then there must already be a callback waiting to send
       // them.
+      network.writeBatchTrigger.queueGrew(network.queuedMessages.size());
       return;
     }
 
     // On the other hand, if queuedMessages was empty, then we should set up the delayed write.
     network.previousWrite = previousWrite.then([&network = network, sendTime]() {
-      return kj::evalLast([&network, sendTime]() -> kj::Promise<void> {
+      return network.writeBatchTrigger.whenDue(network.queuedMessages.size())
+          .then([&network, sendTime]() -> kj::Promise<void> {
+        if (network.writeBatchTrigger.isHeld()) {
+          // The queue filled, and then a message that must not be written early joined it.
+          return kj::yieldUntilQueueEmpty().then([&network, sendTime]() {
+            return writeQueuedMessages(network, sendTime);
+          });
+        }
         return writeQueuedMessages(network, sendTime);
       }).catch_([&network](kj::Exception&& e) {
         // Since no one checks write failures, we need to propagate them into read failures,
@@ -305,6 +314,11 @@ public:
         kj::throwRecoverableException(kj::mv(e));
       });
     }).eagerlyEvaluate(nullptr);
+  }
+
+  void sendDeferred() override {
+    network.writeBatchTrigger.hold();
+    send();
   }
 
   size_t sizeInWords() override {

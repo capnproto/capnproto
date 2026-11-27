@@ -217,6 +217,10 @@ private:
   kj::Maybe<kj::Exception> readCancelReason;
   // Used to propagate write errors into (permanent) read errors.
 
+  WriteBatchTrigger writeBatchTrigger;
+  // Decides when `queuedMessages` are written. Declared before `previousWrite`, whose promise
+  // waits on it.
+
   kj::Maybe<kj::Promise<void>> previousWrite;
   // Resolves when the previous write completes.  This effectively serves as the write queue.
   // Becomes null when shutdown() is called.
