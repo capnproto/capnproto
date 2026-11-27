@@ -1228,6 +1228,161 @@ KJ_TEST("WriteBatchTrigger's limit grows to `max` without overflowing") {
   KJ_EXPECT(limit == MAX);
 }
 
+KJ_TEST("a WriteBatchTrigger can be destroyed before or after a promise that waits on it") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  {
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite write(*trigger, 1);
+    trigger = nullptr;
+    // The promise still resolves when the loop's queue is empty.
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  {
+    WriteBatchTrigger trigger;
+    { DueWrite write(trigger, 1); }
+    trigger.queueGrew(100);
+  }
+}
+
+KJ_TEST("a WriteBatchTrigger can be destroyed before a promise that no longer waits on it") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  {
+    // The queue filled.
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite write(*trigger, 1);
+    trigger->queueGrew(2);
+    trigger = nullptr;
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  {
+    // The queue is held.
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite write(*trigger, 1);
+    trigger->hold();
+    trigger = nullptr;
+    waitScope.poll();
+    KJ_EXPECT(write.due);
+  }
+  {
+    // A later promise took over.
+    auto trigger = kj::heap<WriteBatchTrigger>();
+    DueWrite first(*trigger, 1);
+    DueWrite second(*trigger, 1);
+    trigger = nullptr;
+    waitScope.poll();
+    KJ_EXPECT(first.due);
+    KJ_EXPECT(second.due);
+  }
+}
+
+KJ_TEST("a second WriteBatchTrigger::whenDue() takes over watching the queue") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+  DueWrite first(trigger, 1);
+  auto second = kj::heap<DueWrite>(trigger, 1);
+  trigger.queueGrew(2);
+  stayBusy(waitScope);
+  KJ_EXPECT(!first.due);
+  KJ_EXPECT(second->due);
+
+  // Dropping the second, which is no longer the waiter, leaves a later one in place.
+  DueWrite third(trigger, 1);
+  second = nullptr;
+  trigger.queueGrew(4);
+  stayBusy(waitScope);
+  KJ_EXPECT(third.due);
+
+  waitScope.poll();
+  KJ_EXPECT(first.due);
+}
+
+KJ_TEST("a write that is due immediately also replaces the previous waiter") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+  DueWrite first(trigger, 1);
+  DueWrite second(trigger, 2);
+  trigger.queueGrew(4);
+  stayBusy(waitScope);
+  KJ_EXPECT(second.due);
+  KJ_EXPECT(!first.due);
+
+  waitScope.poll();
+  KJ_EXPECT(first.due);
+}
+
+KJ_TEST("WriteBatchTrigger::hold() keeps a queue from filling until the event loop goes idle") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  WriteBatchTrigger::setLimit({.first = 2, .max = 8});
+  KJ_DEFER(WriteBatchTrigger::setLimit({}));
+
+  WriteBatchTrigger trigger;
+  {
+    // A pending write stops watching the queue, and a new one doesn't start.
+    DueWrite pending(trigger, 1);
+    trigger.hold();
+    KJ_EXPECT(trigger.isHeld());
+    trigger.queueGrew(100);
+    DueWrite later(trigger, 100);
+    stayBusy(waitScope);
+    KJ_EXPECT(!pending.due);
+    KJ_EXPECT(!later.due);
+
+    waitScope.poll();
+    KJ_EXPECT(pending.due);
+    KJ_EXPECT(later.due);
+  }
+
+  // Once the loop's queue has been empty, the queue fills at 2 again.
+  KJ_EXPECT(!trigger.isHeld());
+  {
+    DueWrite write(trigger, 1);
+    trigger.queueGrew(2);
+    stayBusy(waitScope);
+    KJ_EXPECT(write.due);
+  }
+
+  // A write that was already due stays due, which is why it has to check isHeld().
+  {
+    DueWrite write(trigger, 1);
+    trigger.queueGrew(4);
+    trigger.hold();
+    stayBusy(waitScope);
+    KJ_EXPECT(write.due);
+    KJ_EXPECT(trigger.isHeld());
+  }
+  waitScope.poll();
+  KJ_EXPECT(!trigger.isHeld());
+}
+
+KJ_TEST("WriteBatchTrigger::hold() does nothing without a limit") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  KJ_ASSERT(WriteBatchTrigger::getLimit().max == 0);
+
+  WriteBatchTrigger trigger;
+  trigger.hold();
+  KJ_EXPECT(!trigger.isHeld());
+}
+
 KJ_TEST("write error propagates to read error") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
