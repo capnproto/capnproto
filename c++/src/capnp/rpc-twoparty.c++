@@ -178,26 +178,16 @@ public:
     network.currentQueueSize += message.sizeInWords() * sizeof(word);
     network.queuedMessages.add(addRefToThis());
     if (alreadyPendingSend) {
-      // The first send sets up an evalLast that will clear out pendingMessages when it's sent.
-      // If pendingMessages is non-empty, then there must already be a callback waiting to send
+      // The first send sets up an evalLast that will clear out queuedMessages when it's sent.
+      // If queuedMessages is non-empty, then there must already be a callback waiting to send
       // them.
       return;
     }
 
-    // On the other hand, if pendingMessages was empty, then we should set up the delayed write.
+    // On the other hand, if queuedMessages was empty, then we should set up the delayed write.
     network.previousWrite = previousWrite.then([&network = network, sendTime]() {
       return kj::evalLast([&network, sendTime]() -> kj::Promise<void> {
-        network.currentOutgoingMessageSendTime = sendTime;
-        // Swap out the connection's pending messages and write all of them together.
-        auto ownMessages = kj::mv(network.queuedMessages);
-        network.currentQueueSize = 0;
-        auto messages =
-          kj::heapArray<MessageAndFds>(ownMessages.size());
-        for (int i = 0; i < messages.size(); ++i) {
-          messages[i].segments = ownMessages[i]->message.getSegmentsForOutput();
-          messages[i].fds = ownMessages[i]->fds;
-        }
-        return network.getStream().writeMessages(messages).attach(kj::mv(ownMessages), kj::mv(messages));
+        return writeQueuedMessages(network, sendTime);
       }).catch_([&network](kj::Exception&& e) {
         // Since no one checks write failures, we need to propagate them into read failures,
         // otherwise we might get stuck sending all messages into a black hole and wondering why
@@ -219,6 +209,20 @@ private:
   TwoPartyVatNetwork& network;
   MallocMessageBuilder message;
   kj::Array<int> fds;
+
+  static kj::Promise<void> writeQueuedMessages(TwoPartyVatNetwork& network, kj::TimePoint sendTime) {
+    network.currentOutgoingMessageSendTime = sendTime;
+    // Swap out the connection's pending messages and write all of them together.
+    auto ownMessages = kj::mv(network.queuedMessages);
+    network.currentQueueSize = 0;
+    auto messages =
+      kj::heapArray<MessageAndFds>(ownMessages.size());
+    for (int i = 0; i < messages.size(); ++i) {
+      messages[i].segments = ownMessages[i]->message.getSegmentsForOutput();
+      messages[i].fds = ownMessages[i]->fds;
+    }
+    return network.getStream().writeMessages(messages).attach(kj::mv(ownMessages), kj::mv(messages));
+  }
 };
 
 kj::Duration TwoPartyVatNetwork::getOutgoingMessageWaitTime() {
