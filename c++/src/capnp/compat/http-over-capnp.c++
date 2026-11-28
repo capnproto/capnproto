@@ -707,7 +707,50 @@ public:
 
     rpcRequest.setContext(revocableContext.getClient());
 
-    auto pipeline = rpcRequest.send();
+    // At LEVEL_5 a small body travels inside the call, if all of it can be read without waiting.
+    kj::Array<byte> inlineBuffer;
+    bool bodyNotReadableYet = false;
+    if (factory.peerOptimizationLevel >= LEVEL_5) {
+      KJ_IF_SOME(rb, maybeRequestBody) {
+        auto bodySize = metadata.getBodySize();
+        if (bodySize.isFixed() && bodySize.getFixed() <= MAX_INLINE_BODY_SIZE) {
+          inlineBuffer = kj::heapArray<byte>(bodySize.getFixed());
+          switch (tryReadInlineBody(rb, inlineBuffer, metadata)) {
+            case InlineBody::SENT:
+              maybeRequestBody = kj::none;
+              break;
+            case InlineBody::NOT_READABLE:
+              bodyNotReadableYet = true;
+              break;
+            case InlineBody::FAILED:
+              break;
+          }
+        }
+      }
+    }
+
+    kj::Maybe<RemotePromise<capnp::HttpService::RequestResults>> callMadeWhileHeld;
+    if (bodyNotReadableYet || !factory.heldRequests.empty()) {
+      // A body that is not there yet is given one turn of the event loop, since a caller commonly
+      // starts the request and then writes its body without waiting in between. Waiting longer
+      // would hold the head of the request back for a body that may be long in coming.
+      //
+      // While any request waits, the requests made after it wait a turn too, whatever their
+      // bodies. They all resume in the order in which they were made, and each makes its call
+      // before the next resumes, so calls leave in the order in which the requests were made.
+      // flushHeldRequests() makes the calls of all of them before that, in the same order.
+      //
+      // This has to be the first co_await of the function: a coroutine that has suspended before
+      // does not suspend for a kj::yield() that is next in the event queue.
+      HeldRequestImpl held(factory, rpcRequest, maybeRequestBody,
+          bodyNotReadableYet ? inlineBuffer.asPtr() : nullptr);
+      co_await kj::yield();
+      callMadeWhileHeld = held.getCall();
+    }
+    inlineBuffer = nullptr;
+
+    auto pipeline = callMadeWhileHeld == kj::none
+        ? rpcRequest.send() : kj::mv(KJ_ASSERT_NONNULL(callMadeWhileHeld));
 
     // Make sure the request message isn't pinned into memory through the co_await below.
     { auto drop = kj::mv(rpcRequest); }
@@ -781,6 +824,9 @@ public:
   kj::Promise<void> connect(
       kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& connection,
       ConnectResponse& tunnel, kj::HttpConnectSettings settings) override {
+    // Sent after the requests that were made before it.
+    factory.flushHeldRequests();
+
     auto rpcRequest = inner.connectRequest();
     auto downPipe = kj::newOneWayPipe();
     rpcRequest.setHost(host);
@@ -845,7 +891,107 @@ public:
 private:
   HttpOverCapnpFactory& factory;
   capnp::HttpService::Client inner;
+
+  enum class InlineBody { SENT, NOT_READABLE, FAILED };
+
+  static InlineBody tryReadInlineBody(kj::AsyncInputStream& body, kj::ArrayPtr<byte> buffer,
+                                      capnp::HttpRequest::Builder metadata) {
+    // Reads the whole body into `buffer`, which has the size that `metadata` declares, and puts
+    // it in `metadata` as the inline body, if that needs no waiting. Otherwise nothing has been
+    // read, and the body is still to be streamed.
+
+    kj::Maybe<size_t> count;
+    if (kj::runCatchingExceptions([&]() {
+      count = body.tryReadSync(buffer, buffer.size());
+    }) != kj::none) {
+      // The stream has failed. The request is sent as usual, and the pump of its body handles the
+      // failure as it does for any streamed body. That relies on the stream failing again there.
+      return InlineBody::FAILED;
+    }
+    KJ_IF_SOME(c, count) {
+      // If `c` is less than the declared size, the body ended early, and the receiver reports
+      // that as it does for a stream that is dropped early.
+      metadata.setInlineBody(buffer.first(c));
+      return InlineBody::SENT;
+    }
+    return InlineBody::NOT_READABLE;
+  }
+
+  class HeldRequestImpl final: public HeldRequest {
+    // The call of a request() that is waiting a turn of the event loop. It is part of the frame
+    // of that coroutine, and in the factory's list until the call is made or the coroutine is
+    // destroyed.
+
+  public:
+    HeldRequestImpl(
+        HttpOverCapnpFactory& factory,
+        capnp::Request<capnp::HttpService::RequestParams,
+                       capnp::HttpService::RequestResults>& rpcRequest,
+        kj::Maybe<kj::AsyncInputStream&>& requestBody, kj::ArrayPtr<byte> inlineBuffer)
+        : factory(factory), rpcRequest(rpcRequest), requestBody(requestBody),
+          inlineBuffer(inlineBuffer) {
+      factory.heldRequests.add(*this);
+    }
+    // `rpcRequest` is complete but for the body. `inlineBuffer` is where to read the body into
+    // if the request is waiting for it, and null if it only waits for the requests before it.
+    // `requestBody` is set to none if the body ends up inside the call.
+
+    ~HeldRequestImpl() noexcept(false) {
+      if (link.isLinked()) {
+        factory.heldRequests.remove(*this);
+      }
+    }
+
+    KJ_DISALLOW_COPY_AND_MOVE(HeldRequestImpl);
+
+    void send() override {
+      KJ_IF_SOME(exception, kj::runCatchingExceptions([this]() {
+        if (inlineBuffer != nullptr) {
+          auto metadata = rpcRequest.getRequest();
+          if (tryReadInlineBody(KJ_ASSERT_NONNULL(requestBody), inlineBuffer, metadata) ==
+              InlineBody::SENT) {
+            requestBody = kj::none;
+          }
+        }
+        call = rpcRequest.send();
+      })) {
+        // Kept for the request's own coroutine, since flushHeldRequests() is called on behalf of
+        // something else.
+        failure = kj::mv(exception);
+      }
+    }
+
+    RemotePromise<capnp::HttpService::RequestResults> getCall() {
+      // For the coroutine, after its turn. Makes the call unless flushHeldRequests() already has.
+
+      if (link.isLinked()) {
+        factory.heldRequests.remove(*this);
+        send();
+      }
+      KJ_IF_SOME(exception, failure) {
+        kj::throwException(kj::mv(exception));
+      }
+      return kj::mv(KJ_ASSERT_NONNULL(call));
+    }
+
+  private:
+    HttpOverCapnpFactory& factory;
+    capnp::Request<capnp::HttpService::RequestParams,
+                   capnp::HttpService::RequestResults>& rpcRequest;
+    kj::Maybe<kj::AsyncInputStream&>& requestBody;
+    kj::ArrayPtr<byte> inlineBuffer;
+    kj::Maybe<RemotePromise<capnp::HttpService::RequestResults>> call;
+    kj::Maybe<kj::Exception> failure;
+  };
 };
+
+void HttpOverCapnpFactory::sendHeldRequests() {
+  while (!heldRequests.empty()) {
+    auto& held = heldRequests.front();
+    heldRequests.remove(held);
+    held.send();
+  }
+}
 
 kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(capnp::HttpService::Client rpcService) {
   return kj::heap<KjToCapnpHttpServiceAdapter>(*this, kj::mv(rpcService));
@@ -1227,6 +1373,53 @@ public:
 };
 
 
+namespace {
+
+class InlineRequestBody final: public kj::AsyncInputStream {
+  // The body of a request that carried it in `HttpRequest.inlineBody`. Reads as the fixed-length
+  // pipe that a streamed body arrives through does, including when the body is shorter than the
+  // size the request declared.
+
+public:
+  InlineRequestBody(kj::ArrayPtr<const byte> body, uint64_t declaredSize)
+      : body(body), remaining(declaredSize) {}
+  // `body` is no longer than `declaredSize`.
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return kj::evalNow([&]() {
+      return readNow(kj::arrayPtr(reinterpret_cast<byte*>(buffer), maxBytes), minBytes);
+    });
+  }
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    return readNow(buffer, minBytes);
+  }
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return remaining;
+  }
+
+private:
+  kj::ArrayPtr<const byte> body;  // what has not been read yet
+  uint64_t remaining;  // of the declared size
+
+  size_t readNow(kj::ArrayPtr<byte> buffer, size_t minBytes) {
+    size_t n = kj::min(buffer.size(), body.size());
+    if (n > 0) {
+      buffer.write(body.first(n));
+      body = body.slice(n, body.size());
+      remaining -= n;
+    }
+    if (n < minBytes && remaining > 0) {
+      kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED,
+          "request body ended before its declared size"));
+    }
+    return n;
+  }
+};
+
+}  // namespace
+
 class HttpOverCapnpFactory::CapnpToKjHttpServiceAdapter final: public capnp::HttpService::Server {
 public:
   CapnpToKjHttpServiceAdapter(HttpOverCapnpFactory& factory, kj::Own<kj::HttpService> inner)
@@ -1247,7 +1440,16 @@ public:
 
     auto results = context.getResults(MessageSize {8, 2});
     kj::Own<kj::AsyncInputStream> requestBody;
-    if (hasBody) {
+    if (metadata.hasInlineBody()) {
+      // The whole body arrived with the head, and stays valid as long as the call's parameters.
+      // A request that breaks the rules for `inlineBody` fails here, where its sender sees it,
+      // rather than being given a stream that the sender is not going to write to.
+      KJ_REQUIRE(bodySize.isFixed(), "a request with inlineBody must declare a fixed bodySize");
+      auto body = metadata.getInlineBody();
+      KJ_REQUIRE(body.size() <= bodySize.getFixed(),
+          "inlineBody is longer than the declared bodySize");
+      requestBody = kj::heap<InlineRequestBody>(body, bodySize.getFixed());
+    } else if (hasBody) {
       auto pipe = kj::newOneWayPipe(expectedSize);
       auto requestBodyCap = factory.streamFactory.kjToCapnp(kj::mv(pipe.out));
 

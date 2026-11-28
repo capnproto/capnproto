@@ -24,6 +24,7 @@
 
 #include <capnp/compat/http-over-capnp.capnp.h>
 #include <kj/compat/http.h>
+#include <kj/list.h>
 #include <kj/map.h>
 #include "byte-stream.h"
 
@@ -56,6 +57,10 @@ public:
     // Specifies the protocol optimization level supported by the remote peer. Setting this higher
     // will improve efficiency but breaks compatibility with older peers that don't implement newer
     // levels.
+    //
+    // Each level includes the ones below it. LEVEL_3 and LEVEL_4 change what this side sends when
+    // it serves a request, and only to a client whose request asks for it. LEVEL_5 changes what
+    // this side sends when it makes a request, so it depends on what its servers understand.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -80,7 +85,7 @@ public:
     // implements `ClientRequestContext` itself: it passes the announcement on, so it has to read
     // `inlineBody`, or clear the field, before a server behind it uses this level.
 
-    LEVEL_4
+    LEVEL_4,
     // As LEVEL_3, and when the request handler also finishes before the event loop goes idle,
     // return the response as the result of request() rather than by calling startResponse().
     // This saves the call back to the client. It applies to a response whose body is sent inline
@@ -96,10 +101,28 @@ public:
     // LEVEL_3: an intermediary that copies the `HttpRequest` it received and implements
     // `ClientRequestContext` itself has to look for a response in the results of `request()`, or
     // lower the field, before a server behind it uses this level.
+
+    LEVEL_5
+    // As LEVEL_4, and send a request body of known, small size inside request(), as
+    // `HttpRequest.inlineBody`, when all of it can be read with tryReadSync(), either at once or
+    // one turn of the event loop later. This saves the calls that otherwise stream the body, and
+    // the stream capability in the results.
+    //
+    // A body of that size that cannot be read at once holds its request back for that one turn.
+    // If it cannot be read then either, it is streamed as at LEVEL_4. That is the case for every
+    // body that is read from a connection or pumped in from another stream. Requests made through
+    // this factory while a request is held are held too, and are sent after it in the order in
+    // which they were made. A connect() sends the held requests first. See flushHeldRequests()
+    // for other calls that have to stay in order with requests.
+    //
+    // Won't work with old peers, which don't know `inlineBody`. They hand the application a
+    // stream that nothing is written to, so an application that reads the body waits until the
+    // client cancels the request, and neither side reports an error. Receiving such requests
+    // works at every level.
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
-  // The largest response body that LEVEL_3 sends inline.
+  // The largest body that is sent inline, in a response (LEVEL_3) or in a request (LEVEL_5).
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);
@@ -115,6 +138,20 @@ public:
   kj::HttpHeaders capnpToKj(capnp::List<capnp::HttpHeader>::Reader capnpHeaders) const;
   // Returned headers may alias into `capnpHeaders`.
 
+  void flushHeldRequests() {
+    // Makes the call of every request that is waiting a turn of the event loop for its body (see
+    // LEVEL_5), now and in the order in which the requests were made. A body that can be read by
+    // now is sent inside its call, and one that cannot is streamed.
+    //
+    // For a caller that makes other calls to the peer which have to arrive in order with the
+    // requests it makes through this factory, such as calls on the capability that an
+    // `HttpService` was obtained from. It calls this and then makes its call, with no wait in
+    // between. Costs one comparison when nothing is waiting, which is always the case below
+    // LEVEL_5.
+
+    if (!heldRequests.empty()) sendHeldRequests();
+  }
+
 private:
   class InlineResponseBody;
   struct ReturnedResponse;
@@ -126,6 +163,21 @@ private:
   kj::Array<kj::HttpHeaderId> nameCapnpToKj;
   kj::Array<kj::StringPtr> valueCapnpToKj;
   kj::HashMap<kj::StringPtr, capnp::CommonHeaderValue> valueKjToCapnp;
+
+  class HeldRequest {
+    // A request that is waiting a turn of the event loop before it makes its call.
+  public:
+    virtual void send() = 0;
+    // Makes the call. Called once, after the request has been removed from `heldRequests`.
+
+    kj::ListLink<HeldRequest> link;
+  };
+
+  kj::List<HeldRequest, &HeldRequest::link> heldRequests;
+  // In the order in which the requests were made. While it is not empty, a new request waits as
+  // well.
+
+  void sendHeldRequests();
 
   class CapnpToKjWebSocketAdapter;
   class KjToCapnpWebSocketAdapter;
