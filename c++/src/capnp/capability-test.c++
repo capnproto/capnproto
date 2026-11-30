@@ -985,6 +985,36 @@ TEST(Capability, ImplicitParams) {
   promise.wait(waitScope);
 }
 
+TEST(Capability, ImplicitParamsShadowing) {
+  // The method's implicit parameters have the same names as parameters of the enclosing types.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  typedef test::TestGenericsShadowing<Text, Data>::Interface<TestAllTypes> Interface;
+  Interface::Client client = nullptr;
+
+  capnp::Request<Interface::CallParams<TestAllTypes, List<uint32_t>>,
+                 Interface::CallResults<TestAllTypes, List<uint32_t>>> request =
+      client.callRequest<TestAllTypes, List<uint32_t>>();
+  initTestMessage(request.initFoo());
+  request.initBar(3);
+
+  auto promise = request.send()
+      .then([](capnp::Response<Interface::CallResults<TestAllTypes, List<uint32_t>>>&& response) {
+    // This doesn't actually execute; we're just checking that it compiles.
+    test::TestGenericsShadowing<Text, Data>::Inner<TestAllTypes, List<uint32_t>>::Reader inner =
+        response.getInner();
+    checkTestMessage(inner.getFoo());
+    Data::Reader bar = inner.getBar();
+    bar.size();
+    List<uint32_t>::Reader baz = inner.getBaz();
+    baz.size();
+  }, [](kj::Exception&& e) {});
+
+  promise.wait(waitScope);
+}
+
 TEST(Capability, CapabilityServerSet) {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
