@@ -4862,11 +4862,17 @@ private:
             auto& provision = KJ_REQUIRE_NONNULL(answer.task.tryGet<Answer::Provide>(),
                 "Disembargo specified a question ID that didn't belong to a Provide operation.");
 
-            auto& embargo =
-                KJ_ASSERT_NONNULL(provision->value.tryGet<ThirdPartyExchangeValue::Provide>())
-                .findOrCreateThirdPartyEmbargo(embargoId);
+            auto& provide =
+                KJ_ASSERT_NONNULL(provision->value.tryGet<ThirdPartyExchangeValue::Provide>());
+            auto& embargo = provide.findOrCreateThirdPartyEmbargo(embargoId);
 
             embargo.fulfiller->fulfill();
+
+            if (embargo.promise == kj::none) {
+              // The `Accept` already arrived and took the embargo's promise, so the embargo is
+              // now complete and we can erase it.
+              provide.embargoes.erase(embargoId);
+            }
 
             break;
           }
@@ -5038,25 +5044,43 @@ private:
       kj::Maybe<kj::Array<byte>> embargoId) {
     // Part of handleAccept() implementation that benefits greatly from coroutines.
 
-    kj::Rc<ThirdPartyExchangeValue> xcghValue =
-        (co_await completionPromise).downcast<ThirdPartyExchangeValue>();
+    kj::Own<ClientHook> client;
+    kj::Maybe<kj::Promise<void>> embargoPromise;
 
-    auto& provide = KJ_REQUIRE_NONNULL(
-        xcghValue->value.tryGet<ThirdPartyExchangeValue::Provide>(),
-        "ThirdPartyCompletion given in Accept did not match a Provide operation.");
+    {
+      kj::Rc<ThirdPartyExchangeValue> xcghValue =
+          (co_await completionPromise).downcast<ThirdPartyExchangeValue>();
 
-    KJ_IF_SOME(e, embargoId) {
-      auto& embargo = provide.findOrCreateThirdPartyEmbargo(e);
-      auto embargoPromise = kj::mv(KJ_REQUIRE_NONNULL(embargo.promise,
-          "Duplicate embargo ID in Accept message."));
-      embargo.promise = kj::none;
-      co_await embargoPromise;
+      auto& provide = KJ_REQUIRE_NONNULL(
+          xcghValue->value.tryGet<ThirdPartyExchangeValue::Provide>(),
+          "ThirdPartyCompletion given in Accept did not match a Provide operation.");
 
-      // This embargo is complete, so we can erase it.
-      provide.embargoes.erase(e);
+      KJ_IF_SOME(e, embargoId) {
+        auto& embargo = provide.findOrCreateThirdPartyEmbargo(e);
+        embargoPromise = kj::mv(KJ_REQUIRE_NONNULL(embargo.promise,
+            "Duplicate embargo ID in Accept message."));
+        embargo.promise = kj::none;
+
+        if (!embargo.fulfiller->isWaiting()) {
+          // The `Disembargo` already arrived, so this embargo is complete and we can erase it.
+          // Otherwise, handleDisembargo() erases it when the `Disembargo` arrives.
+          provide.embargoes.erase(e);
+        }
+      }
+
+      client = provide.client->addRef();
+
+      // Don't hold the exchange value while waiting on the embargo. The introducer may finish
+      // the `Provide` before the `Disembargo` arrives, e.g. because the connection that the
+      // `Disembargo` travels along broke. Destroying the `Provide` rejects the embargo, so the
+      // `Accept` fails rather than waiting forever.
     }
 
-    co_return provide.client->addRef();
+    KJ_IF_SOME(p, embargoPromise) {
+      co_await p;
+    }
+
+    co_return kj::mv(client);
   }
 };
 
