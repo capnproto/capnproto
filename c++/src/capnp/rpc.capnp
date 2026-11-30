@@ -271,6 +271,19 @@ struct Message {
     # Level 4 features -----------------------------------------------
 
     join @12 :Join;        # Directly connect to the common root of two or more proxied caps.
+
+    # Retired --------------------------------------------------------
+
+    obsoleteThirdPartyAnswerEmbargo @15 :AnyPointer;
+    obsoleteThirdPartyAnswerDisembargo @16 :AnyPointer;
+    # Briefly used by an implementation of third-party call forwarding that was reverted before
+    # any release. Never reuse these ordinals: a build from that window would read them as its own
+    # embargo messages.
+
+    # Extensions -----------------------------------------------------
+
+    extension @17 :Extension;
+    # An implementation-defined message. See `Extension`.
   }
 }
 
@@ -939,6 +952,29 @@ struct ThirdPartyAnswer {
   # backwards-compatible given that implementations traditionally always use the lowest-numbered
   # ID available. However, note that we don't use the range [2^31,2^32) because this has already
   # been designated for use with `onlyPromisePipeline` (another hack).
+}
+
+# Extension messages ----------------------------------------------
+
+struct Extension {
+  # An implementation-defined message, outside this protocol. Implementations may define extensions
+  # of their own and use them with peers that handle them.
+  #
+  # A vat that receives an extension it doesn't recognize (any `id`, if it handles no extensions)
+  # must echo the whole message back as `unimplemented`, and must not abort the connection. A vat
+  # must accept the `unimplemented` echo of an extension it sent without aborting the connection:
+  # it means the peer doesn't handle it.
+  #
+  # An extension must not change what any other message means to a peer that hasn't shown it
+  # handles the extension. Typically a vat learns that from an extension message the peer sends
+  # first.
+
+  id @0 :UInt64;
+  # Names the extension and the type of `content`. Choose it as a schema file ID is chosen
+  # (`capnp id`), so independently defined extensions never collide.
+
+  content @1 :AnyPointer;
+  # The extension's message.
 }
 
 # Level 4 message types ----------------------------------------------
