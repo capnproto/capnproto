@@ -2705,6 +2705,92 @@ KJ_TEST("three-party handoff with embargos") {
   KJ_EXPECT(context.restorer.callCount == 3);
 }
 
+KJ_TEST("three-party handoff fails an embargoed Accept when the Provide finishes first") {
+  // Carol hands Bob's capability to Alice, so Bob gets a `Provide` from Carol and an embargoed
+  // `Accept` from Alice. Alice's `Disembargo` follows the vine through Carol, but the connection
+  // between Alice and Carol breaks before it gets there. Carol drops the vine and so finishes the
+  // `Provide`. Now the `Disembargo` can never arrive, so Bob must fail the `Accept`, and the call
+  // queued on it, rather than wait forever, and Alice <-> Bob must be able to go idle again.
+  TestContext context;
+  auto& ws = context.waitScope;
+
+  // Set up Alice, Bob, and Carol.
+  auto& alice = context.alice;
+  auto& bob = context.bob;
+
+  int carolCallCount = 0;
+  int carolHandleCount = 0;
+  auto& carol = context.initVat("carol",
+      kj::heap<TestMoreStuffImpl>(carolCallCount, carolHandleCount));
+
+  // Alice connects to Bob and Carol.
+  auto bobCap = alice.connect<test::TestInterface>("bob");
+  auto carolCap = alice.connect<test::TestMoreStuff>("carol");
+
+  // Send `bobCap` to Carol to hold, and have Carol call it, so that Carol connects to Bob.
+  {
+    auto req = carolCap.holdRequest();
+    req.setCap(kj::mv(bobCap));
+    req.send().wait(ws);
+  }
+  {
+    auto resp = carolCap.callHeldRequest().send().wait(ws);
+    KJ_EXPECT(resp.getS() == "bar");
+  }
+  ws.poll();
+
+  // Alice <-> Bob is idle since Alice passed her capability to Carol.
+  auto& aliceToBob = KJ_ASSERT_NONNULL(alice.vatNetwork.getConnectionTo(bob.vatNetwork));
+  auto& bobToAlice = KJ_ASSERT_NONNULL(bob.vatNetwork.getConnectionTo(alice.vatNetwork));
+  KJ_EXPECT(aliceToBob.isIdle());
+  KJ_EXPECT(bobToAlice.isIdle());
+
+  // Hold back everything Alice sends Carol after the call she pipelines on `getHeld()`. That
+  // includes Alice's `Disembargo`, so it gets neither to Carol nor on to Bob.
+  auto& aliceToCarol = KJ_ASSERT_NONNULL(alice.vatNetwork.getConnectionTo(carol.vatNetwork));
+  auto& carolToAlice = KJ_ASSERT_NONNULL(carol.vatNetwork.getConnectionTo(alice.vatNetwork));
+  aliceToCarol.blockAfter([](rpc::Message::Reader msg) {
+    return msg.isCall() && msg.getCall().getTarget().isPromisedAnswer();
+  });
+
+  auto fooRequest = [](test::TestInterface::Client cap) {
+    auto req = cap.fooRequest();
+    req.setI(123);
+    req.setJ(true);
+    return req;
+  };
+
+  // Get the cap back from Carol, with a pipelined call that goes Alice -> Carol -> Bob. That
+  // makes Alice embargo her `Accept` to Bob.
+  auto promise = carolCap.getHeldRequest().send();
+  auto call1 = fooRequest(promise.getCap()).send().ignoreResult()
+      .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+  auto response = promise.wait(ws);
+
+  // A call on the accepted capability is queued on the `Accept` at Bob's end.
+  bool call2Failed = false;
+  auto call2 = fooRequest(response.getCap()).send().then([](auto&&) {
+    KJ_FAIL_EXPECT("call on the embargoed Accept should have failed");
+  }, [&](kj::Exception&& e) {
+    KJ_EXPECT(e.getType() == kj::Exception::Type::DISCONNECTED, e);
+    call2Failed = true;
+  }).eagerlyEvaluate(nullptr);
+  ws.poll();
+  KJ_EXPECT(!call2Failed);
+  KJ_EXPECT(!bobToAlice.isIdle());
+
+  // Break Alice <-> Carol. Carol drops the vine, which finishes the `Provide`.
+  aliceToCarol.disconnect(KJ_EXCEPTION(DISCONNECTED, "test disconnect"));
+  carolToAlice.disconnect(KJ_EXCEPTION(DISCONNECTED, "test disconnect"));
+  ws.poll();
+
+  // The `Accept`, and so the call queued on it, has failed. Nothing is left on Alice <-> Bob,
+  // even though Alice still holds the capability she tried to accept.
+  KJ_EXPECT(call2Failed);
+  KJ_EXPECT(bobToAlice.isIdle());
+  KJ_EXPECT(aliceToBob.isIdle());
+}
+
 // =======================================================================================
 // AdaptiveFlowController tests
 
