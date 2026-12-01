@@ -109,6 +109,11 @@ kj_tests = [
 cc_library(
     name = "http-socketpair-test-base",
     hdrs = ["http-test.c++"],
+    deps = [
+        ":kj-http",
+        "//src/kj:kj-async-os",
+        "//src/kj:kj-test",
+    ],
 )
 
 cc_test(
