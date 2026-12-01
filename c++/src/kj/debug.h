@@ -779,10 +779,11 @@ public:
   // (see ShownDebugCondition), or its text is "false".
 
   template <typename S, typename... Params>
-  static void logFailedCheck(LogSeverity severity, S site, Params&&... params);
+  static KJ_FAIL_COLD_ void logFailedCheck(LogSeverity severity, S site, Params&&... params);
   // Logs a failed check, described like fail(site, ConditionFailed(), params...) would but
   // prefixed with "failed: ". Used by KJ_EXPECT, whose failure doesn't throw. Like log(), only
   // called if `shouldLog(severity)`, so that the macro's arguments aren't evaluated otherwise.
+  // Cold like failImpl(): it only runs once a check has failed.
 
   struct Site {
     // Where a check is, its condition (empty if none) and the names of the macro's arguments.
@@ -971,15 +972,18 @@ private:
   // Get the error code of the last error (e.g. from errno).  Returns -1 on EINTR.
 
   template <typename S, typename Code, typename... Params>
-  static Exception makeFailureWithParams(S site, Code code, Params&&... params);
+  static KJ_FAIL_COLD_ Exception makeFailureWithParams(S site, Code code, Params&&... params);
   template <typename S, typename Condition, typename... Params>
-  static Exception makeFailureWithParams(S site, ConditionFailed code, Condition&& condition,
-                                         Params&&... params);
+  static KJ_FAIL_COLD_ Exception makeFailureWithParams(S site, ConditionFailed code,
+      Condition&& condition, Params&&... params);
   // Builds the exception describing a failed check, stringifying `params`.
   template <typename S, typename... Params>
-  static Exception makeFailureWithCondition(S site, const Comparison& condition,
-                                            Params&... params);
+  static KJ_FAIL_COLD_ Exception makeFailureWithCondition(S site, const Comparison& condition,
+                                                          Params&... params);
   // The same for a check whose condition is shown.
+  //
+  // These only run once a check has failed, so they are cold like failImpl(). (makeDescription()
+  // isn't: KJ_EXCEPTION also builds exceptions that are expected, e.g. for a disconnected peer.)
 
   static Exception makeFailure(const Site& site, Exception::Type type, ArrayPtr<const Arg> args,
                                const Comparison* comparison = nullptr);
