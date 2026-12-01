@@ -615,9 +615,13 @@ concept HasDebugComparison = requires(T& condition) { debugComparison(condition)
 // Each has a debugComparison() overload, below.
 
 template <typename T>
+concept DebugStringifiable = requires(T& value) { toCharSequence(value); };
+// Whether an lvalue of type `T` can be stringified, e.g. by `str()`.
+
+template <typename T>
 concept ShownDebugCondition = !HasDebugComparison<T> &&
     !isSameType<DebugValue<T>, bool>() && !isDebugExpression_<DebugValue<T>> &&
-    requires(T& condition) { toCharSequence(condition); };
+    DebugStringifiable<T>;
 // Whether a check's evaluated condition that isn't a comparison has a value that is shown when the
 // check fails, e.g. the status that a user-defined `operator&&` returns, or the value a `?:`
 // selects. A DebugExpression (the condition is a value tested for truthiness) or a bool (e.g. from
@@ -1218,14 +1222,15 @@ inline String Debug::makeDescription<>(const char* macroArgs) {
 #pragma GCC diagnostic ignored "-Woverloaded-shift-op-parentheses"
 #endif
 
-template <typename T, typename = decltype(toCharSequence(instance<T&>()))>
-inline auto tryToCharSequence(T* value) { return kj::toCharSequence(*value); }
-inline StringPtr tryToCharSequence(...) { return "(can't stringify)"_kj; }
-// SFINAE to stringify a value if and only if it can be stringified.
-
 template <typename T>
 KJ_FAIL_COLD_ String stringifyDebugOperand(const volatile void* value) {
-  return _::concat(tryToCharSequence(__builtin_addressof(debugValueAt<T>(value))));
+  // An operand that can't be stringified is described as such, rather than failing to compile:
+  // e.g. a type that only defines `operator==` can still be compared.
+  if constexpr (DebugStringifiable<T>) {
+    return _::concat(toCharSequence(debugValueAt<T>(value)));
+  } else {
+    return kj::str("(can't stringify)");
+  }
 }
 
 template <typename T>
