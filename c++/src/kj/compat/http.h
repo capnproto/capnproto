@@ -1336,7 +1336,8 @@ struct HttpServerSettings {
 
   size_t maxHeaderSize = 128 * 1024;
   // Maximum size, in bytes, of a request's head: the request line and all of the headers. A
-  // request with a larger head gets a 431 response.
+  // request with a larger head, or one that ends too close to the limit to leave room for reading
+  // chunked body sizes, gets a 431 response.
 
   kj::Maybe<HttpServerErrorHandler&> errorHandler = kj::none;
   // Customize how client protocol errors and service application exceptions are handled by the

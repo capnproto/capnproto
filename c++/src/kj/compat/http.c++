@@ -1923,8 +1923,9 @@ private:
     CHUNK
   };
 
-  void growHeaderBuffer(size_t newSize) {
-    auto newBuffer = kj::heapArray<char>(newSize);
+  void growHeaderBuffer() {
+    // Double the buffer, but stop at maxBuffer.
+    auto newBuffer = kj::heapArray<char>(kj::min(headerBuffer.size() * 2, maxBuffer));
     memcpy(newBuffer.begin(), headerBuffer.begin(), headerBuffer.size());
 
     // A non-empty leftover is consumed and cleared before we get here. An empty leftover may still
@@ -1932,6 +1933,14 @@ private:
     // reading the next header.
     leftover = nullptr;
     headerBuffer = kj::mv(newBuffer);
+  }
+
+  static HttpHeaders::ProtocolError headerTooLargeError() {
+    return HttpHeaders::ProtocolError {
+        .statusCode = 431,
+        .statusMessage = "Request Header Fields Too Large",
+        .description = "header too large.",
+        .rawContent = nullptr };
   }
 
   kj::Promise<kj::OneOf<kj::ArrayPtr<char>, HttpHeaders::ProtocolError>> readHeader(
@@ -1981,14 +1990,9 @@ private:
               kj::throwException(KJ_EXCEPTION(FAILED, "invalid HTTP chunk size"));
             }
             if (headerBuffer.size() >= maxBuffer) {
-              co_return HttpHeaders::ProtocolError {
-                  .statusCode = 431,
-                  .statusMessage = "Request Header Fields Too Large",
-                  .description = "header too large.",
-                  .rawContent = nullptr };
+              co_return headerTooLargeError();
             }
-            // Double the buffer, but stop at maxBuffer.
-            growHeaderBuffer(kj::min(headerBuffer.size() * 2, maxBuffer));
+            growHeaderBuffer();
           }
         }
 
@@ -2058,9 +2062,14 @@ private:
           endIndex -= 1 + (nl[-1] == '\r');
 
           if (type == HeaderType::MESSAGE) {
-            if (headerBuffer.size() - newEnd < MAX_CHUNK_HEADER_SIZE) {
-              // Ugh, there's not enough space for the secondary await buffer. Grow once more.
-              growHeaderBuffer(headerBuffer.size() * 2);
+            if (headerBuffer.size() - leftoverStart < MAX_CHUNK_HEADER_SIZE) {
+              // Make room after the head for reading chunk sizes, but don't grow past the limit.
+              if (headerBuffer.size() < maxBuffer) {
+                growHeaderBuffer();
+              }
+              if (headerBuffer.size() - leftoverStart < MAX_CHUNK_HEADER_SIZE) {
+                co_return headerTooLargeError();
+              }
             }
             messageHeaderEnd = endIndex;
           } else {
