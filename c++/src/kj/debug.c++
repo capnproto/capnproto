@@ -467,10 +467,22 @@ Exception Debug::makeFailure(PackedSite site, int osErrorNumber, ArrayPtr<const 
   return makeFailure(unpack(site), osErrorNumber, args);
 }
 
+Exception Debug::makeFailure(PackedSite site, FailedSyscall code, ArrayPtr<const Arg> args) {
+  Site unpacked = unpack(site);
+  unpacked.condition = code.call;
+  return makeFailure(unpacked, code.errorNumber, args);
+}
+
 #if _WIN32 || __CYGWIN__
 Exception Debug::makeFailure(PackedSite site, Win32Result osErrorNumber,
                              ArrayPtr<const Arg> args) {
   return makeFailure(unpack(site), osErrorNumber, args);
+}
+
+Exception Debug::makeFailure(PackedSite site, FailedWin32 code, ArrayPtr<const Arg> args) {
+  Site unpacked = unpack(site);
+  unpacked.condition = code.call;
+  return makeFailure(unpacked, code.result, args);
 }
 #endif
 

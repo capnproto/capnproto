@@ -110,8 +110,8 @@
 // * For every macro `FOO` above except `LOG`, there is also a `FAIL_FOO` macro used to report
 //   failures that already happened.  For the macros that check a boolean condition, `FAIL_FOO`
 //   omits the first parameter and behaves like it was `false`.  `FAIL_SYSCALL` (and `FAIL_WIN32`
-//   on Windows) takes a string literal and an OS error number as the first two parameters.  The
-//   string should be the name of the failed system call.
+//   on Windows) takes a string and an OS error number as the first two parameters.  The string
+//   should be the name of the failed system call.
 // * For every macro `FOO` above except `ASSUME`, there is a `DFOO` version which is only executed
 //   in debug mode, i.e. when KJ_DEBUG is defined.
 //   KJ_DEBUG is defined automatically by common.h when compiling without optimization (unless
@@ -213,8 +213,8 @@ namespace kj {
         _kjSyscallResult.getErrorNumber(), __VA_ARGS__)
 
 #define KJ_FAIL_SYSCALL(code, errorNumber, ...) \
-  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_(code, "" #__VA_ARGS__), \
-      errorNumber, __VA_ARGS__)
+  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_("", "" #__VA_ARGS__), \
+      ::kj::_::Debug::FailedSyscall(code, errorNumber), __VA_ARGS__)
 
 #if _WIN32 || __CYGWIN__
 
@@ -229,8 +229,8 @@ namespace kj {
         _kjWin32Result, __VA_ARGS__)
 
 #define KJ_FAIL_WIN32(code, errorNumber, ...) \
-  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_(code, "" #__VA_ARGS__), \
-      ::kj::_::Debug::Win32Result(errorNumber), __VA_ARGS__)
+  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_("", "" #__VA_ARGS__), \
+      ::kj::_::Debug::FailedWin32(code, errorNumber), __VA_ARGS__)
 
 #endif  // _WIN32 || __CYGWIN__
 
@@ -253,8 +253,8 @@ namespace kj {
         _kjSyscallResult.getErrorNumber(), __VA_ARGS__)
 
 #define KJ_DTOR_FAIL_SYSCALL(code, errorNumber, ...) \
-  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_(code, "" #__VA_ARGS__), \
-      errorNumber, __VA_ARGS__)
+  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_("", "" #__VA_ARGS__), \
+      ::kj::_::Debug::FailedSyscall(code, errorNumber), __VA_ARGS__)
 
 #if _WIN32 || __CYGWIN__
 
@@ -269,8 +269,8 @@ namespace kj {
         _kjWin32Result, __VA_ARGS__)
 
 #define KJ_DTOR_FAIL_WIN32(code, errorNumber, ...) \
-  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_(code, "" #__VA_ARGS__), \
-      ::kj::_::Debug::Win32Result(errorNumber), __VA_ARGS__)
+  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_("", "" #__VA_ARGS__), \
+      ::kj::_::Debug::FailedWin32(code, errorNumber), __VA_ARGS__)
 
 #endif  // _WIN32 || __CYGWIN__
 
@@ -352,8 +352,8 @@ namespace kj {
         _kjSyscallResult.getErrorNumber(), ##__VA_ARGS__)
 
 #define KJ_FAIL_SYSCALL(code, errorNumber, ...) \
-  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_(code, #__VA_ARGS__), \
-      errorNumber, ##__VA_ARGS__)
+  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_("", #__VA_ARGS__), \
+      ::kj::_::Debug::FailedSyscall(code, errorNumber), ##__VA_ARGS__)
 
 #if _WIN32 || __CYGWIN__
 
@@ -373,8 +373,8 @@ namespace kj {
 // since BOOL is in fact an alias for `int`. :(
 
 #define KJ_FAIL_WIN32(code, errorNumber, ...) \
-  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_(code, #__VA_ARGS__), \
-      ::kj::_::Debug::Win32Result(errorNumber), ##__VA_ARGS__)
+  KJ_FAIL_NORETURN_ ::kj::_::Debug::fail(KJ_PACKED_SITE_("", #__VA_ARGS__), \
+      ::kj::_::Debug::FailedWin32(code, errorNumber), ##__VA_ARGS__)
 
 #endif
 
@@ -400,8 +400,8 @@ namespace kj {
         _kjSyscallResult.getErrorNumber(), ##__VA_ARGS__)
 
 #define KJ_DTOR_FAIL_SYSCALL(code, errorNumber, ...) \
-  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_(code, #__VA_ARGS__), \
-      errorNumber, ##__VA_ARGS__)
+  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_("", #__VA_ARGS__), \
+      ::kj::_::Debug::FailedSyscall(code, errorNumber), ##__VA_ARGS__)
 
 #if _WIN32 || __CYGWIN__
 
@@ -416,8 +416,8 @@ namespace kj {
         _kjWin32Result, ##__VA_ARGS__)
 
 #define KJ_DTOR_FAIL_WIN32(code, errorNumber, ...) \
-  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_(code, #__VA_ARGS__), \
-      ::kj::_::Debug::Win32Result(errorNumber), ##__VA_ARGS__)
+  ::kj::_::Debug::failUnlessUnwinding(KJ_PACKED_SITE_("", #__VA_ARGS__), \
+      ::kj::_::Debug::FailedWin32(code, errorNumber), ##__VA_ARGS__)
 
 #endif  // _WIN32 || __CYGWIN__
 
@@ -727,7 +727,24 @@ public:
     inline explicit Win32Result(uint number): number(number) {}
     operator bool() const { return number == 0; }
   };
+
+  struct FailedWin32 {
+    // The code that KJ_FAIL_WIN32 passes to fail(), like FailedSyscall.
+    const char* call;
+    Win32Result result;
+    inline FailedWin32(const char* call, uint errorNumber): call(call), result(errorNumber) {}
+  };
 #endif
+
+  struct FailedSyscall {
+    // The code that KJ_FAIL_SYSCALL passes to fail(): the name of the system call that failed and
+    // its OS error number. Unlike other checks' conditions, the name may be computed at runtime,
+    // e.g. by a wrapper that makes one of several calls, so it isn't part of the PackedSite.
+    const char* call;
+    int errorNumber;
+    inline FailedSyscall(const char* call, int errorNumber)
+        : call(call), errorNumber(errorNumber) {}
+  };
 
   static inline bool shouldLog(LogSeverity severity) { return severity >= minSeverity; }
   // Returns whether messages of the given severity should be logged.
@@ -961,12 +978,15 @@ private:
   static Exception makeFailure(PackedSite site, Exception::Type type, ArrayPtr<const Arg> args,
                                const Comparison* comparison = nullptr);
   static Exception makeFailure(PackedSite site, int osErrorNumber, ArrayPtr<const Arg> args);
+  static Exception makeFailure(PackedSite site, FailedSyscall code, ArrayPtr<const Arg> args);
 #if _WIN32 || __CYGWIN__
   static Exception makeFailure(PackedSite site, Win32Result osErrorNumber,
                                ArrayPtr<const Arg> args);
+  static Exception makeFailure(PackedSite site, FailedWin32 code, ArrayPtr<const Arg> args);
 #endif
-  // Unpack the site and call the overloads above. Converting the PackedSite to a Site in the
-  // templates instead would double the code of the failImpl() instantiations.
+  // Unpack the site and call the overloads above. A FailedSyscall's or FailedWin32's call is the
+  // site's condition. Converting the PackedSite to a Site in the templates instead would double
+  // the code of the failImpl() instantiations.
 };
 
 template <typename... Params>

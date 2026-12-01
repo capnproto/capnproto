@@ -1324,6 +1324,27 @@ KJ_TEST("failed check shows a condition that isn't a comparison") {
   KJ_EXPECT(messages[0] == "error: failed: expected enabled && denied [denied]", messages[0]);
 }
 
+KJ_TEST("KJ_FAIL_SYSCALL accepts the name of the call computed at runtime") {
+  auto expectFailure = [](bool dataOnly) {
+    const char* operation = dataOnly ? "fdatasync" : "fsync";
+
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_FAIL_SYSCALL(operation, EBADF, dataOnly);
+    }));
+    KJ_EXPECT(e.getDescription() ==
+        kj::str(operation, ": ", strerror(EBADF), "; dataOnly = ", dataOnly), e.getDescription());
+
+    auto dtorE = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_DTOR_FAIL_SYSCALL(operation, EBADF);
+    }));
+    KJ_EXPECT(dtorE.getDescription() == kj::str(operation, ": ", strerror(EBADF)),
+              dtorE.getDescription());
+  };
+
+  expectFailure(false);
+  expectFailure(true);
+}
+
 template <typename A, typename B>
 kj::SourceLocation locationOf(kj::SourceLocation location) { return location; }
 #define KJ_TEST_COMMA_LOCATION locationOf<int, bool>(location)
