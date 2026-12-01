@@ -456,6 +456,17 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    // Unlike shutdownWrite(), which the reader sees as EOF, the reader sees `exception`, so that
+    // it can tell that what it read so far is incomplete.
+    KJ_IF_SOME(s, state) {
+      s.abortWrite(kj::mv(exception));
+    } else {
+      ownState = kj::heap<AbortedWrite>(kj::mv(exception));
+      state = *ownState;
+    }
+  }
+
 private:
   Maybe<AsyncCapabilityStream&> state;
   // Object-oriented state! If any method call is blocked waiting on activity from the other end,
@@ -793,6 +804,13 @@ private:
       KJ_FAIL_REQUIRE("can't shutdownWrite() until previous write() completes");
     }
 
+    void abortWrite(kj::Exception&& exception) override {
+      canceler.cancel(exception);
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(kj::mv(exception));
+    }
+
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
@@ -1015,6 +1033,13 @@ private:
     }
     void shutdownWrite() override {
       KJ_FAIL_REQUIRE("can't shutdownWrite() until previous tryPumpFrom() completes");
+    }
+
+    void abortWrite(kj::Exception&& exception) override {
+      canceler.cancel(exception);
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(kj::mv(exception));
     }
 
     Promise<void> whenWriteDisconnected() override {
@@ -1329,6 +1354,13 @@ private:
       fulfiller.fulfill(kj::cp(readSoFar));
       pipe->endState(*this);
       pipe->shutdownWrite();
+    }
+
+    void abortWrite(kj::Exception&& exception) override {
+      canceler.cancel(exception);
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(kj::mv(exception));
     }
 
     Promise<void> whenWriteDisconnected() override {
@@ -1653,6 +1685,13 @@ private:
       pipe->shutdownWrite();
     }
 
+    void abortWrite(kj::Exception&& exception) override {
+      canceler.cancel(exception);
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(kj::mv(exception));
+    }
+
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
@@ -1743,6 +1782,9 @@ private:
       // ignore -- currently shutdownWrite() actually means that the PipeWriteEnd was dropped,
       // which is not an error even if reads have been aborted.
     }
+    void abortWrite(kj::Exception&& exception) override {
+      // ignore -- nobody is reading anymore
+    }
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
@@ -1804,9 +1846,80 @@ private:
       // ignore -- currently shutdownWrite() actually means that the PipeWriteEnd was dropped,
       // so it will only be called once anyhow.
     }
+    void abortWrite(kj::Exception&& exception) override {
+      // ignore -- the reader has already seen EOF, or will
+    }
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
+  };
+
+  class AbortedWrite final: public AsyncCapabilityStream {
+    // AsyncPipe state when abortWrite() has been called. Every operation fails with the abort
+    // reason.
+
+  public:
+    explicit AbortedWrite(kj::Exception&& exception): exception(kj::mv(exception)) {}
+
+    Promise<size_t> tryRead(void* readBufferPtr, size_t minBytes, size_t maxBytes) override {
+      return exception.clone();
+    }
+    Maybe<size_t> tryReadSync(ArrayPtr<byte> buffer, size_t minBytes) override {
+      kj::throwException(exception.clone());
+    }
+    Promise<ReadResult> tryReadWithFds(void* readBuffer, size_t minBytes, size_t maxBytes,
+                                       OwnFd* fdBuffer, size_t maxFds) override {
+      return exception.clone();
+    }
+    Promise<ReadResult> tryReadWithStreams(
+        void* readBuffer, size_t minBytes, size_t maxBytes,
+        Own<AsyncCapabilityStream>* streamBuffer, size_t maxStreams) override {
+      return exception.clone();
+    }
+    Promise<uint64_t> pumpTo(AsyncOutputStream& output, uint64_t amount) override {
+      return exception.clone();
+    }
+    void abortRead() override {
+      // ignore
+    }
+
+    Promise<void> write(ArrayPtr<const byte> buffer) override {
+      return exception.clone();
+    }
+    Promise<void> write(ArrayPtr<const ArrayPtr<const byte>> pieces) override {
+      return exception.clone();
+    }
+    bool tryWriteSync(ArrayPtr<const byte> buffer) override {
+      kj::throwException(exception.clone());
+    }
+    bool tryWriteSync(ArrayPtr<const ArrayPtr<const byte>> pieces) override {
+      kj::throwException(exception.clone());
+    }
+    Promise<void> writeWithFds(ArrayPtr<const byte> data,
+                               ArrayPtr<const ArrayPtr<const byte>> moreData,
+                               ArrayPtr<const int> fds) override {
+      return exception.clone();
+    }
+    Promise<void> writeWithStreams(ArrayPtr<const byte> data,
+                                   ArrayPtr<const ArrayPtr<const byte>> moreData,
+                                   Array<Own<AsyncCapabilityStream>> streams) override {
+      return exception.clone();
+    }
+    Maybe<Promise<uint64_t>> tryPumpFrom(AsyncInputStream& input, uint64_t amount) override {
+      return Promise<uint64_t>(exception.clone());
+    }
+    void shutdownWrite() override {
+      // ignore -- the PipeWriteEnd was dropped after it was aborted
+    }
+    void abortWrite(kj::Exception&& exception) override {
+      // ignore repeated abort
+    }
+    Promise<void> whenWriteDisconnected() override {
+      KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
+    }
+
+  private:
+    kj::Exception exception;
   };
 };
 
@@ -1868,6 +1981,10 @@ public:
 
   Promise<void> whenWriteDisconnected() override {
     return pipe->whenWriteDisconnected();
+  }
+
+  void abortWrite(kj::Exception&& exception) override {
+    pipe->abortWrite(kj::mv(exception));
   }
 
 private:
@@ -1939,6 +2056,9 @@ public:
   }
   void shutdownWrite() override {
     out->shutdownWrite();
+  }
+  void abortWrite(kj::Exception&& exception) override {
+    out->abortWrite(kj::mv(exception));
   }
 
 private:

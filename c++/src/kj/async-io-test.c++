@@ -2433,6 +2433,94 @@ KJ_TEST("Userland pipe EOF fulfills pumpFrom promise") {
   KJ_EXPECT(pumpPromise2.wait(ws) == 6);
 }
 
+KJ_TEST("Userland pipe abortWrite() fails a pending read, and later reads") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newOneWayPipe();
+  char buffer[4]{};
+  auto readPromise = pipe.in->tryRead(buffer, 1, sizeof(buffer));
+  KJ_EXPECT(!readPromise.poll(ws));
+
+  pipe.out->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", readPromise.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pipe.out->write("foo"_kjb).wait(ws));
+
+  // Dropping the write end afterwards must not turn the abort into EOF.
+  pipe.out = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pipe.in->readAllText().wait(ws));
+}
+
+KJ_TEST("Userland pipe abortWrite() after a partial read is not a short read") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newOneWayPipe();
+  char buffer[6]{};
+  auto readPromise = pipe.in->tryRead(buffer, sizeof(buffer), sizeof(buffer));
+  pipe.out->write("foo"_kjb).wait(ws);
+  KJ_EXPECT(!readPromise.poll(ws));
+
+  pipe.out->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", readPromise.wait(ws));
+}
+
+KJ_TEST("Userland pipe abortWrite() fails a pumpTo()") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newOneWayPipe();
+  auto pipe2 = newOneWayPipe();
+  auto pumpPromise = pipe.in->pumpTo(*pipe2.out);
+
+  auto writePromise = pipe.out->write("foo"_kjb);
+  expectRead(*pipe2.in, "foo").wait(ws);
+  writePromise.wait(ws);
+  KJ_EXPECT(!pumpPromise.poll(ws));
+
+  pipe.out->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pumpPromise.wait(ws));
+}
+
+KJ_TEST("Userland pipe abortWrite() fails a write in progress") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newOneWayPipe();
+  auto writePromise = pipe.out->write("foo"_kjb);
+  KJ_EXPECT(!writePromise.poll(ws));
+
+  pipe.out->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", writePromise.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pipe.in->readAllText().wait(ws));
+}
+
+KJ_TEST("Userland pipe abortWrite() fails a tryPumpFrom() in progress") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto source = newOneWayPipe();
+  auto pipe = newOneWayPipe();
+  auto pumpPromise = KJ_ASSERT_NONNULL(pipe.out->tryPumpFrom(*source.in));
+  KJ_EXPECT(!pumpPromise.poll(ws));
+
+  pipe.out->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pumpPromise.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pipe.in->readAllText().wait(ws));
+}
+
+KJ_TEST("Two-way pipe abortWrite() fails reads at the other end") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newTwoWayPipe();
+  auto readPromise = pipe.ends[1]->readAllText();
+  KJ_EXPECT(!readPromise.poll(ws));
+
+  pipe.ends[0]->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", readPromise.wait(ws));
+}
+
 KJ_TEST("Userland pipe tryPumpFrom to pumpTo for same amount fulfills simultaneously") {
   kj::EventLoop loop;
   WaitScope ws(loop);
