@@ -46,6 +46,7 @@
 #include <signal.h>
 #include <stdint.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #endif
 #include "io.h"
@@ -267,9 +268,25 @@ struct PipePair {
 };
 
 PipePair raiiPipe() {
+  // The pipes are close-on-exec so that a subprocess started concurrently by another thread does
+  // not inherit them. If it did, it would hold the write end of this subprocess's stdin open, so
+  // this subprocess would never see EOF. Two threads symbolizing at once could then each wait
+  // forever for a subprocess that is waiting on the other thread's.
   int fds[2]{};
-  KJ_SYSCALL(pipe(fds));
+#if __linux__ && !__BIONIC__
+  KJ_SYSCALL(pipe2(fds, O_CLOEXEC));
   return PipePair { OwnFd(fds[0]), OwnFd(fds[1]) };
+#else
+  // A subprocess that another thread forks between pipe() and fcntl() still inherits the pipe,
+  // and this subprocess won't see EOF until that one exits. If the other thread is symbolizing
+  // too, it made its own pipes close-on-exec before forking, so this thread's subprocess doesn't
+  // inherit them in turn, and the two threads can't deadlock.
+  KJ_SYSCALL(pipe(fds));
+  PipePair result { OwnFd(fds[0]), OwnFd(fds[1]) };
+  KJ_SYSCALL(fcntl(result.readEnd, F_SETFD, FD_CLOEXEC));
+  KJ_SYSCALL(fcntl(result.writeEnd, F_SETFD, FD_CLOEXEC));
+  return result;
+#endif
 }
 
 // A simple subprocess wrapper with in/out pipes.
@@ -295,6 +312,9 @@ struct Subprocess {
       // redirect stdin & stdout
       KJ_SYSCALL(dup2(in.readEnd, 0));
       KJ_SYSCALL(dup2(out.writeEnd, 1));
+      // If a pipe end already had the target number, dup2() leaves it as is, i.e. close-on-exec.
+      KJ_SYSCALL(fcntl(0, F_SETFD, 0));
+      KJ_SYSCALL(fcntl(1, F_SETFD, 0));
 
       KJ_SYSCALL_HANDLE_ERRORS(execvp(argv[0], const_cast<char**>(argv))) {
         case ENOENT:
