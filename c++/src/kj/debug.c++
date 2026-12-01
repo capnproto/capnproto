@@ -392,6 +392,14 @@ String makeDescriptionImpl(DescriptionStyle style, const char* code, int errorNu
 
 Debug::Site unpack(PackedSite site) {
   // Splits a KJ_PACKED_SITE_ literal into its fields.
+  //
+  // The literal holds no sizes, only the fields, each followed by a NUL, so they are found with
+  // strlen(). That keeps the literal small and the call site to one pointer, and the scan only
+  // runs on the failure path, after the check has failed. It can't overrun: a PackedSite is only
+  // made by KJ_PACKED_SITE_ (kj::_ is private), whose literal the compiler builds from
+  // `__FILE__`, `__LINE__` and stringized macro arguments, never from data that the program
+  // reads. So it always has exactly four fields, the last ended by the literal's own NUL, and no
+  // field contains a NUL of its own, as stringizing escapes any in the macro's arguments.
   auto next = [](const char* field) { return field + strlen(field) + 1; };
   const char* file = site.text;
   const char* lineText = next(file);
