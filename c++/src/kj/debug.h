@@ -148,12 +148,11 @@ namespace kj {
 #endif
 
 #define KJ_SITE_AT_(location, condition, macroArgs) \
-  (::kj::_::Debug::Site { (location).fileName, static_cast<int>((location).lineNumber), \
-                          condition, macroArgs })
+  (::kj::_::Debug::Site::at(location, condition, macroArgs))
 // The Debug::Site of a check in an _AT macro. The location is only known at runtime, so the Site
 // is a temporary. Like KJ_PACKED_SITE_, `condition` is empty if there is none.
 // The _AT macros pass their `location` in parentheses, as it may contain commas, e.g.
-// `callerLocation<A, B>()` from a macro.
+// `callerLocation<A, B>()` from a macro. It's evaluated once, like a function's argument.
 
 #if KJ_MSVC_TRADITIONAL_CPP
 // MSVC does __VA_ARGS__ differently from GCC:
@@ -176,8 +175,7 @@ namespace kj {
 
 #define KJ_LOG_AT(severity, location, ...) \
   if (!::kj::_::Debug::shouldLog(::kj::LogSeverity::severity)) {} else \
-    ::kj::_::Debug::log((location).fileName, (location).lineNumber, ::kj::LogSeverity::severity, \
-                        "" #__VA_ARGS__, __VA_ARGS__)
+    ::kj::_::Debug::logAt((location), ::kj::LogSeverity::severity, "" #__VA_ARGS__, __VA_ARGS__)
 
 #define KJ_DBG(...) KJ_EXPAND(KJ_LOG(DBG, __VA_ARGS__))
 
@@ -318,8 +316,7 @@ namespace kj {
 
 #define KJ_LOG_AT(severity, location, ...) \
   if (!::kj::_::Debug::shouldLog(::kj::LogSeverity::severity)) {} else \
-    ::kj::_::Debug::log((location).fileName, (location).lineNumber, ::kj::LogSeverity::severity, \
-                        #__VA_ARGS__, ##__VA_ARGS__)
+    ::kj::_::Debug::logAt((location), ::kj::LogSeverity::severity, #__VA_ARGS__, ##__VA_ARGS__)
 
 #define KJ_DBG(...) KJ_LOG(DBG __VA_OPT__(,) __VA_ARGS__)
 
@@ -761,6 +758,14 @@ public:
   // out-of-line logImpl(), passing cheap arguments by value (see `DebugParam`), so that like a
   // check, most KJ_LOGs cost no stack in the function containing them.
 
+  template <typename Location, typename... Params>
+  static KJ_FAIL_INLINE_ void logAt(const Location& location, LogSeverity severity,
+                                    const char* macroArgs, Params&&... params) {
+    // Like log(), at a kj::SourceLocation. Used by KJ_LOG_AT, so that it evaluates its location
+    // once.
+    log(location.fileName, location.lineNumber, severity, macroArgs, kj::fwd<Params>(params)...);
+  }
+
   struct ConditionFailed {};
   // The code that the check macros pass to fail() when their condition is false. The exception's
   // type is FAILED, and the first param is the evaluated condition. If it's a comparison (see
@@ -781,6 +786,12 @@ public:
     int line;
     const char* condition;
     const char* macroArgs;
+
+    template <typename Location>
+    static Site at(const Location& location, const char* condition, const char* macroArgs) {
+      // The site of a check in an _AT macro, at a kj::SourceLocation (see KJ_SITE_AT_).
+      return { location.fileName, static_cast<int>(location.lineNumber), condition, macroArgs };
+    }
   };
 
   struct Arg {

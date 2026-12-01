@@ -136,6 +136,7 @@ private:
 #endif
 // KJ_EXPECT_AT and KJ_FAIL_EXPECT_AT are like KJ_EXPECT and KJ_FAIL_EXPECT, but report the
 // failure at `location`, a kj::SourceLocation, e.g. that of the caller of a test helper.
+// `location` is evaluated once.
 //
 // The labels of KJ_EXPECT's and KJ_EXPECT_AT's arguments are their text after macro expansion.
 

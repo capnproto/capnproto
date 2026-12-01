@@ -882,10 +882,12 @@ KJ_TEST("failed check's stack trace starts in the function containing the check"
 class LogCapture: public ExceptionCallback {
 public:
   kj::Vector<kj::String> messages;
+  kj::Vector<int> lines;
 
   void logMessage(LogSeverity severity, const char* file, int line, int contextDepth,
                   String&& text) override {
     messages.add(kj::str(severity, ": ", text));
+    lines.add(line);
   }
 };
 
@@ -1379,6 +1381,51 @@ KJ_TEST("KJ_EXPECT labels its arguments after macro expansion") {
 }
 
 #undef KJ_TEST_METRICS
+
+KJ_TEST("_AT macros evaluate their location once") {
+  kj::SourceLocation first;
+  kj::SourceLocation second;
+  KJ_ASSERT(first.lineNumber != second.lineNumber);
+
+  // Returns `first`, then `second`: a location evaluated twice would mix them up.
+  uint calls = 0;
+  auto next = [&]() { return calls++ == 0 ? first : second; };
+
+  auto expectFailure = [&](auto&& func) {
+    calls = 0;
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions(func));
+    KJ_EXPECT(calls == 1, calls);
+    KJ_EXPECT(e.getLine() == static_cast<int>(first.lineNumber), e.getLine());
+  };
+
+  expectFailure([&]() { KJ_REQUIRE_AT(false, next()); });
+  expectFailure([&]() { KJ_FAIL_REQUIRE_AT(next()); });
+  expectFailure([&]() {
+    kj::Maybe<int> maybe;
+    (void)KJ_REQUIRE_NONNULL_AT(maybe, next());
+  });
+
+  kj::Vector<int> lines;
+  kj::Vector<uint> callCounts;
+  {
+    LogCapture capture;
+    calls = 0;
+    KJ_LOG_AT(WARNING, next(), "message");
+    callCounts.add(calls);
+    calls = 0;
+    KJ_EXPECT_AT(false, next());
+    callCounts.add(calls);
+    calls = 0;
+    KJ_FAIL_EXPECT_AT(next(), "message");
+    callCounts.add(calls);
+    lines = kj::mv(capture.lines);
+  }
+  KJ_EXPECT(callCounts.asPtr() == kj::arrayPtr<const uint>({ 1u, 1u, 1u }), callCounts);
+  KJ_ASSERT(lines.size() == 3, lines);
+  for (int line: lines) {
+    KJ_EXPECT(line == static_cast<int>(first.lineNumber), line);
+  }
+}
 
 template <typename A, typename B>
 kj::SourceLocation locationOf(kj::SourceLocation location) { return location; }
