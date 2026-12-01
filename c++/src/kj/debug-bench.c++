@@ -28,6 +28,7 @@
 // The checks look like the ones in kj/async.c++ hot paths.
 
 #include <benchmark/benchmark.h>
+#include <new>
 
 #include <kj/debug.h>
 
@@ -96,11 +97,12 @@ KJ_NOINLINE void destroy(Destroyed& d) {
 }
 
 void bm_FailRequire_Dtor(benchmark::State& state) {
-  alignas(Destroyed) char storage[sizeof(Destroyed)]{};
-  auto& d = *reinterpret_cast<Destroyed*>(storage);
+  alignas(Destroyed) unsigned char storage[sizeof(Destroyed)]{};
   for (auto _: state) {
-    kj::ctor(d);
-    destroy(d);
+    // Destroy the object that placement new returns, rather than a reference made from `storage`
+    // before any object existed there.
+    auto* d = ::new (storage) Destroyed;
+    destroy(*d);
   }
 }
 
