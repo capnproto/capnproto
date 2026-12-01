@@ -1178,6 +1178,89 @@ KJ_TEST("assertion diagnostics may have an explicit move constructor") {
   KJ_EXPECT(messages[0] == "error: ExplicitMoveDiagnostic(9) = 9", messages[0]);
 }
 
+struct ConstnessDiagnostic {
+  // Stringified differently when const.
+  int value;
+
+  bool operator==(const ConstnessDiagnostic& other) const { return value == other.value; }
+};
+
+kj::StringPtr KJ_STRINGIFY(const ConstnessDiagnostic&) { return "const"; }
+kj::StringPtr KJ_STRINGIFY(ConstnessDiagnostic&) { return "mutable"; }
+
+KJ_TEST("assertion diagnostics keep the cv-qualification of arguments and operands") {
+  {
+    const ConstnessDiagnostic left { 1 };
+    const ConstnessDiagnostic right { 2 };
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_REQUIRE(left == right, left);
+    }));
+    KJ_EXPECT(e.getDescription() == "expected left == right [const == const]; left = const",
+              e.getDescription());
+  }
+
+  {
+    ConstnessDiagnostic left { 1 };
+    ConstnessDiagnostic right { 2 };
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_REQUIRE(left == right, left);
+    }));
+    KJ_EXPECT(e.getDescription() == "expected left == right [mutable == mutable]; left = mutable",
+              e.getDescription());
+  }
+
+  volatile int status = 3;
+  const volatile int constStatus = 4;
+  KJ_EXPECT(KJ_EXCEPTION(FAILED, status).getDescription() == "status = 3");
+
+  {
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_REQUIRE(status == constStatus, status, constStatus);
+    }));
+    KJ_EXPECT(e.getDescription() ==
+        "expected status == constStatus [3 == 4]; status = 3; constStatus = 4",
+        e.getDescription());
+  }
+
+  kj::Vector<kj::String> messages;
+  {
+    LogCapture capture;
+    KJ_LOG(ERROR, constStatus);
+    KJ_EXPECT(false, status);
+    messages = kj::mv(capture.messages);
+  }
+  KJ_ASSERT(messages.size() == 2, messages);
+  KJ_EXPECT(messages[0] == "error: constStatus = 4", messages[0]);
+  KJ_EXPECT(messages[1] == "error: failed: expected false; status = 3", messages[1]);
+}
+
+void debugTestHandler() {}
+void otherDebugTestHandler() {}
+
+KJ_TEST("assertion diagnostics accept functions") {
+  // A function is stringified like the pointer it converts to, as `true`.
+  void (*handler)() = &otherDebugTestHandler;
+
+  {
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_REQUIRE(handler == debugTestHandler, debugTestHandler);
+    }));
+    KJ_EXPECT(e.getDescription() ==
+        "expected handler == debugTestHandler [true == true]; debugTestHandler = true",
+        e.getDescription());
+  }
+
+  kj::Vector<kj::String> messages;
+  {
+    LogCapture capture;
+    KJ_EXPECT(handler == debugTestHandler);
+    messages = kj::mv(capture.messages);
+  }
+  KJ_ASSERT(messages.size() == 1, messages);
+  KJ_EXPECT(messages[0] == "error: failed: expected handler == debugTestHandler [true == true]",
+            messages[0]);
+}
+
 template <typename A, typename B>
 kj::SourceLocation locationOf(kj::SourceLocation location) { return location; }
 #define KJ_TEST_COMMA_LOCATION locationOf<int, bool>(location)

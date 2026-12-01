@@ -601,7 +601,9 @@ template <typename T> struct DebugValue_<T&> { typedef T Type; };
 template <typename T> struct DebugValue_<T&&> { typedef T Type; };
 template <typename T>
 using DebugValue = typename DebugValue_<T>::Type;
-// `T` without its reference.
+// `T` without its reference: the type of a copy of an argument or operand of type `T`. Unlike
+// Decay, it keeps `const`, so that a copy is stringified by the same overload as the original,
+// and it accepts `const volatile` types, for which Decay is ambiguous.
 
 template <typename T>
 concept HasDebugComparison = requires(T& condition) { debugComparison(condition); };
@@ -624,7 +626,13 @@ constexpr bool debugByValue() {
   // constructor template taking `U&&` can be a better match than the copy constructor and produce
   // a different value. The size is checked first, so that a class that is only declared, whose
   // size is unknown, is passed by reference.
-  if constexpr (__is_class(T) || __is_union(T)) {
+  //
+  // A volatile value isn't copied: a parameter can't be volatile (it's deprecated), and a copy
+  // that isn't volatile could be stringified by a different overload. (`volatile T` is also `T`
+  // for a function type, which isn't copied either.)
+  if constexpr (isSameType<T, volatile T>()) {
+    return false;
+  } else if constexpr (__is_class(T) || __is_union(T)) {
     return requires {
       requires sizeof(T) <= 2 * sizeof(void*);
       requires __is_trivially_copyable(T) && __is_trivially_constructible(T, From);
@@ -637,7 +645,7 @@ constexpr bool debugByValue() {
 template <typename T, bool = debugByValue<DebugValue<T>, T&&>()>
 struct DebugParam_ { typedef T&& Type; };
 template <typename T>
-struct DebugParam_<T, true> { typedef Decay<T> Type; };
+struct DebugParam_<T, true> { typedef DebugValue<T> Type; };
 template <typename T>
 using DebugParam = typename DebugParam_<T>::Type;
 // The type in which Debug::fail() passes an argument of type `T&&` to the out-of-line code that
@@ -668,6 +676,29 @@ template <typename T>
 using DebugParam = T&&;
 
 #endif  // KJ_FAIL_BY_VALUE_, else
+
+template <typename T>
+inline const volatile void* debugAddress(T& value) {
+  // The address of an argument or operand, as a Debug::Arg stores it, so that any object fits,
+  // including a volatile one. (`__builtin_addressof` rather than `&`, which the type may
+  // overload.) A function's address only converts to an object pointer explicitly, which is
+  // conditionally-supported, but supported by every compiler that KJ supports.
+  if constexpr (canConvert<T*, const volatile void*>()) {
+    return __builtin_addressof(value);
+  } else {
+    return reinterpret_cast<const volatile void*>(&value);
+  }
+}
+
+template <typename T>
+inline T& debugValueAt(const volatile void* address) {
+  // The `T&` whose address debugAddress() returned, with the same cv-qualification.
+  if constexpr (canConvert<T*, const volatile void*>()) {
+    return *const_cast<T*>(static_cast<const volatile T*>(address));
+  } else {
+    return *reinterpret_cast<T*>(const_cast<void*>(address));
+  }
+}
 
 class Debug {
 public:
@@ -722,22 +753,21 @@ public:
     // An argument of a failed check or a log message, with the function that stringifies it.
     // The templates only fill in an array of these: the stringification is shared by all
     // arguments of the same type, and the rest of the work by all checks and messages.
-    const void* value;
-    String (*stringify)(const void* value);
+    const volatile void* value;
+    String (*stringify)(const volatile void* value);
 
     template <typename T>
-    static KJ_FAIL_COLD_ String stringifyValue(const void* value) {
-      // `str(value)` on a non-const lvalue, as the macro's arguments are named parameters.
-      return str(*const_cast<T*>(static_cast<const T*>(value)));
+    static KJ_FAIL_COLD_ String stringifyValue(const volatile void* value) {
+      // Recover the T& captured by of() so str() sees the same cv-qualification.
+      return str(debugValueAt<T>(value));
     }
 
-    static KJ_FAIL_COLD_ String stringifyChars(const void* value) {
-      return str(static_cast<const char*>(value));
+    static KJ_FAIL_COLD_ String stringifyChars(const volatile void* value) {
+      return str(static_cast<const char*>(const_cast<const void*>(value)));
     }
 
     template <typename T>
-    static Arg of(T& value) { return { __builtin_addressof(value), &stringifyValue<T> }; }
-    // (`__builtin_addressof` rather than `&`, which the argument's type may overload.)
+    static Arg of(T& value) { return { debugAddress(value), &stringifyValue<T> }; }
     template <size_t s>
     static Arg of(const char (&value)[s]) { return { value, &stringifyChars }; }
     template <size_t s>
@@ -1138,12 +1168,12 @@ inline StringPtr tryToCharSequence(...) { return "(can't stringify)"_kj; }
 // SFINAE to stringify a value if and only if it can be stringified.
 
 template <typename T>
-KJ_FAIL_COLD_ String stringifyDebugOperand(const void* value) {
-  return _::concat(tryToCharSequence(const_cast<T*>(static_cast<const T*>(value))));
+KJ_FAIL_COLD_ String stringifyDebugOperand(const volatile void* value) {
+  return _::concat(tryToCharSequence(__builtin_addressof(debugValueAt<T>(value))));
 }
 
 template <typename T>
-Debug::Arg debugOperand(T* value) { return { value, &stringifyDebugOperand<T> }; }
+Debug::Arg debugOperand(T& value) { return { debugAddress(value), &stringifyDebugOperand<T> }; }
 // An operand of a comparison in a check, stringified by the function shared by all operands of
 // type `T`.
 
@@ -1173,8 +1203,7 @@ struct DebugComparison {
 
 template <typename Left, typename Right, typename Op>
 Debug::Comparison debugComparison(DebugComparison<Left, Right, Op>& cmp) {
-  return { debugOperand(__builtin_addressof(cmp.left)), Op::op(),
-           debugOperand(__builtin_addressof(cmp.right)) };
+  return { debugOperand(cmp.left), Op::op(), debugOperand(cmp.right) };
 }
 
 template <typename Left, typename Right, typename Op>
@@ -1196,7 +1225,7 @@ concept DebugOperandFitsByValue =
 template <typename T, bool = DebugOperandFitsByValue<T>>
 struct DebugOperand_ { typedef T& Type; };
 template <typename T>
-struct DebugOperand_<T, true> { typedef Decay<T> Type; };
+struct DebugOperand_<T, true> { typedef DebugValue<T> Type; };
 template <typename T>
 using DebugOperand = typename DebugOperand_<T>::Type;
 // How DebugComparisonOperands holds an operand of type `T`: by value if it fits by value (see
@@ -1218,8 +1247,7 @@ struct DebugComparisonOperands {
 
 template <typename Left, typename Right, typename Op>
 Debug::Comparison debugComparison(DebugComparisonOperands<Left, Right, Op>& cmp) {
-  return { debugOperand(__builtin_addressof(cmp.left)), Op::op(),
-           debugOperand(__builtin_addressof(cmp.right)) };
+  return { debugOperand(cmp.left), Op::op(), debugOperand(cmp.right) };
 }
 
 template <typename Left, typename Right, typename Op>
