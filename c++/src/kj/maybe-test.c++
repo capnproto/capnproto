@@ -2306,14 +2306,14 @@ KJ_TEST("Cross-type Maybe assignment with move-only types") {
   }
 
   {
-    // Moving a reference Maybe moves its referent but leaves the reference set.
+    // Moving a reference Maybe moves its referent and clears the reference.
     auto owner = heap<Derived>(123);
     Maybe<Own<Derived>&> derived = owner;
     Maybe<Own<Base>> base = heap<Base>(1);
     base = kj::mv(derived);
     KJ_EXPECT(base.assertSome()->value == 123);
     KJ_EXPECT(owner.get() == nullptr);
-    KJ_EXPECT(&derived.assertSome() == &owner);
+    KJ_EXPECT(derived == kj::none);
   }
 }
 
@@ -2331,18 +2331,19 @@ KJ_TEST("Moved Maybe references assign from the referent's rvalue qualification"
   target = kj::mv(source);
   KJ_EXPECT(target.assertSome() == 123);
   KJ_EXPECT(referent.value == 0);
-  KJ_EXPECT(&source.assertSome() == &referent);
+  KJ_EXPECT(source == kj::none);
 
   source = kj::none;
   target = kj::mv(source);
   KJ_EXPECT(target == kj::none);
 
-  // If moving cannot convert, the const Maybe<U&>& overload can still copy the referent.
+  // If moving cannot convert, the referent is copied instead. The reference is still cleared.
   MutableToInt mutableReferent{456};
   Maybe<MutableToInt&> mutableSource = mutableReferent;
   target = kj::mv(mutableSource);
   KJ_EXPECT(target.assertSome() == 456);
-  KJ_EXPECT(&mutableSource.assertSome() == &mutableReferent);
+  KJ_EXPECT(mutableSource == kj::none);
+  KJ_EXPECT(mutableReferent.value == 456);
 
   struct ConstRvalueToInt {
     operator int() const && { return 789; }
@@ -2351,7 +2352,22 @@ KJ_TEST("Moved Maybe references assign from the referent's rvalue qualification"
   Maybe<const ConstRvalueToInt&> constSource = constReferent;
   target = kj::mv(constSource);
   KJ_EXPECT(target.assertSome() == 789);
-  KJ_EXPECT(&constSource.assertSome() == &constReferent);
+  KJ_EXPECT(constSource == kj::none);
+}
+
+KJ_TEST("Assigning from a moved Maybe reference stored inside the target's value") {
+  // The source reference is cleared before the old value is destroyed, so it's safe for the source
+  // to live inside the target's value.
+  struct Node {
+    int value;
+    Own<Node> owned;
+    Maybe<Own<Node>&> ref;
+  };
+  Maybe<Own<Node>> head = heap<Node>(Node { 1, heap<Node>(Node { 2, {}, {} }), {} });
+  auto& first = *head.assertSome();
+  first.ref = first.owned;
+  head = kj::mv(first.ref);
+  KJ_EXPECT(head.assertSome()->value == 2);
 }
 
 KJ_TEST("Maybe self-assignment is safe") {
