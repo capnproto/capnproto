@@ -378,8 +378,10 @@ KJ_NORETURN(void unreachable());
 // The location of a check as a kj::_::PackedSite. `condition` must be a string literal, empty if
 // there is none.
 
-#define KJ_STRINGIZE_(x) KJ_STRINGIZE_IMPL_(x)
-#define KJ_STRINGIZE_IMPL_(x) #x
+#define KJ_STRINGIZE_(...) KJ_STRINGIZE_IMPL_(__VA_ARGS__)
+#define KJ_STRINGIZE_IMPL_(...) #__VA_ARGS__
+// The text of the arguments after macro expansion, as a string literal, e.g. the line number in
+// KJ_PACKED_SITE_. Variadic, so that the arguments may contain commas.
 
 #if _MSC_VER && !defined(__clang__) && (!defined(_MSVC_TRADITIONAL) || _MSVC_TRADITIONAL)
 #define KJ_MSVC_TRADITIONAL_CPP 1

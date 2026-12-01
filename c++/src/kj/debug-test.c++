@@ -1359,6 +1359,27 @@ KJ_TEST("KJ_EXPECT doesn't evaluate its arguments if errors aren't logged") {
   KJ_EXPECT(evaluations == 0, evaluations);
 }
 
+#define KJ_TEST_METRICS(a, b) a, b
+// A macro that expands to several arguments.
+
+KJ_TEST("KJ_EXPECT labels its arguments after macro expansion") {
+  int first = 11;
+  int second = 22;
+
+  kj::Vector<kj::String> messages;
+  {
+    LogCapture capture;
+    KJ_EXPECT(false, KJ_TEST_METRICS(first, second));
+    KJ_EXPECT_AT(false, kj::SourceLocation(), KJ_TEST_METRICS(first, second));
+    messages = kj::mv(capture.messages);
+  }
+  KJ_ASSERT(messages.size() == 2, messages);
+  KJ_EXPECT(messages[0] == "error: failed: expected false; first = 11; second = 22", messages[0]);
+  KJ_EXPECT(messages[1] == "error: failed: expected false; first = 11; second = 22", messages[1]);
+}
+
+#undef KJ_TEST_METRICS
+
 template <typename A, typename B>
 kj::SourceLocation locationOf(kj::SourceLocation location) { return location; }
 #define KJ_TEST_COMMA_LOCATION locationOf<int, bool>(location)

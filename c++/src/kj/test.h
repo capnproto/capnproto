@@ -91,7 +91,8 @@ private:
     [&](auto&& _kjCondition) { \
       if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
-            KJ_PACKED_SITE_(#cond, "" #__VA_ARGS__), _kjCondition, __VA_ARGS__); \
+            KJ_PACKED_SITE_(#cond, "" KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, __VA_ARGS__); \
       } \
     }(::kj::_::MAGIC_ASSERT << cond); \
   } while (false);
@@ -102,7 +103,8 @@ private:
     [&](auto&& _kjCondition) { \
       if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
-            KJ_SITE_AT_((location), #cond, "" #__VA_ARGS__), _kjCondition, __VA_ARGS__); \
+            KJ_SITE_AT_((location), #cond, "" KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, __VA_ARGS__); \
       } \
     }(::kj::_::MAGIC_ASSERT << cond); \
   } while (false);
@@ -114,7 +116,8 @@ private:
     [&](auto&& _kjCondition) { \
       if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
-            KJ_PACKED_SITE_(#cond, #__VA_ARGS__), _kjCondition, ##__VA_ARGS__); \
+            KJ_PACKED_SITE_(#cond, KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, ##__VA_ARGS__); \
       } \
     }(::kj::_::MAGIC_ASSERT << cond); \
   } while (false);
@@ -125,13 +128,16 @@ private:
     [&](auto&& _kjCondition) { \
       if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
-            KJ_SITE_AT_((location), #cond, #__VA_ARGS__), _kjCondition, ##__VA_ARGS__); \
+            KJ_SITE_AT_((location), #cond, KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, ##__VA_ARGS__); \
       } \
     }(::kj::_::MAGIC_ASSERT << cond); \
   } while (false);
 #endif
 // KJ_EXPECT_AT and KJ_FAIL_EXPECT_AT are like KJ_EXPECT and KJ_FAIL_EXPECT, but report the
 // failure at `location`, a kj::SourceLocation, e.g. that of the caller of a test helper.
+//
+// The labels of KJ_EXPECT's and KJ_EXPECT_AT's arguments are their text after macro expansion.
 
 // TODO(msvc): cast results to void like non-MSVC versions do
 #if _MSC_VER && !defined(__clang__)
