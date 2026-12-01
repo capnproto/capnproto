@@ -596,37 +596,45 @@ namespace _ {  // private
 // The failure and logging paths: optimized for size and kept away from the code that calls them.
 #endif
 
+template <typename T> struct DebugValue_ { typedef T Type; };
+template <typename T> struct DebugValue_<T&> { typedef T Type; };
+template <typename T> struct DebugValue_<T&&> { typedef T Type; };
+template <typename T>
+using DebugValue = typename DebugValue_<T>::Type;
+// `T` without its reference.
+
+template <typename T>
+concept HasDebugComparison = requires(T& condition) { debugComparison(condition); };
+// Whether a check's evaluated condition is a comparison, whose operands are shown when the check
+// fails: a DebugComparison, or the DebugComparisonOperands that DebugConditionParam passes one as.
+// Each has a debugComparison() overload, below.
+
 #if KJ_FAIL_BY_VALUE_
 
-template <typename T, typename From, typename = void>
-struct DebugIsSmallClass_ { static constexpr bool value = false; };
-template <typename T, typename From>
-struct DebugIsSmallClass_<T, From, decltype(void(sizeof(T)))> {
-  static constexpr bool value = __is_trivially_copyable(T) &&
-      __is_trivially_constructible(T, From) && sizeof(T) <= 2 * sizeof(void*);
-};
-// Whether `T` is a complete class that can be copied as cheaply as two pointers, e.g. a StringPtr
-// or an iterator, from a `From`, the reference to the value that is copied. Being trivially
-// copyable isn't enough: for a non-const lvalue, a constructor template taking `U&&` is a better
-// match than the copy constructor, and could make a copy that is stringified differently.
+template <typename T> constexpr bool isDebugArray_ = false;
+template <typename T> constexpr bool isDebugArray_<T[]> = true;
+template <typename T, size_t s> constexpr bool isDebugArray_<T[s]> = true;
 
-template <typename T, typename From, bool = __is_class(T) || __is_union(T)>
-struct DebugByValue_ { static constexpr bool value = __is_trivially_copyable(T); };
 template <typename T, typename From>
-struct DebugByValue_<T, From, true>: DebugIsSmallClass_<T, From> {};
-template <typename T, typename From>
-struct DebugByValue_<T&, From, false>: DebugByValue_<T, From> {};
-template <typename T, typename From>
-struct DebugByValue_<T&&, From, false>: DebugByValue_<T, From> {};
-template <typename T, size_t s, typename From>
-struct DebugByValue_<T[s], From, false> { static constexpr bool value = false; };
-template <typename T, typename From>
-struct DebugByValue_<T[], From, false> { static constexpr bool value = false; };
-// Whether `T`, ignoring references, is cheap to copy from a `From`: a scalar type (a number, enum
-// or pointer; non-class, non-array types are trivially copyable if and only if they are scalars),
-// or a small class (see DebugIsSmallClass_).
+constexpr bool debugByValue() {
+  // Whether a `T`, a DebugValue, is cheap to copy from a `From`, the reference to the value that
+  // is copied. Scalars (numbers, enums and pointers: the non-class, non-array types that are
+  // trivially copyable) are. A class qualifies if it fits in two pointers, e.g. an iterator, is
+  // trivially copyable, and is trivially constructible from `From`. For a non-const lvalue, a
+  // constructor template taking `U&&` can be a better match than the copy constructor and produce
+  // a different value. The size is checked first, so that a class that is only declared, whose
+  // size is unknown, is passed by reference.
+  if constexpr (__is_class(T) || __is_union(T)) {
+    return requires {
+      requires sizeof(T) <= 2 * sizeof(void*);
+      requires __is_trivially_copyable(T) && __is_trivially_constructible(T, From);
+    };
+  } else {
+    return !isDebugArray_<T> && __is_trivially_copyable(T);
+  }
+}
 
-template <typename T, bool = DebugByValue_<T, T&&>::value>
+template <typename T, bool = debugByValue<DebugValue<T>, T&&>()>
 struct DebugParam_ { typedef T&& Type; };
 template <typename T>
 struct DebugParam_<T, true> { typedef Decay<T> Type; };
@@ -634,9 +642,10 @@ template <typename T>
 using DebugParam = typename DebugParam_<T>::Type;
 // The type in which Debug::fail() passes an argument of type `T&&` to the out-of-line code that
 // stringifies it. Scalars (numbers, enums, pointers) and small trivially copyable classes are
-// copied, everything else is passed by reference. Copying is cheap on the failure path, and means
-// that the function containing the check doesn't take the argument's address: a local variable
-// can stay in registers, rather than being written to the stack every time the check passes.
+// copied (see debugByValue()), everything else is passed by reference. Copying is cheap on the
+// failure path, and means that the function containing the check doesn't take the argument's
+// address: a local variable can stay in registers, rather than being written to the stack every
+// time the check passes.
 //
 // Copies don't change the description: everything is stringified before the call returns, while
 // any temporaries in the macro's arguments are still alive.
@@ -656,16 +665,6 @@ template <typename T>
 using DebugParam = T&&;
 
 #endif  // KJ_FAIL_BY_VALUE_, else
-
-template <typename T, typename = void>
-struct DebugIsComparison_ { static constexpr bool value = false; };
-template <typename T>
-struct DebugIsComparison_<T, decltype(void(debugComparison(instance<T&>())))> {
-  static constexpr bool value = true;
-};
-// Whether a check's evaluated condition is a comparison, whose operands are shown when the check
-// fails: a DebugComparison, or the DebugComparisonOperands that DebugConditionParam passes one as.
-// Each has a debugComparison() overload, below.
 
 class Debug {
 public:
@@ -699,7 +698,7 @@ public:
   struct ConditionFailed {};
   // The code that the check macros pass to fail() when their condition is false. The exception's
   // type is FAILED, and the first param is the evaluated condition. If it's a comparison (see
-  // DebugIsComparison_), its operands are shown after the condition's text, e.g.
+  // HasDebugComparison), its operands are shown after the condition's text, e.g.
   // "expected a == b [1 == 2]". Anything else, e.g. a DebugExpression or the bool that `&&`
   // returns, isn't shown.
 
@@ -952,7 +951,7 @@ Exception Debug::makeFailureWithParams(S site, Code code, Params&&... params) {
 template <typename S, typename Condition, typename... Params>
 Exception Debug::makeFailureWithParams(S site, ConditionFailed code, Condition&& condition,
                                        Params&&... params) {
-  if constexpr (DebugIsComparison_<Decay<Condition>>::value) {
+  if constexpr (HasDebugComparison<Condition>) {
     const Comparison comparison = debugComparison(condition);
     if constexpr (sizeof...(Params) == 0) {
       return makeFailure(site, Exception::Type::FAILED, nullptr, &comparison);
@@ -975,7 +974,7 @@ inline void Debug::fail(S site, Code code, Params&&... params) {
 
 template <typename S, typename Condition, typename... Params>
 inline void Debug::fail(S site, ConditionFailed code, Condition&& condition, Params&&... params) {
-  if constexpr (DebugIsComparison_<Decay<Condition>>::value) {
+  if constexpr (HasDebugComparison<Condition>) {
     failImpl<S, ConditionFailed, DebugConditionParam<Condition>, DebugParam<Params>...>(
         site, code, kj::fwd<Condition>(condition), kj::fwd<Params>(params)...);
   } else {
@@ -991,7 +990,7 @@ inline void Debug::failUnlessUnwinding(S site, Code code, Params&&... params) {
 template <typename S, typename Condition, typename... Params>
 inline void Debug::failUnlessUnwinding(S site, ConditionFailed code, Condition&& condition,
                                        Params&&... params) {
-  if constexpr (DebugIsComparison_<Decay<Condition>>::value) {
+  if constexpr (HasDebugComparison<Condition>) {
     failUnlessUnwindingImpl<S, ConditionFailed, DebugConditionParam<Condition>,
                             DebugParam<Params>...>(
         site, code, kj::fwd<Condition>(condition), kj::fwd<Params>(params)...);
@@ -1176,21 +1175,21 @@ String KJ_STRINGIFY(DebugComparison<Left, Right, Op>& cmp) {
 
 #if KJ_FAIL_BY_VALUE_
 
-template <typename T, bool = DebugByValue_<T, T&>::value>
-struct DebugOperandByValue_ { static constexpr bool value = false; };
 template <typename T>
-struct DebugOperandByValue_<T, true> {
-  static constexpr bool value = sizeof(Decay<T>) <= sizeof(void*);
-};
-template <typename T, bool = DebugOperandByValue_<T>::value>
+concept DebugOperandFitsByValue =
+    debugByValue<DebugValue<T>, T&>() && (sizeof(DebugValue<T>) <= sizeof(void*));
+// Whether an operand of type `T` is cheap to copy (see debugByValue(); it's copied from the
+// DebugComparison's member, a `T&`) and fits in a register. For a class that is only declared,
+// the first constraint is false, so its size isn't checked.
+
+template <typename T, bool = DebugOperandFitsByValue<T>>
 struct DebugOperand_ { typedef T& Type; };
 template <typename T>
 struct DebugOperand_<T, true> { typedef Decay<T> Type; };
 template <typename T>
 using DebugOperand = typename DebugOperand_<T>::Type;
-// How DebugComparisonOperands holds an operand of type `T`: cheap ones (see DebugByValue_; they
-// are copied from the DebugComparison's member, a `T&`) that fit in a register by value,
-// everything else by reference to the operand in the DebugComparison. So
+// How DebugComparisonOperands holds an operand of type `T`: by value if it fits by value (see
+// DebugOperandFitsByValue), otherwise by reference to the operand in the DebugComparison. So
 // DebugComparisonOperands always fits in two registers: a bigger one would be passed on the
 // stack, which costs stack space in the function containing the check.
 
