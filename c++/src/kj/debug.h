@@ -772,7 +772,8 @@ public:
   template <typename S, typename... Params>
   static void logFailedCheck(LogSeverity severity, S site, Params&&... params);
   // Logs a failed check, described like fail(site, ConditionFailed(), params...) would but
-  // prefixed with "failed: ". Used by KJ_EXPECT, whose failure doesn't throw.
+  // prefixed with "failed: ". Used by KJ_EXPECT, whose failure doesn't throw. Like log(), only
+  // called if `shouldLog(severity)`, so that the macro's arguments aren't evaluated otherwise.
 
   struct Site {
     // Where a check is, its condition (empty if none) and the names of the macro's arguments.
@@ -1009,9 +1010,7 @@ void Debug::logImpl(const char* file, int line, LogSeverity severity, const char
 
 template <typename S, typename... Params>
 void Debug::logFailedCheck(LogSeverity severity, S site, Params&&... params) {
-  if (shouldLog(severity)) {
-    logFailedCheckInternal(severity, makeFailureWithParams(site, ConditionFailed(), params...));
-  }
+  logFailedCheckInternal(severity, makeFailureWithParams(site, ConditionFailed(), params...));
 }
 
 template <typename S, typename Code, typename... Params>

@@ -1345,6 +1345,20 @@ KJ_TEST("KJ_FAIL_SYSCALL accepts the name of the call computed at runtime") {
   expectFailure(true);
 }
 
+KJ_TEST("KJ_EXPECT doesn't evaluate its arguments if errors aren't logged") {
+  int evaluations = 0;
+  auto diagnostic = [&]() { return ++evaluations; };
+
+  Debug::setLogLevel(LogSeverity::FATAL);
+  KJ_EXPECT(false, diagnostic());
+  KJ_EXPECT_AT(false, kj::SourceLocation(), diagnostic());
+  KJ_FAIL_EXPECT(diagnostic());
+  KJ_FAIL_EXPECT_AT(kj::SourceLocation(), diagnostic());
+  Debug::setLogLevel(LogSeverity::WARNING);
+
+  KJ_EXPECT(evaluations == 0, evaluations);
+}
+
 template <typename A, typename B>
 kj::SourceLocation locationOf(kj::SourceLocation location) { return location; }
 #define KJ_TEST_COMMA_LOCATION locationOf<int, bool>(location)

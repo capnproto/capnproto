@@ -89,7 +89,7 @@ private:
 #define KJ_EXPECT(cond, ...) \
   do { \
     [&](auto&& _kjCondition) { \
-      if (!_kjCondition) { \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
             KJ_PACKED_SITE_(#cond, "" #__VA_ARGS__), _kjCondition, __VA_ARGS__); \
       } \
@@ -100,7 +100,7 @@ private:
 #define KJ_EXPECT_AT(cond, location, ...) \
   do { \
     [&](auto&& _kjCondition) { \
-      if (!_kjCondition) { \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
             KJ_SITE_AT_((location), #cond, "" #__VA_ARGS__), _kjCondition, __VA_ARGS__); \
       } \
@@ -112,7 +112,7 @@ private:
 #define KJ_EXPECT(cond, ...) \
   do { \
     [&](auto&& _kjCondition) { \
-      if (!_kjCondition) { \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
             KJ_PACKED_SITE_(#cond, #__VA_ARGS__), _kjCondition, ##__VA_ARGS__); \
       } \
@@ -123,7 +123,7 @@ private:
 #define KJ_EXPECT_AT(cond, location, ...) \
   do { \
     [&](auto&& _kjCondition) { \
-      if (!_kjCondition) { \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
         ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
             KJ_SITE_AT_((location), #cond, #__VA_ARGS__), _kjCondition, ##__VA_ARGS__); \
       } \
