@@ -648,7 +648,9 @@ using DebugParam = typename DebugParam_<T>::Type;
 // time the check passes.
 //
 // Copies don't change the description: everything is stringified before the call returns, while
-// any temporaries in the macro's arguments are still alive.
+// any temporaries in the macro's arguments are still alive. But a type's stringification may be
+// given a copy rather than the original: it must describe the copy like the original, and can't
+// rely on modifying the original (e.g. a `mutable` counter of how often it was stringified).
 
 template <typename T>
 struct DebugConditionParam_ { typedef DebugParam<T> Type; };
@@ -693,7 +695,7 @@ public:
                                   const char* macroArgs, Params&&... params);
   // Logs a message. Used by KJ_LOG, which only calls it if `shouldLog(severity)`. Forwards to the
   // out-of-line logImpl(), passing cheap arguments by value (see `DebugParam`), so that like a
-  // check, a KJ_LOG costs no stack in the function containing it.
+  // check, most KJ_LOGs cost no stack in the function containing them.
 
   struct ConditionFailed {};
   // The code that the check macros pass to fail() when their condition is false. The exception's
