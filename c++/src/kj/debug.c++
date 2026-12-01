@@ -365,6 +365,9 @@ String makeDescriptionImpl(DescriptionStyle style, const char* code, int errorNu
       case ASSERTION:
         pos = _::fill(pos, expected, codeArray);
         if (comparisonValue.size() > 0) {
+          // The value of the shown condition, e.g. the operands of a comparison, follows the
+          // condition's text in brackets: "expected a == b [1 == 2]". It's empty if the condition
+          // isn't shown (see Debug::ConditionFailed) or its text is "false".
           pos = _::fill(pos, openBracket, comparisonValue, closeBracket);
         }
         break;
