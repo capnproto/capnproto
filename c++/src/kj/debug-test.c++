@@ -1079,6 +1079,7 @@ kj::String KJ_STRINGIFY(const AddressOfDiagnostic& value) {
 KJ_TEST("assertion diagnostics don't call an argument's address operator") {
   AddressOfDiagnostic actual { 11 };
   AddressOfDiagnostic other { 33 };
+  KJ_ASSERT(&actual == __builtin_addressof(addressOfDecoy));
 
   KJ_EXPECT(KJ_EXCEPTION(FAILED, actual).getDescription() == "actual = 11");
 
