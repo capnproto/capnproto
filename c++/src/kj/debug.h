@@ -645,7 +645,8 @@ using DebugParam = typename DebugParam_<T>::Type;
 // copied (see debugByValue()), everything else is passed by reference. Copying is cheap on the
 // failure path, and means that the function containing the check doesn't take the argument's
 // address: a local variable can stay in registers, rather than being written to the stack every
-// time the check passes.
+// time the check passes. The copy is direct-initialized, as debugByValue() checks that it's
+// trivial, so an explicit copy or move constructor is fine.
 //
 // Copies don't change the description: everything is stringified before the call returns, while
 // any temporaries in the macro's arguments are still alive. But a type's stringification may be
@@ -922,7 +923,8 @@ inline void Debug::log(const char* file, int line, LogSeverity severity, const c
   if constexpr (sizeof...(Params) == 0) {
     logInternal(file, line, severity, macroArgs, nullptr);
   } else {
-    logImpl<DebugParam<Params>...>(file, line, severity, macroArgs, kj::fwd<Params>(params)...);
+    logImpl<DebugParam<Params>...>(file, line, severity, macroArgs,
+        static_cast<DebugParam<Params>>(kj::fwd<Params>(params))...);
   }
 }
 
@@ -969,16 +971,21 @@ Exception Debug::makeFailureWithParams(S site, ConditionFailed code, Condition&&
 
 #if KJ_FAIL_BY_VALUE_
 
+// The arguments are converted to their DebugParam types explicitly: a copy is direct-initialized,
+// like debugByValue() checks, rather than copy-initialized, which ignores explicit constructors.
+
 template <typename S, typename Code, typename... Params>
 inline void Debug::fail(S site, Code code, Params&&... params) {
-  failImpl<S, Code, DebugParam<Params>...>(site, code, kj::fwd<Params>(params)...);
+  failImpl<S, Code, DebugParam<Params>...>(site, code,
+      static_cast<DebugParam<Params>>(kj::fwd<Params>(params))...);
 }
 
 template <typename S, typename Condition, typename... Params>
 inline void Debug::fail(S site, ConditionFailed code, Condition&& condition, Params&&... params) {
   if constexpr (HasDebugComparison<Condition>) {
     failImpl<S, ConditionFailed, DebugConditionParam<Condition>, DebugParam<Params>...>(
-        site, code, kj::fwd<Condition>(condition), kj::fwd<Params>(params)...);
+        site, code, static_cast<DebugConditionParam<Condition>>(kj::fwd<Condition>(condition)),
+        static_cast<DebugParam<Params>>(kj::fwd<Params>(params))...);
   } else {
     fail(site, Exception::Type::FAILED, kj::fwd<Params>(params)...);
   }
@@ -986,7 +993,8 @@ inline void Debug::fail(S site, ConditionFailed code, Condition&& condition, Par
 
 template <typename S, typename Code, typename... Params>
 inline void Debug::failUnlessUnwinding(S site, Code code, Params&&... params) {
-  failUnlessUnwindingImpl<S, Code, DebugParam<Params>...>(site, code, kj::fwd<Params>(params)...);
+  failUnlessUnwindingImpl<S, Code, DebugParam<Params>...>(site, code,
+      static_cast<DebugParam<Params>>(kj::fwd<Params>(params))...);
 }
 
 template <typename S, typename Condition, typename... Params>
@@ -995,7 +1003,8 @@ inline void Debug::failUnlessUnwinding(S site, ConditionFailed code, Condition&&
   if constexpr (HasDebugComparison<Condition>) {
     failUnlessUnwindingImpl<S, ConditionFailed, DebugConditionParam<Condition>,
                             DebugParam<Params>...>(
-        site, code, kj::fwd<Condition>(condition), kj::fwd<Params>(params)...);
+        site, code, static_cast<DebugConditionParam<Condition>>(kj::fwd<Condition>(condition)),
+        static_cast<DebugParam<Params>>(kj::fwd<Params>(params))...);
   } else {
     failUnlessUnwinding(site, Exception::Type::FAILED, kj::fwd<Params>(params)...);
   }

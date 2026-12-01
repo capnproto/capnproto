@@ -1138,6 +1138,46 @@ KJ_TEST("failed comparison is stringified before the other arguments") {
             messages[0]);
 }
 
+struct ExplicitMoveDiagnostic {
+  // Move-only, with an explicit trivial move constructor: it's passed by value, but can only be
+  // direct-initialized.
+  int value;
+
+  explicit ExplicitMoveDiagnostic(int value): value(value) {}
+  ExplicitMoveDiagnostic(const ExplicitMoveDiagnostic&) = delete;
+  explicit ExplicitMoveDiagnostic(ExplicitMoveDiagnostic&&) = default;
+};
+static_assert(__is_trivially_constructible(ExplicitMoveDiagnostic, ExplicitMoveDiagnostic&&));
+
+kj::String KJ_STRINGIFY(const ExplicitMoveDiagnostic& value) {
+  return kj::str(value.value);
+}
+
+KJ_TEST("assertion diagnostics may have an explicit move constructor") {
+  {
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_FAIL_REQUIRE(ExplicitMoveDiagnostic(7));
+    }));
+    KJ_EXPECT(e.getDescription() == "ExplicitMoveDiagnostic(7) = 7", e.getDescription());
+  }
+
+  {
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
+      KJ_DTOR_FAIL_REQUIRE(ExplicitMoveDiagnostic(8));
+    }));
+    KJ_EXPECT(e.getDescription() == "ExplicitMoveDiagnostic(8) = 8", e.getDescription());
+  }
+
+  kj::Vector<kj::String> messages;
+  {
+    LogCapture capture;
+    KJ_LOG(ERROR, ExplicitMoveDiagnostic(9));
+    messages = kj::mv(capture.messages);
+  }
+  KJ_ASSERT(messages.size() == 1, messages);
+  KJ_EXPECT(messages[0] == "error: ExplicitMoveDiagnostic(9) = 9", messages[0]);
+}
+
 template <typename A, typename B>
 kj::SourceLocation locationOf(kj::SourceLocation location) { return location; }
 #define KJ_TEST_COMMA_LOCATION locationOf<int, bool>(location)
