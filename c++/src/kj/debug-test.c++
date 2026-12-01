@@ -482,8 +482,12 @@ KJ_TEST("check macros are safe to use in unbraced if/else") {
   if (no) KJ_FAIL_ASSERT("unreachable"); else ++elseCount;
   if (no) KJ_SYSCALL(mockSyscall(-1, EBADF)); else ++elseCount;
   if (no) KJ_LOG(ERROR, "unreachable"); else ++elseCount;
+  kj::SourceLocation location;
+  if (no) KJ_LOG_AT(ERROR, location, "unreachable"); else ++elseCount;
+  if (no) KJ_EXPECT_AT(1 == 2, location); else ++elseCount;
+  if (no) KJ_FAIL_EXPECT_AT(location, "unreachable"); else ++elseCount;
   // NOLINTEND(readability-braces-around-statements)
-  KJ_EXPECT(elseCount == 4);
+  KJ_EXPECT(elseCount == 7);
 }
 
 TEST(Debug, Context) {
