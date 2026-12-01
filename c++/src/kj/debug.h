@@ -699,20 +699,26 @@ inline const volatile void* debugAddress(T& value) {
   // including a volatile one. (`__builtin_addressof` rather than `&`, which the type may
   // overload.) A function's address only converts to an object pointer explicitly, which is
   // conditionally-supported, but supported by every compiler that KJ supports.
-  if constexpr (canConvert<T*, const volatile void*>()) {
-    return __builtin_addressof(value);
-  } else {
+  //
+  // `T` is never a reference, so it's a function type if and only if `const T` isn't const (a
+  // function type can't be cv-qualified). That's checked rather than whether `T*` converts to
+  // `const volatile void*`, because MSVC and clang-cl convert a function pointer implicitly, yet
+  // reject debugValueAt()'s const_cast of one.
+  if constexpr (!isConst<const T>()) {
     return reinterpret_cast<const volatile void*>(&value);
+  } else {
+    return __builtin_addressof(value);
   }
 }
 
 template <typename T>
 inline T& debugValueAt(const volatile void* address) {
-  // The `T&` whose address debugAddress() returned, with the same cv-qualification.
-  if constexpr (canConvert<T*, const volatile void*>()) {
-    return *const_cast<T*>(static_cast<const volatile T*>(address));
-  } else {
+  // The `T&` whose address debugAddress() returned, with the same cv-qualification. (See
+  // debugAddress() for how a function is detected.)
+  if constexpr (!isConst<const T>()) {
     return *reinterpret_cast<T*>(const_cast<void*>(address));
+  } else {
+    return *const_cast<T*>(static_cast<const volatile T*>(address));
   }
 }
 

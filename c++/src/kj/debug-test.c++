@@ -1244,16 +1244,25 @@ void debugTestHandler() {}
 void otherDebugTestHandler() {}
 
 KJ_TEST("assertion diagnostics accept functions") {
-  // A function is stringified like the pointer it converts to, as `true`.
+  // A function is stringified like the pointer it converts to, as str() does: `true`, except on
+  // MSVC and clang-cl, which implicitly convert it to `const void*` and show its address.
   void (*handler)() = &otherDebugTestHandler;
+#if _MSC_VER
+  void (*expected)() = &debugTestHandler;
+  kj::String handlerStr = kj::str(handler);
+  kj::String expectedStr = kj::str(expected);
+#else
+  kj::StringPtr handlerStr = "true"_kj;
+  kj::StringPtr expectedStr = "true"_kj;
+  KJ_EXPECT(kj::str(handler) == handlerStr);
+#endif
 
   {
     auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions([&]() {
       KJ_REQUIRE(handler == debugTestHandler, debugTestHandler);
     }));
-    KJ_EXPECT(e.getDescription() ==
-        "expected handler == debugTestHandler [true == true]; debugTestHandler = true",
-        e.getDescription());
+    KJ_EXPECT(e.getDescription() == kj::str("expected handler == debugTestHandler [", handlerStr,
+        " == ", expectedStr, "]; debugTestHandler = ", expectedStr), e.getDescription());
   }
 
   kj::Vector<kj::String> messages;
@@ -1263,8 +1272,8 @@ KJ_TEST("assertion diagnostics accept functions") {
     messages = kj::mv(capture.messages);
   }
   KJ_ASSERT(messages.size() == 1, messages);
-  KJ_EXPECT(messages[0] == "error: failed: expected handler == debugTestHandler [true == true]",
-            messages[0]);
+  KJ_EXPECT(messages[0] == kj::str("error: failed: expected handler == debugTestHandler [",
+      handlerStr, " == ", expectedStr, "]"), messages[0]);
 }
 
 struct DebugStatus {
