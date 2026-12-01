@@ -201,6 +201,7 @@ bool needsLabel(ArrayPtr<const char> argName) {
 constexpr size_t STACK_ARGS = 4;
 // Most checks and log messages have at most this many arguments, which are stringified into an
 // array on the stack. (Every element is constructed and destroyed, so it shouldn't be bigger.)
+// More are stringified into an array on the heap.
 
 String makeDescriptionImpl(DescriptionStyle style, const char* code, int errorNumber,
                            const char* sysErrorString, const char* macroArgs,
@@ -233,12 +234,12 @@ String makeDescriptionImpl(DescriptionStyle style, const char* code, int errorNu
     comparisonValue = String();
   }
 
-  KJ_STACK_ARRAY(String, argValues, args.size(), STACK_ARGS, 32);
+  SmallArray<String, STACK_ARGS> argValues(args.size());
   for (auto i: kj::indices(args)) {
     argValues[i] = stringify(args[i]);
   }
 
-  KJ_STACK_ARRAY(ArrayPtr<const char>, argNames, argValues.size(), 8, 64);
+  SmallArray<ArrayPtr<const char>, 8> argNames(argValues.size());
 
   if (argValues.size() > 0) {
     size_t index = 0;
