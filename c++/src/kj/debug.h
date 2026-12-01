@@ -606,10 +606,25 @@ using DebugValue = typename DebugValue_<T>::Type;
 // and it accepts `const volatile` types, for which Decay is ambiguous.
 
 template <typename T>
+struct DebugExpression;
+
+template <typename T> constexpr bool isDebugExpression_ = false;
+template <typename T> constexpr bool isDebugExpression_<DebugExpression<T>> = true;
+
+template <typename T>
 concept HasDebugComparison = requires(T& condition) { debugComparison(condition); };
 // Whether a check's evaluated condition is a comparison, whose operands are shown when the check
 // fails: a DebugComparison, or the DebugComparisonOperands that DebugConditionParam passes one as.
 // Each has a debugComparison() overload, below.
+
+template <typename T>
+concept ShownDebugCondition = !HasDebugComparison<T> &&
+    !isSameType<DebugValue<T>, bool>() && !isDebugExpression_<DebugValue<T>> &&
+    requires(T& condition) { toCharSequence(condition); };
+// Whether a check's evaluated condition that isn't a comparison has a value that is shown when the
+// check fails, e.g. the status that a user-defined `operator&&` returns, or the value a `?:`
+// selects. A DebugExpression (the condition is a value tested for truthiness) or a bool (e.g. from
+// the built-in `&&`) is known to be false, so it isn't shown.
 
 #if KJ_FAIL_BY_VALUE_
 
@@ -665,10 +680,10 @@ template <typename T>
 struct DebugConditionParam_ { typedef DebugParam<T> Type; };
 template <typename T>
 using DebugConditionParam = typename DebugConditionParam_<T>::Type;
-// The type in which Debug::fail() passes a check's condition that is a comparison. It's
-// specialized below to pass a DebugComparison as DebugComparisonOperands, so that a comparison as
-// `_kjCondition` doesn't need to be in memory either. Only the condition is passed that way: a
-// DebugComparison that is an ordinary argument is stringified like any other.
+// The type in which Debug::fail() passes a check's condition that is shown. It's specialized below
+// to pass a DebugComparison as DebugComparisonOperands, so that a comparison as `_kjCondition`
+// doesn't need to be in memory either. Only the condition is passed that way: a DebugComparison
+// that is an ordinary argument is stringified like any other.
 
 #else  // KJ_FAIL_BY_VALUE_
 
@@ -733,8 +748,9 @@ public:
   // The code that the check macros pass to fail() when their condition is false. The exception's
   // type is FAILED, and the first param is the evaluated condition. If it's a comparison (see
   // HasDebugComparison), its operands are shown after the condition's text, e.g.
-  // "expected a == b [1 == 2]". Anything else, e.g. a DebugExpression or the bool that `&&`
-  // returns, isn't shown.
+  // "expected a == b [1 == 2]". Another value is shown as is, e.g. "expected a && b [denied]" for
+  // a status that a user-defined `operator&&` returns, unless it's a DebugExpression or a bool
+  // (see ShownDebugCondition), or its text is "false".
 
   template <typename S, typename... Params>
   static void logFailedCheck(LogSeverity severity, S site, Params&&... params);
@@ -777,8 +793,10 @@ public:
   };
 
   struct Comparison {
-    // A failed comparison in a check, e.g. `a == b`: its operands, each stringified by the
-    // function shared by all operands of its type, and the operator between them.
+    // The condition of a failed check, if it's shown (see ConditionFailed). A comparison, e.g.
+    // `a == b`, is its operands, each stringified by the function shared by all operands of its
+    // type, and the operator between them. Any other value is `left`, with no `op` or `right`
+    // (whose `stringify` is null).
     Arg left;
     StringPtr op;
     Arg right;
@@ -797,7 +815,7 @@ public:
       Condition&& condition, Params&&... params);
   // Forward to failImpl() / failUnlessUnwindingImpl(), passing cheap arguments by value (see
   // `DebugParam`), and a condition that is a comparison as its operands (see
-  // `DebugConditionParam`). A condition that isn't shown, as it isn't a comparison, isn't passed
+  // `DebugConditionParam`). A condition that isn't shown (see ConditionFailed) isn't passed
   // at all: the failure is described like that of a check without a condition, and shares its
   // instantiation. Always inlined, even in debug builds, so that they don't add a frame to the
   // stack trace.
@@ -925,6 +943,10 @@ private:
   static Exception makeFailureWithParams(S site, ConditionFailed code, Condition&& condition,
                                          Params&&... params);
   // Builds the exception describing a failed check, stringifying `params`.
+  template <typename S, typename... Params>
+  static Exception makeFailureWithCondition(S site, const Comparison& condition,
+                                            Params&... params);
+  // The same for a check whose condition is shown.
 
   static Exception makeFailure(const Site& site, Exception::Type type, ArrayPtr<const Arg> args,
                                const Comparison* comparison = nullptr);
@@ -986,16 +1008,23 @@ template <typename S, typename Condition, typename... Params>
 Exception Debug::makeFailureWithParams(S site, ConditionFailed code, Condition&& condition,
                                        Params&&... params) {
   if constexpr (HasDebugComparison<Condition>) {
-    const Comparison comparison = debugComparison(condition);
-    if constexpr (sizeof...(Params) == 0) {
-      return makeFailure(site, Exception::Type::FAILED, nullptr, &comparison);
-    } else {
-      const Arg args[sizeof...(Params)] = { Arg::of(params)... };
-      return makeFailure(site, Exception::Type::FAILED, arrayPtr(args, sizeof...(Params)),
-                         &comparison);
-    }
+    return makeFailureWithCondition(site, debugComparison(condition), params...);
+  } else if constexpr (ShownDebugCondition<Condition>) {
+    return makeFailureWithCondition(site, Comparison { Arg::of(condition), nullptr, {} },
+                                    params...);
   } else {
     return makeFailureWithParams(site, Exception::Type::FAILED, params...);
+  }
+}
+
+template <typename S, typename... Params>
+Exception Debug::makeFailureWithCondition(S site, const Comparison& condition, Params&... params) {
+  if constexpr (sizeof...(Params) == 0) {
+    return makeFailure(site, Exception::Type::FAILED, nullptr, &condition);
+  } else {
+    const Arg args[sizeof...(Params)] = { Arg::of(params)... };
+    return makeFailure(site, Exception::Type::FAILED, arrayPtr(args, sizeof...(Params)),
+                       &condition);
   }
 }
 
@@ -1012,7 +1041,7 @@ inline void Debug::fail(S site, Code code, Params&&... params) {
 
 template <typename S, typename Condition, typename... Params>
 inline void Debug::fail(S site, ConditionFailed code, Condition&& condition, Params&&... params) {
-  if constexpr (HasDebugComparison<Condition>) {
+  if constexpr (HasDebugComparison<Condition> || ShownDebugCondition<Condition>) {
     failImpl<S, ConditionFailed, DebugConditionParam<Condition>, DebugParam<Params>...>(
         site, code, static_cast<DebugConditionParam<Condition>>(kj::fwd<Condition>(condition)),
         static_cast<DebugParam<Params>>(kj::fwd<Params>(params))...);
@@ -1030,7 +1059,7 @@ inline void Debug::failUnlessUnwinding(S site, Code code, Params&&... params) {
 template <typename S, typename Condition, typename... Params>
 inline void Debug::failUnlessUnwinding(S site, ConditionFailed code, Condition&& condition,
                                        Params&&... params) {
-  if constexpr (HasDebugComparison<Condition>) {
+  if constexpr (HasDebugComparison<Condition> || ShownDebugCondition<Condition>) {
     failUnlessUnwindingImpl<S, ConditionFailed, DebugConditionParam<Condition>,
                             DebugParam<Params>...>(
         site, code, static_cast<DebugConditionParam<Condition>>(kj::fwd<Condition>(condition)),
@@ -1159,9 +1188,6 @@ inline String Debug::makeDescription<>(const char* macroArgs) {
 #pragma GCC diagnostic ignored "-Woverloaded-shift-op-parentheses"
 #endif
 
-template <typename T>
-struct DebugExpression;
-
 template <typename T, typename = decltype(toCharSequence(instance<T&>()))>
 inline auto tryToCharSequence(T* value) { return kj::toCharSequence(*value); }
 inline StringPtr tryToCharSequence(...) { return "(can't stringify)"_kj; }
@@ -1178,7 +1204,7 @@ Debug::Arg debugOperand(T& value) { return { debugAddress(value), &stringifyDebu
 // type `T`.
 
 String stringifyDebugComparison(const Debug::Comparison& comparison);
-// Stringifies a comparison in a failed check, e.g. "1 == 2".
+// Stringifies the shown condition of a failed check, e.g. "1 == 2" for a comparison.
 
 #define KJ_DEBUG_COMPARISONS_(X) X(Eq, ==) X(Ne, !=) X(Le, <=) X(Ge, >=) X(Lt, <) X(Gt, >)
 // The comparison operators that DebugExpression captures, and the names of their DebugOp types.

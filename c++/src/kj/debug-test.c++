@@ -1261,6 +1261,69 @@ KJ_TEST("assertion diagnostics accept functions") {
             messages[0]);
 }
 
+struct DebugStatus {
+  // A status with several errors, like one that a user-defined `operator&&` returns.
+  int code;
+
+  explicit operator bool() const { return code == 0; }
+};
+
+kj::StringPtr KJ_STRINGIFY(DebugStatus status) {
+  switch (status.code) {
+    case 0: return "ok";
+    case 1: return "denied";
+    default: return "false";
+  }
+}
+
+struct DebugPermission { int code; };
+DebugStatus operator&&(bool enabled, DebugPermission permission) {
+  return { enabled ? permission.code : 1 };
+}
+
+KJ_TEST("failed check shows a condition that isn't a comparison") {
+  int value = 3;
+  bool enabled = true;
+  DebugPermission denied { 1 };
+  DebugPermission unknown { 2 };
+
+  auto expectFailure = [](auto&& func, kj::StringPtr description) {
+    auto e = KJ_ASSERT_NONNULL(kj::runCatchingExceptions(func));
+    KJ_EXPECT(e.getDescription() == description, e.getDescription());
+  };
+
+  expectFailure([&]() {
+    KJ_REQUIRE(value == 3 ? 0 : 1);
+  }, "expected value == 3 ? 0 : 1 [0]");
+  expectFailure([&]() {
+    KJ_REQUIRE(enabled && denied, value);
+  }, "expected enabled && denied [denied]; value = 3");
+  expectFailure([&]() {
+    KJ_DTOR_REQUIRE(enabled && denied);
+  }, "expected enabled && denied [denied]");
+
+  // A condition whose text is "false" adds nothing, like a bool or a value tested for truthiness.
+  expectFailure([&]() {
+    KJ_REQUIRE(enabled && unknown);
+  }, "expected enabled && unknown");
+  expectFailure([&]() {
+    KJ_REQUIRE(value == 3 && !enabled);
+  }, "expected value == 3 && !enabled");
+  expectFailure([&]() {
+    int zero = 0;
+    KJ_REQUIRE(zero);
+  }, "expected zero");
+
+  kj::Vector<kj::String> messages;
+  {
+    LogCapture capture;
+    KJ_EXPECT(enabled && denied);
+    messages = kj::mv(capture.messages);
+  }
+  KJ_ASSERT(messages.size() == 1, messages);
+  KJ_EXPECT(messages[0] == "error: failed: expected enabled && denied [denied]", messages[0]);
+}
+
 template <typename A, typename B>
 kj::SourceLocation locationOf(kj::SourceLocation location) { return location; }
 #define KJ_TEST_COMMA_LOCATION locationOf<int, bool>(location)

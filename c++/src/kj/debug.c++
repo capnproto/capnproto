@@ -207,8 +207,9 @@ String makeDescriptionImpl(DescriptionStyle style, const char* code, int errorNu
                            ArrayPtr<const Debug::Arg> args,
                            const Debug::Comparison* comparison = nullptr) {
   // Stringifies `args` and describes them, labeled with their names parsed from `macroArgs`.
-  // `comparison` is the condition of a failed ASSERTION if it's a comparison. It's shown in
-  // brackets after the condition's text, e.g. "expected a == b [1 == 2]".
+  // `comparison` is the condition of a failed ASSERTION if it's shown (see
+  // Debug::ConditionFailed). It's shown in brackets after the condition's text, e.g.
+  // "expected a == b [1 == 2]", unless its text is "false", which adds nothing.
 
   if (style == ASSERTION && *code == '\0') {
     // A check without a condition, e.g. KJ_FAIL_ASSERT(), is described by its arguments alone.
@@ -228,6 +229,9 @@ String makeDescriptionImpl(DescriptionStyle style, const char* code, int errorNu
   // stringifying an argument changes, and it should show the values that were compared.
   String comparisonValue = style == ASSERTION && comparison != nullptr
       ? stringifyDebugComparison(*comparison) : String();
+  if (comparisonValue == "false") {
+    comparisonValue = String();
+  }
 
   KJ_STACK_ARRAY(String, argValues, args.size(), STACK_ARGS, 32);
   for (auto i: kj::indices(args)) {
@@ -471,6 +475,10 @@ Exception Debug::makeFailure(PackedSite site, Win32Result osErrorNumber,
 #endif
 
 String stringifyDebugComparison(const Debug::Comparison& comparison) {
+  if (comparison.right.stringify == nullptr) {
+    // A condition that isn't a comparison.
+    return stringify(comparison.left);
+  }
   String left = stringify(comparison.left);
   String right = stringify(comparison.right);
   return str(left, comparison.op, right);
