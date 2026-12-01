@@ -110,6 +110,41 @@ KJ_TEST("KJ -> ByteStream -> KJ without shortening") {
   KJ_EXPECT(pipe.in->readAllText().wait(waitScope) == "");
 }
 
+void testAbortWriteIsNotEof(ByteStreamFactory& factory1, ByteStreamFactory& factory2,
+                            kj::WaitScope& waitScope) {
+  auto pipe = kj::newOneWayPipe();
+  auto wrapped = factory1.capnpToKj(factory2.kjToCapnp(kj::mv(pipe.out)));
+
+  auto promise = wrapped->write("foo"_kjb);
+  expectRead(*pipe.in, "foo").wait(waitScope);
+  promise.wait(waitScope);
+
+  wrapped->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", wrapped->write("bar"_kjb).wait(waitScope));
+
+  // The ByteStream is dropped without end(), so the reader sees an error rather than EOF.
+  wrapped = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("dropped without calling end()",
+      pipe.in->readAllText().wait(waitScope));
+}
+
+KJ_TEST("KJ -> ByteStream -> KJ abortWrite() is not EOF, without shortening") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory1;
+  ByteStreamFactory factory2;
+  testAbortWriteIsNotEof(factory1, factory2, waitScope);
+}
+
+KJ_TEST("KJ -> ByteStream -> KJ abortWrite() is not EOF, with shortening") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory;
+  testAbortWriteIsNotEof(factory, factory, waitScope);
+}
+
 class ExactPointerWriter: public kj::AsyncOutputStream {
 public:
   kj::ArrayPtr<const kj::byte> receivedBuffer;

@@ -492,6 +492,27 @@ public:
     state.get<kj::Own<PathProber>>()->setNewParent(*this);
   }
 
+  ~CapnpToKjStreamAdapter() noexcept(false) {
+    // A ByteStream dropped without end() was canceled (see byte-stream.capnp). Tell the KJ stream,
+    // so that it does not treat the bytes it received as the complete stream.
+    auto exception = KJ_EXCEPTION(DISCONNECTED, "ByteStream was dropped without calling end()");
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(prober, kj::Own<PathProber>) {
+        prober->abortInner(kj::mv(exception));
+      }
+      KJ_CASE_ONEOF(kjStream, kj::Own<kj::AsyncOutputStream>) {
+        kjStream->abortWrite(kj::mv(exception));
+      }
+      KJ_CASE_ONEOF(b, Borrowed) {
+        b.stream->abortWrite(kj::mv(exception));
+      }
+      KJ_CASE_ONEOF(capnpStream, capnp::ByteStream::Client) {
+        // Dropping `capnpStream` without end() passes the cancellation along.
+      }
+      KJ_CASE_ONEOF(e, Ended) {}
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // implements StreamServerBase
 
@@ -616,6 +637,11 @@ public:
 
     kj::Promise<void> whenReady() {
       return readyPromise.addBranch();
+    }
+
+    void abortInner(kj::Exception&& exception) {
+      // Aborts the stream this prober wraps, if it still holds it.
+      if (inner.get() != nullptr) inner->abortWrite(kj::mv(exception));
     }
 
     kj::Promise<uint64_t> pumpToShorterPath(capnp::ByteStream::Client target, uint64_t limit) {
@@ -919,8 +945,12 @@ private:
 
     ~SubstreamCallbackImpl() noexcept(false) {
       if (!done) {
-        originalPumpfulfiller->reject(KJ_EXCEPTION(DISCONNECTED,
-            "stream disconnected because SubstreamCallbackImpl was never called back"));
+        auto exception = KJ_EXCEPTION(DISCONNECTED,
+            "stream disconnected because SubstreamCallbackImpl was never called back");
+        // The substream was dropped without ending, so the stream it was writing to is
+        // incomplete.
+        pathProber->abortInner(exception.clone());
+        originalPumpfulfiller->reject(kj::mv(exception));
       }
     }
 
@@ -982,7 +1012,7 @@ public:
         explicitEnd(explicitEnd) {}
 
   ~KjToCapnpStreamAdapter() noexcept(false) {
-    if (!explicitEnd) {
+    if (!explicitEnd && abortReason == kj::none) {
       // HACK: KJ streams are implicitly ended on destruction, but the RPC stream needs a call. We
       //   use a detached promise for now, which is probably OK since capabilities are refcounted and
       //   asynchronously destroyed anyway.
@@ -995,7 +1025,14 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    // Never sends end(), so when `inner` is dropped the receiver knows the stream was canceled.
+    // Later operations fail with `exception`.
+    if (abortReason == kj::none) abortReason = kj::mv(exception);
+  }
+
   kj::Promise<void> end() override {
+    KJ_IF_SOME(e, abortReason) return e.clone();
     if (!explicitEnd) {
       // It would seem someone calling us did a dynamic downcast and discovered that we are an
       // ExplicitEndOutputStream, and then they decided to call end(). That's cool! We'll allow
@@ -1011,6 +1048,7 @@ public:
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    KJ_IF_SOME(e, abortReason) return e.clone();
     KJ_SWITCH_ONEOF(getShortestPath()) {
       KJ_CASE_ONEOF(promise, kj::Promise<void>) {
         return promise.then([this,buffer]() {
@@ -1052,6 +1090,7 @@ public:
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    KJ_IF_SOME(e, abortReason) return e.clone();
     KJ_SWITCH_ONEOF(getShortestPath()) {
       KJ_CASE_ONEOF(promise, kj::Promise<void>) {
         return promise.then([this,pieces]() {
@@ -1107,6 +1146,7 @@ public:
 
   kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(
       kj::AsyncInputStream& input, uint64_t amount = kj::maxValue) override {
+    KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
     KJ_IF_SOME(rpc, kj::dynamicDowncastIfAvailable<CapnpToKjStreamAdapter::PathProber>(input)) {
       // Oh interesting, it turns we're hosting an incoming ByteStream which is pumping to this
       // outgoing ByteStream. We can let the Cap'n Proto RPC layer know that it can shorten the
@@ -1134,6 +1174,9 @@ private:
 
   bool explicitEnd;
   // Did the creator promise to explicitly call end()?
+
+  kj::Maybe<kj::Exception> abortReason;
+  // Set by abortWrite().
 
   kj::Promise<void> findShorterPath(capnp::ByteStream::Client& capnpClient) {
     // If the capnp stream turns out to resolve back to this process, shorten the path.
