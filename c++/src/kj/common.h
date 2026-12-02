@@ -1558,22 +1558,6 @@ public:
     ctor(value, t);
   }
   template <typename U>
-  inline NullableValue(NullableValue<U>&& other)
-      : isSet(other != nullptr) {
-    // Written in terms of public API, in case U is niche-optimized.
-    if (isSet) {
-      ctor(value, kj::mv(*other));
-    }
-  }
-  template <typename U>
-  inline NullableValue(const NullableValue<U>& other)
-      : isSet(other != nullptr) {
-    // Written in terms of public API, in case U is niche-optimized.
-    if (isSet) {
-      ctor(value, *other);
-    }
-  }
-  template <typename U>
     requires _::ConstructibleFrom<T, U>
   inline NullableValue(U&& other): isSet(true) {
     ctor(value, kj::fwd<U>(other));
@@ -1764,24 +1748,6 @@ public:
     return value;
   }
 
-  template <typename U>
-  inline NullableValue(NullableValue<U>&& other) {
-    // Written in terms of public API, in case U is non-niche-optimized.
-    if (other != nullptr) {
-      ctor(value, kj::mv(*other));
-    } else {
-      initNone(&value);
-    }
-  }
-  template <typename U>
-  inline NullableValue(const NullableValue<U>& other) {
-    // Written in terms of public API, in case U is non-niche-optimized.
-    if (other != nullptr) {
-      ctor(value, *other);
-    } else {
-      initNone(&value);
-    }
-  }
   template <typename U>
     requires _::ConstructibleFrom<T, U>
   inline NullableValue(U&& other): value(kj::fwd<U>(other)) {}
@@ -2027,7 +1993,8 @@ class Maybe {
   // may build it from a temporary; see ProjectsToPointer. Lvalue sources convert
   // from U& (or const U& for const sources); moving converts from U&& and clears the source.
   // Constructing from a moved Maybe<U&> copies from the referent instead of moving it, then clears
-  // the reference. Assignment differs; see the assignment operator notes below.
+  // the reference. Assignment from a moved Maybe<U&> also clears the reference; see the assignment
+  // operator notes below.
   // Empty sources produce empty results without invoking the conversion.
   //
   // These conversions do not extend the lifetime of borrowed data. For example, converting a
@@ -2156,8 +2123,9 @@ public:
   // operator=(Maybe&&/const Maybe&/Maybe<U>&&/Maybe<U>&/const Maybe<U>&) uses KJ_IF_SOME to extract
   // the source value, then delegates to NullableValue::operator=(U&&). For the move variants,
   // KJ_IF_SOME goes through NullableValue's move constructor, which clears the source to a
-  // well-defined empty state. Exception: assigning from a moved Maybe<U&> moves from the referent
-  // and leaves the source reference set, unlike construction from a moved Maybe<U&>.
+  // well-defined empty state. Assigning from a moved Maybe<U&> moves from the referent when T is
+  // implicitly constructible from it (otherwise it copies from the referent), and clears the source
+  // reference before assigning, so the source is cleared even if it lives inside *this's value.
   //
   // Converting assignments from Maybe<U> require U → T to be implicit, matching the implicit
   // converting constructors. For explicit conversions, construct first: `m = Maybe<T>(other)`.
@@ -2200,11 +2168,29 @@ public:
   }
 
   template <typename U>
-    requires _::ImplicitlyConstructibleFrom<T, decltype(kj::mv(kj::instance<U&>()))>
-    // A moved Maybe<X&> moves from the referent, preserving its constness (see above).
+    requires (!isReference<U>()) && _::ImplicitlyConstructibleFrom<T, U&&>
   Maybe& operator=(Maybe<U>&& other) {
     KJ_IF_SOME(val, kj::mv(other)) {
       ptr = kj::mv(val);
+    } else {
+      ptr = nullptr;
+    }
+    return *this;
+  }
+  template <typename U>
+    requires _::ImplicitlyConstructibleFrom<T, U&&> || _::ImplicitlyConstructibleFrom<T, U&>
+  Maybe& operator=(Maybe<U&>&& other) {
+    // A moved Maybe<U&> moves from the referent, preserving its constness, or copies from it if
+    // T can't be constructed from an rvalue. Either way, the source reference is cleared.
+    KJ_IF_SOME(val, other) {
+      // Clear the source first: it may live inside *this's value, which assignment may destroy.
+      // `val` refers to the referent, not to `other`, so it remains valid.
+      other = kj::none;
+      if constexpr (_::ImplicitlyConstructibleFrom<T, U&&>) {
+        ptr = kj::mv(val);
+      } else {
+        ptr = val;
+      }
     } else {
       ptr = nullptr;
     }
