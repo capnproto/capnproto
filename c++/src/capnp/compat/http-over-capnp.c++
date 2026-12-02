@@ -814,6 +814,28 @@ kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(capnp::HttpService::Cli
 
 // =======================================================================================
 
+namespace {
+
+template <typename T>
+void dontWaitForRpc(kj::Promise<T> promise) {
+  // When we call clientContext.startResponse(), we really don't want to actually wait for
+  // the reply to this RPC, because in many cases we will call this, write a response body,
+  // and then immediately return from the HttpService::request() handler. At that point, we
+  // would like CapnpToKjHttpServiceAdapter::request() to be able to propagate this return
+  // immediately *without* waiting for a round trip to the client, so without waiting for
+  // `startResponse()` to finish. However, we also do not want to inadvertently cancel
+  // `startResponse()`, so we have to save the promise somewhere. Since this is an RPC that
+  // doesn't depend on the lifetime of any other object... we will just detach() it.
+
+  promise.detach([](kj::Exception&& e) {
+    if (e.getType() == kj::Exception::Type::FAILED) {
+      KJ_LOG(ERROR, e);
+    }
+  });
+}
+
+}  // namespace
+
 class HttpOverCapnpFactory::HttpServiceResponseImpl final
     : public kj::HttpService::Response {
 public:
@@ -895,24 +917,6 @@ public:
   kj::HttpHeaders headers;
   capnp::HttpService::ClientRequestContext::Client clientContext;
   bool responseSent = false;
-
-  template <typename T>
-  void dontWaitForRpc(kj::Promise<T> promise) {
-    // When we call clientContext.startResponse(), we really don't want to actually wait for
-    // the reply to this RPC, because in many cases we will call this, write a response body,
-    // and then immediately return from the HttpService::request() handler. At that point, we
-    // would like CapnpToKjHttpServiceAdapter::request() to be able to propagate this return
-    // immediately *without* waiting for a round trip to the client, so without waiting for
-    // `startResponse()` to finish. However, we also do not want to inadvertently cancel
-    // `startResponse()`, so we have to save the promise somewhere. Since this is an RPC that
-    // doesn't depend on the lifetime of any other object... we will just detach() it.
-
-    promise.detach([](kj::Exception&& e) {
-      if (e.getType() == kj::Exception::Type::FAILED) {
-        KJ_LOG(ERROR, e);
-      }
-    });
-  }
 };
 
 class HttpOverCapnpFactory::HttpOverCapnpConnectResponseImpl final :
