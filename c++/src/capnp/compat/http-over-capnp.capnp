@@ -37,7 +37,7 @@ interface HttpService {
   # the client can make calls to stream up the request body. `requestBody` will be null in the case
   # that request.bodySize.fixed == 0.
   #
-  # The server will send a response by invoking a method on `callback`.
+  # The server will send a response by invoking a method on `context`.
   #
   # `request()` does not return until the server is completely done processing the request,
   # including sending the response. The client therefore must use promise pipelining to send the
