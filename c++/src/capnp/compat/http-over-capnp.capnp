@@ -35,7 +35,7 @@ interface HttpService {
   #
   # The client sends the request method/url/headers. The server responds with a `ByteStream` where
   # the client can make calls to stream up the request body. `requestBody` will be null in the case
-  # that request.bodySize.fixed == 0.
+  # that request.bodySize.fixed == 0, or that the request carries its body in `inlineBody`.
   #
   # The server will send a response by invoking a method on `context`.
   #
@@ -181,6 +181,16 @@ struct HttpRequest {
   const responseFormReturned :UInt8 = 2;
   # The results of `request()` may also carry the whole response, in which case the server makes
   # no call to `context`.
+
+  inlineBody @7 :Data;
+  # If non-null, the request body. `request()` then returns no `requestBody` stream. `bodySize` is
+  # `fixed`, and `inlineBody` is no longer than it; a request that breaks either rule fails. If
+  # `inlineBody` is shorter than `bodySize`, the body ended early, as if the stream had been
+  # dropped at that point.
+  #
+  # Only sent to a peer known to understand it. A peer that does not would hand its application a
+  # stream that nothing is written to: an application that reads the body then waits until the
+  # client cancels the request, and neither side reports an error.
 }
 
 struct HttpResponse {
