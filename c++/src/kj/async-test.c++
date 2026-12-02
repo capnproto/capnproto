@@ -1613,6 +1613,38 @@ KJ_TEST("start a fiber") {
   KJ_EXPECT(fiber.wait(waitScope) == "foo");
 }
 
+// Win32 fibers can only be switched to from a thread converted to a fiber, which a thread that never
+// started a fiber is not. TSAN can't follow a longjmp into a context saved on another thread.
+#if !(_WIN32 || __CYGWIN__) && \
+    !(KJ_HAS_COMPILER_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__))
+KJ_TEST("a fiber can finish on a different thread than it started on") {
+  // A thread may enter an event loop that another thread entered before, so a fiber that suspends
+  // on one thread can resume and finish on another. Finishing must then find the event loop of
+  // the thread it finishes on: reusing the thread-local's address computed on the thread the fiber
+  // started on would find that thread's event loop, here none.
+  if (isLibcContextHandlingKnownBroken()) return;
+
+  EventLoop loop;
+  auto paf = newPromiseAndFulfiller<int>();
+  Maybe<Promise<int>> fiber;
+
+  {
+    WaitScope waitScope(loop);
+    auto& started = fiber.emplace(startFiber(65536,
+        [promise = kj::mv(paf.promise)](WaitScope& fiberScope) mutable {
+      return promise.wait(fiberScope);
+    }));
+    KJ_EXPECT(!started.poll(waitScope));
+  }
+
+  Thread([&]() {
+    WaitScope waitScope(loop);
+    paf.fulfiller->fulfill(123);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(fiber).wait(waitScope) == 123);
+  });
+}
+#endif
+
 #if KJ_HAS_COMPILER_FEATURE(address_sanitizer) && __linux__
 KJ_TEST("fiber switch preserves ASAN poison outside the stack") {
   if (isLibcContextHandlingKnownBroken()) return;
