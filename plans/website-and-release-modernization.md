@@ -1,6 +1,8 @@
 # Website and release modernization (1.x / master)
 
-Status: proposed, nothing built yet. Written 2026-12-03.
+Status: implemented on this branch, except for the steps that need a Cloudflare
+account or a real GitHub Actions run. Written 2026-12-03. The body below is the
+plan as proposed; "As built" at the end lists where the code differs from it.
 
 This plan covers the web site under `doc/` and the 1.x stable release process.
 Both are driven from the `master` branch, not `v2`.
@@ -518,3 +520,49 @@ Decided:
 - **Point releases are cut from master**, not from a previous release branch.
 - **Tag only.** CI does not create release branches.
 - **Four-part versions are allowed**; the releaser vouches for the ABI.
+
+## As built
+
+Differences between this plan and the code on the branch:
+
+- **Release scripts.** `release.sh` stays one script with subcommands
+  (`set-version`, `check-version`, `package`, `pending`, `check-pr`,
+  `release-commit`, `bump-dev`) instead of becoming two scripts.
+- **No native `capnp` build for the Windows tools.** The plan said CI must
+  build one. The cross build of the three `.exe` files never invokes it.
+- **`cmake` is needed for packaging**, because `make distcheck` runs a CMake
+  build. The plan's package list omitted it.
+- **Windows executables are built with `-O2 -DNDEBUG`.** The old `CXXFLAGS`
+  override dropped configure's defaults, so earlier releases were unoptimized.
+- **9 checked-in `*.capnp.h` files** carry the version check, not 10.
+- **R2 uploads compare hashes** instead of failing when a key exists: same
+  contents is skipped, so a re-run of a failed publish works; different
+  contents fails. Wrangler cannot refuse to overwrite on its own.
+- **Workflows.** `master.yml` orchestrates; `release-test.yml` is the reusable
+  test matrix; bump-dev and deploy-site live in `bump-and-deploy.yml`, called
+  from two jobs, so that ordinary pushes deploy without waiting for the tests.
+  `site.yml` and `version.yml` are the pull request checks.
+- **deploy-site skips** when master has newer pushes, and **bump-dev does
+  nothing** while the tip's `RELEASE_VERSION` is still untagged.
+- **`_redirects` takes precedence** over the asset layer's 307 in local
+  `wrangler dev`, so the `run_worker_first` fallback was not needed. Still to
+  confirm on a real deployment.
+- **Heading IDs** from Astro's default Markdown engine already match
+  kramdown's, so no plugin was needed.
+- **The Worker is about 95 lines**, not 40, because of Range, conditional and
+  HEAD handling.
+- **The production route is commented out** in `doc/wrangler.jsonc`, so a
+  deploy goes only to workers.dev until cutover.
+- **Three old content bugs were fixed** during the port: two broken links and
+  a stray backslash in news posts.
+- **`.zip` files are uploaded as `application/zip`.** The old server sends
+  `application/octet-stream`.
+
+Not done, because it needs a Cloudflare account or a real run on GitHub:
+
+- creating the R2 bucket and migrating the 121 release files
+  (`doc/tools/migrate-release-files.sh`)
+- the first deploy to workers.dev and the checks listed under Verification
+- the `production` environment and its secrets (see `RELEASE-PROCESS.md`)
+- route cutover to capnproto.org
+- any run of the workflows, including the first release
