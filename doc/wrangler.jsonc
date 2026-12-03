@@ -1,0 +1,22 @@
+// The Worker that serves https://capnproto.org: the static site built into
+// dist/ by `npm run build`, plus the release files stored in R2.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "capnproto-org",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // Serve foo.html at /foo and foo/index.html at /foo/. dist/_redirects
+    // permanently redirects the old .html URLs.
+    "html_handling": "auto-trailing-slash"
+  },
+  "r2_buckets": [
+    { "binding": "RELEASES", "bucket_name": "capnproto-releases" }
+  ],
+  // Until the cutover, deploys go only to capnproto-org.<account>.workers.dev.
+  // "routes": [
+  //   { "pattern": "capnproto.org", "custom_domain": true }
+  // ]
+}
