@@ -1,0 +1,27 @@
+---
+// Layout for a single news post. The news list goes into the sidebar via
+// CAPNP_NEWS_SIDEBAR, which main.js reads.
+import Page from './Page.astro';
+import NewsLinks from '../components/NewsLinks.astro';
+import { formatDate, getPosts, postDate, postUrl, type Post } from '../lib/site';
+
+interface Props {
+  post: Post;
+}
+const { post } = Astro.props;
+const sidebar = (await getPosts()).map((p) => ({ title: p.data.title, url: postUrl(p) }));
+const sidebarScript = `var CAPNP_NEWS_SIDEBAR = ${JSON.stringify(sidebar).replaceAll('<', '\\u003c')};`;
+---
+<Page title={post.data.title}>
+  <NewsLinks />
+
+  <h1><a href="/news/">News</a></h1>
+
+  <h2>{post.data.title}</h2>
+  <p class="author">
+    <a href={`https://github.com/${post.data.author}`}>{post.data.author}</a>
+    on <span class="date">{formatDate(postDate(post))}</span>
+  </p>
+  <slot />
+  <script is:inline type="text/javascript" set:html={sidebarScript} />
+</Page>

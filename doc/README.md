@@ -1,36 +1,42 @@
 # Cap'n Proto Documentation
 
-This directory contains the "source code" for the Cap'n Proto web site.
+This directory contains the source code for the Cap'n Proto web site,
+https://capnproto.org. It is built with [Astro](https://astro.build) as a static site.
 
-The site is built with [Jekyll](http://jekyllrb.com/), which depends on Ruby. 
-Start by installing ruby1.9.1-dev. On Debian-based operating systems:
+## Setup
 
-    sudo apt-get install ruby-dev
+Install Node.js 22.23.4 or newer, then install the dependencies:
 
-Then install Jekyll 3.8.1 (Jekyll 4.x will NOT work due as they removed Pygments support):
+    npm install
 
-    sudo gem install jekyll -v 3.8.1
-    sudo gem install pygments.rb
+## Editing
 
-Now install Pygments and SetupTools to be able to install the CapnProto lexer.
-On Debian based operating systems:
+Start a local server that rebuilds as you edit:
 
-    sudo apt-get install python-pygments python-setuptools
+    npm run dev
 
-Next, install the custom Pygments syntax highlighter:
+The content is Markdown:
 
-    cd _plugins
-    sudo python capnp_lexer.py install
-    cd ..
+* `src/content/pages/`: the top-level pages, e.g. `language.md` is served at `/language`.
+* `src/content/news/`: news posts. The file name gives the date and URL, e.g.
+  `2023-07-28-capnproto-1.0.md` is served at `/news/2023-07-28-capnproto-1.0`.
+* `src/pages/slides-2017.05.18/index.md`: a slide deck. Each `<section>` is one slide.
 
-Now you can launch a local server:
+Link between pages without `.html`, e.g. `[RPC](rpc#introduction)` or `/rpc`.
 
-    jekyll _3.8.1_ serve --watch
+Templates live in `src/layouts/` and `src/components/`. Stylesheets, scripts and
+images in `public/` are copied to the site unchanged.
 
-Edit, test, commit.
+The install page refers to the release version as `0.0.0`. The build replaces it
+with the contents of `RELEASE_VERSION` at the root of the repository.
 
-If you have permission, after you've pushed your changes back to github, you can make your changes live by running:
+## Building
 
-    ./push-site.sh
+    npm run build
 
-Otherwise, send a pull request and let someone else actually push the new site.
+This writes the site to `dist/`. To serve the result locally:
+
+    npm run preview
+
+The build also writes `dist/_redirects`, which permanently redirects the old
+`.html` URLs of every page to the new extensionless ones.

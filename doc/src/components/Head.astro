@@ -1,0 +1,22 @@
+---
+// The <head> shared by all layouts.
+interface Props {
+  title: string;
+  canonical?: boolean;
+}
+const { title, canonical = true } = Astro.props;
+import { canonicalUrl } from '../lib/site';
+---
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="X-UA-Compatible" content="chrome=1" />
+  <meta name="viewport" content="width=480">
+
+  <link rel="stylesheet" type="text/css" media="screen" href="/stylesheets/stylesheet.css">
+  <link rel="alternate" type="application/rss+xml" title="Cap'n Proto News" href="/feed.xml">
+  {canonical && <link rel="canonical" href={canonicalUrl(Astro.url, Astro.site)} />}
+
+  <title>Cap'n Proto: {title}</title>
+
+  <script is:inline type="text/javascript" src="/javascripts/main.js"></script>
+</head>

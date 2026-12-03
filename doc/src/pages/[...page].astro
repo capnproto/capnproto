@@ -1,0 +1,31 @@
+---
+// The top-level pages in src/content/pages, served at /<name> (and / for
+// index.md).
+import { getCollection, type CollectionEntry } from 'astro:content';
+import Page from '../layouts/Page.astro';
+import Buttons from '../components/Buttons.astro';
+import { releaseVersion } from '../lib/version';
+
+export async function getStaticPaths() {
+  const pages = await getCollection('pages');
+  return pages.map((entry) => ({
+    params: { page: entry.id === 'index' ? undefined : entry.id },
+    props: { entry },
+  }));
+}
+
+interface Props {
+  entry: CollectionEntry<'pages'>;
+}
+const { entry } = Astro.props;
+
+let html = entry.rendered?.html ?? '';
+if (entry.id === 'install') {
+  // install.md uses the placeholder version 0.0.0 in its download links.
+  html = html.replaceAll('0.0.0', releaseVersion);
+}
+---
+<Page title={entry.data.title}>
+  <Fragment set:html={html} />
+  {entry.id === 'index' && <Buttons />}
+</Page>
