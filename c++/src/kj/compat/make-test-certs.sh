@@ -28,7 +28,7 @@ mkdir -p tmp/test-certs
 cd tmp/test-certs
 
 # Clean up from previous runs.
-rm -rf demoCA *.key *.csr *.crt
+rm -rf demoCA *.key *.csr *.crt *.cnf
 
 # Function to fake out OpenSSL CA configuration. Pass base name of files as parameter.
 setup_ca_dir() {
@@ -39,6 +39,18 @@ setup_ca_dir() {
   touch demoCA/index.txt
   echo 1000 > demoCA/serial
 }
+
+# Extensions for host certificates. The host name must appear in subjectAltName: as of OpenSSL
+# 4.1, hostname verification no longer falls back to the subject's commonName.
+cat > host-ext.cnf << EOF
+[example_com]
+basicConstraints = CA:FALSE
+subjectAltName = DNS:example.com
+
+[example_net]
+basicConstraints = CA:FALSE
+subjectAltName = DNS:example.net
+EOF
 
 # Create CA key and root cert
 openssl genrsa -out ca.key 4096
@@ -93,14 +105,14 @@ echo
 
 # Sign valid host certificate with intermediate CA.
 setup_ca_dir int
-openssl ca -extensions v3_ca -days 36524 -notext -md sha256 -in example.csr -out valid.crt << EOF
+openssl ca -extfile host-ext.cnf -extensions example_com -days 36524 -notext -md sha256 -in example.csr -out valid.crt << EOF
 y
 y
 EOF
 
 # Sign expired host certificate with intermediate CA.
 setup_ca_dir int
-openssl ca -extensions v3_ca -startdate 160101000000Z -enddate 160101000000Z -notext -md sha256 -in example.csr -out expired.crt << EOF
+openssl ca -extfile host-ext.cnf -extensions example_com -startdate 160101000000Z -enddate 160101000000Z -notext -md sha256 -in example.csr -out expired.crt << EOF
 y
 y
 EOF
@@ -122,13 +134,13 @@ echo
 
 # Sign valid host certificate with intermediate CA.
 setup_ca_dir int
-openssl ca -extensions v3_ca -days 36524 -notext -md sha256 -in example2.csr -out valid2.crt << EOF
+openssl ca -extfile host-ext.cnf -extensions example_net -days 36524 -notext -md sha256 -in example2.csr -out valid2.crt << EOF
 y
 y
 EOF
 
 # Create self-signed host certificate.
-openssl req -key example.key -new -x509 -days 36524 -sha256 -out self.crt << EOF
+openssl req -key example.key -new -x509 -days 36524 -sha256 -addext subjectAltName=DNS:example.com -out self.crt << EOF
 US
 California
 Palo Alto
@@ -140,7 +152,7 @@ EOF
 echo
 
 # Cleanup
-rm -rf demoCA
+rm -rf demoCA host-ext.cnf
 
 # Output code.
 write_constant() {
