@@ -61,9 +61,12 @@ jobs:
     environment: ${{ !inputs.dry-run && 'production' || 'dry-run' }}
     # One at a time. The check below keeps a run that was overtaken from deploying over a newer
     # one; the group keeps two deploys from overlapping. A dry run stays out of that queue.
+    # "queue: max" keeps every waiting job. By default a job that joins the group cancels the one
+    # already waiting, so a late older run could cancel the newest deploy and then skip its own.
     concurrency:
       group: ${{ !inputs.dry-run && format('{0}-deploy-site', github.workflow) || format('{0}-deploy-site-dry-run-{1}', github.workflow, github.run_id) }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
         with:
@@ -98,8 +101,9 @@ jobs:
       - name: build
         if: steps.newer.outputs.skip != 'true'
         working-directory: doc
+        # No install scripts, as in publish: this job goes on to use the Cloudflare credentials.
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run build
       - name: deploy
         if: ${{ steps.newer.outputs.skip != 'true' && !inputs.dry-run }}

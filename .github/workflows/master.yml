@@ -21,7 +21,9 @@ on:
     branches:
     - master
     paths:
-    - '.github/**'
+    - '.github/workflows/master.yml'
+    - '.github/workflows/bump-and-deploy.yml'
+    - '.github/scripts/**'
     - 'release.sh'
     - 'RELEASE_VERSION'
     - 'doc/tools/**'
@@ -131,10 +133,10 @@ jobs:
           path: ${{ runner.temp }}/commit/release.bundle
           if-no-files-found: error
 
-  # Publishes the release: uploads the files, tags the release commit, and creates the GitHub
-  # Release. Does not build or run the project's code. Every step can be repeated, so if this
-  # fails, use "Re-run failed jobs", which reuses the same packages. "Re-run all jobs" would build
-  # new packages, whose bytes differ, and the upload would refuse them.
+  # Publishes the release: uploads the files and tags the release commit. Does not build or run
+  # the project's code. Every step can be repeated, so if this fails, use "Re-run failed jobs",
+  # which reuses the same packages. "Re-run all jobs" would build new packages, whose bytes
+  # differ, and the upload would refuse them.
   publish:
     needs: [detect, package]
     if: needs.detect.outputs.version != ''
@@ -144,10 +146,12 @@ jobs:
     permissions:
       contents: write
     # One at a time, so that a run that was overtaken sees the tag of the one before it. A dry run
-    # stays out of that queue, where it would delay a release or make it be cancelled.
+    # stays out of that queue, where it would delay a release. "queue: max" keeps every waiting
+    # job; by default a job that joins the group cancels the one already waiting.
     concurrency:
       group: ${{ needs.detect.outputs.dry-run == 'false' && format('{0}-publish', github.workflow) || format('{0}-publish-dry-run-{1}', github.workflow, github.run_id) }}
       cancel-in-progress: false
+      queue: max
     env:
       VERSION: ${{ needs.detect.outputs.version }}
       COMMIT: ${{ needs.package.outputs.commit }}
@@ -211,43 +215,6 @@ jobs:
       - name: push the tag (dry run)
         if: steps.tag.outputs.status == 'new' && needs.detect.outputs.dry-run != 'false'
         run: .github/scripts/release-commit.sh push-tag --dry-run "$VERSION" "$COMMIT"
-      - name: create the GitHub Release
-        if: steps.tag.outputs.status != 'other' && needs.detect.outputs.dry-run == 'false'
-        run: |
-          cd "$RUNNER_TEMP/packages"
-          files=("capnproto-c++-$VERSION.tar.gz" "capnproto-c++-win32-$VERSION.zip" SHA256SUMS)
-          if gh release view "v$VERSION" > /dev/null 2>&1; then
-            # An earlier attempt of this job created it; these are the same files.
-            gh release upload "v$VERSION" "${files[@]}" --clobber
-          else
-            gh release create "v$VERSION" "${files[@]}" --verify-tag \
-                --title "Cap'n Proto $VERSION" --notes "Cap'n Proto $VERSION for C++.
-
-          Installation instructions: https://capnproto.org/install
-
-          The files are also available at https://capnproto.org/capnproto-c++-$VERSION.tar.gz and https://capnproto.org/capnproto-c++-win32-$VERSION.zip. SHA256SUMS lists their SHA-256 checksums."
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-      # The tag was not pushed, so `gh release create --verify-tag` would fail. Check the files and
-      # that gh can talk to the repository, and show what would run.
-      - name: create the GitHub Release (dry run)
-        if: steps.tag.outputs.status != 'other' && needs.detect.outputs.dry-run != 'false'
-        run: |
-          cd "$RUNNER_TEMP/packages"
-          files=("capnproto-c++-$VERSION.tar.gz" "capnproto-c++-win32-$VERSION.zip" SHA256SUMS)
-          ls -l -- "${files[@]}"
-          gh release list --limit 1 > /dev/null
-          echo "gh can read the releases of $GH_REPO."
-          if gh release view "v$VERSION" > /dev/null 2>&1; then
-            echo "Dry run: would run: gh release upload v$VERSION ${files[*]} --clobber"
-          else
-            echo "Dry run: would run: gh release create v$VERSION ${files[*]} --verify-tag --title \"Cap'n Proto $VERSION\" --notes ..."
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
 
   # After every push, bump-dev and deploy-site (in bump-and-deploy.yml) run once any owed release
   # is published. If a release fails they are skipped, so that the site never advertises a version

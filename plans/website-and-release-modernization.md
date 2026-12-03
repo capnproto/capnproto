@@ -551,6 +551,9 @@ Differences between this plan and the code on the branch:
   in which each publishing step is replaced by a non-publishing check. It
   replaces the `workflow_dispatch` dry run, which GitHub would not offer
   because the default branch is `v2`, and the packaging in `version.yml`.
+- **No GitHub Release.** `publish` uploads to R2 and pushes the tag, and
+  stops there. The project has never used GitHub Releases, and adding them is
+  a separate decision.
 - **deploy-site skips** when master has newer pushes, and **bump-dev does
   nothing** while the tip's `RELEASE_VERSION` is still untagged.
 - **`_redirects` takes precedence** over the asset layer's 307 in local

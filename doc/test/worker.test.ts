@@ -10,6 +10,10 @@ function get(path: string, init?: RequestInit) {
   return exports.default.fetch(new Request(ORIGIN + path, { redirect: 'manual', ...init }));
 }
 
+function rangeRequest() {
+  return new Request<unknown, IncomingRequestCfProperties>(ORIGIN + '/' + TARBALL, { headers: { Range: 'bytes=50-60' } });
+}
+
 // Response.text() warns about non-text content types.
 async function text(res: Response) {
   return new TextDecoder().decode(await res.arrayBuffer());
@@ -98,7 +102,7 @@ describe('release files', () => {
   // these call the Worker directly with a stand-in for each way R2 might
   // answer one.
   it.each([
-    ['R2 throws', () => Promise.reject(new Error('InvalidRange')), null],
+    ['R2 throws', () => Promise.reject(new Error('InvalidRange'))],
     [
       'R2 echoes the range',
       async () => {
@@ -106,14 +110,19 @@ describe('release files', () => {
         const { size, httpEtag, uploaded, body } = o;
         return { size, httpEtag, uploaded, body, range: { offset: 50 }, writeHttpMetadata: () => {} };
       },
-      'bytes */20',
     ],
-  ])('rejects an unsatisfiable Range when %s', async (_, r2get, contentRange) => {
-    const stubEnv = { ...env, RELEASES: { get: r2get } as unknown as R2Bucket };
-    const req = new Request<unknown, IncomingRequestCfProperties>(ORIGIN + '/' + TARBALL, { headers: { Range: 'bytes=50-60' } });
-    const res = await worker.fetch(req, stubEnv);
+  ])('rejects an unsatisfiable Range when %s', async (_, r2get) => {
+    const head = (key: string) => env.RELEASES.head(key);
+    const stubEnv = { ...env, RELEASES: { get: r2get, head } as unknown as R2Bucket };
+    const res = await worker.fetch(rangeRequest(), stubEnv);
     expect(res.status).toBe(416);
-    expect(res.headers.get('Content-Range')).toBe(contentRange);
+    expect(res.headers.get('Content-Range')).toBe('bytes */20');
+  });
+
+  it('does not report an R2 failure as an unsatisfiable Range', async () => {
+    const down = () => Promise.reject(new Error('R2 is down'));
+    const stubEnv = { ...env, RELEASES: { get: down, head: down } as unknown as R2Bucket };
+    await expect(worker.fetch(rangeRequest(), stubEnv)).rejects.toThrow('R2 is down');
   });
 
   it('answers conditional requests', async () => {

@@ -84,11 +84,10 @@ What CI does
    (`SHA256SUMS`) and the release commit (as a git bundle) are attached to the run. This job has
    read-only access and no secrets.
 2. `publish` runs once `package` has passed. It does not build anything; it imports the release
-   commit, checks that it is the one the packages were built from, and then, in this order:
-   uploads the two files to the R2 bucket that serves them at `https://capnproto.org/<file>`;
-   pushes tag `vX.Y.Z` for the release commit (the tag keeps it reachable); and creates a GitHub
-   Release for the tag with both files and `SHA256SUMS`. It never replaces a file in the bucket
-   (see "If a release fails").
+   commit, checks that it is the one the packages were built from, and then uploads the two
+   files to the R2 bucket that serves them at `https://capnproto.org/<file>`, and pushes tag
+   `vX.Y.Z` for the release commit (the tag keeps it reachable). It never replaces a file in the
+   bucket (see "If a release fails"). It does not create a GitHub Release.
 3. `bump-dev` then moves `master` to the next minor `-dev` version, if it is not ahead of the
    release (see below).
 4. `deploy-site` builds and deploys the web site (this job and `bump-dev` are in
@@ -101,7 +100,9 @@ straight away. So every push to `master` deploys the site.
 No release branch is created. If you need one, create it from the tag.
 
 Two pushes in quick succession both see the release as owed, and both build packages. Their
-`publish` jobs run one at a time; the second finds the tag and publishes nothing. `deploy-site`
+`publish` jobs run one at a time; the second finds the tag and publishes nothing. Whichever
+finishes packaging first makes the release, from its own tree, so do not merge anything else
+while a release is building unless you are happy for the release to include it. `deploy-site`
 jobs also run one at a time, and a run skips deploying if `master` has newer pushes (other than
 CI's own `-dev` bumps), since their runs deploy a newer site.
 
@@ -117,8 +118,8 @@ that failed is retried. Pushes made by CI do not start another run.
 
 ### If a release fails
 
-Fix forward. If `test` or `package` fails, nothing has been published and the tag does not exist,
-so the next push to `master` (typically the fix) makes the release again from scratch. Nothing
+Fix forward. If `package` fails, nothing has been published and the tag does not exist, so the
+next push to `master` (typically the fix) makes the release again from scratch. Nothing
 needs to be reverted. `bump-dev` and `deploy-site` are skipped until the release succeeds, so the
 site never advertises a release whose files are not published, and doc changes in the meantime go
 live with the release. Do not create the tag by hand: CI treats an existing tag as a finished
@@ -141,8 +142,8 @@ Dry runs and local builds
 -------------------------
 
 A PR to `master` from a branch of this repository that changes the release or deploy machinery
-(`.github/`, `release.sh`, `RELEASE_VERSION`, or the Worker and its configuration
-and packages in `doc/`) runs `master.yml` as a dry run. It runs the same jobs and scripts as a
+(`master.yml`, `bump-and-deploy.yml`, `.github/scripts/`, `release.sh`, `RELEASE_VERSION`, or the
+Worker and its configuration and packages in `doc/`) runs `master.yml` as a dry run. It runs the same jobs and scripts as a
 push to `master`, and always makes a release: of `RELEASE_VERSION` if the PR changes it, and
 otherwise of `X.Y.0` for the tree's `X.Y-dev`, pretending that `RELEASE_VERSION` says so (in the
 release commit, which is not pushed, and in the jobs after it). `package` builds real packages,
@@ -153,8 +154,6 @@ step that would publish something does a check that writes nothing instead:
   not to the bucket;
 * the tag is pushed with `git push --dry-run`, which checks that GitHub accepts the job's token
   for a push, but sends nothing;
-* the GitHub Release is not created; the job checks that `gh` can read the repository's releases
-  and prints the command it would run;
 * `bump-dev` makes the `-dev` bump on the PR's merge commit, as if the release were tagged, and
   pushes it with `git push --dry-run`;
 * `deploy-site` builds the site, which shows the version of the dry run on the install page,
