@@ -205,7 +205,14 @@ pending() {
 
 check_pr() {
   local old new
-  old=$(git show "$1:RELEASE_VERSION") || fail "can't read RELEASE_VERSION at '$1'"
+  git rev-parse -q --verify "$1^{commit}" > /dev/null || fail "can't read commit '$1'"
+  if ! git cat-file -e "$1:RELEASE_VERSION" 2> /dev/null; then
+    # <base> predates RELEASE_VERSION, so there is no old value to compare with. The change
+    # requests a release only if the version is not tagged yet.
+    pending
+    return
+  fi
+  old=$(git show "$1:RELEASE_VERSION")
   new=$(cat RELEASE_VERSION)
   [ "$new" != "$old" ] || return 0
 
