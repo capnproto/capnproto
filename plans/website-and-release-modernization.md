@@ -538,10 +538,13 @@ Differences between this plan and the code on the branch:
 - **R2 uploads compare hashes** instead of failing when a key exists: same
   contents is skipped, so a re-run of a failed publish works; different
   contents fails. Wrangler cannot refuse to overwrite on its own.
-- **Workflows.** `master.yml` orchestrates; `release-test.yml` is the reusable
-  test matrix; bump-dev and deploy-site live in `bump-and-deploy.yml`, called
-  from two jobs, so that ordinary pushes deploy without waiting for the tests.
-  `site.yml` and `version.yml` are the pull request checks.
+- **Workflows.** `master.yml` orchestrates; bump-dev and deploy-site live in
+  `bump-and-deploy.yml`. `site.yml` and `version.yml` are the pull request
+  checks.
+- **The full test matrix gates nothing.** The plan had `publish` wait for it.
+  It is slow and brittle, so `release-test.yml` now runs only on pull requests
+  that change `RELEASE_VERSION` (and on `fix-release*` branches), for the
+  releaser to look at, and not on pushes to master.
 - **Dry run on pull requests.** `master.yml` also runs on pull requests that
   touch the release or deploy machinery, as a dry run of the whole pipeline
   (always a release, of a pretend `X.Y.0` if `RELEASE_VERSION` is unchanged)

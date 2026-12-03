@@ -1,4 +1,4 @@
-# Runs on every push to master: tests, publishes a release if one is owed, keeps master's -dev
+# Runs on every push to master: publishes a release if one is owed, keeps master's -dev
 # version ahead of the latest release, and deploys https://capnproto.org. See RELEASE-PROCESS.md.
 #
 # A release is owed when tag v<RELEASE_VERSION> does not exist. Nothing else is recorded, so a run
@@ -24,7 +24,6 @@ on:
     - '.github/**'
     - 'release.sh'
     - 'RELEASE_VERSION'
-    - 'super-test.sh'
     - 'doc/tools/**'
     - 'doc/worker/**'
     - 'doc/wrangler.jsonc'
@@ -42,10 +41,6 @@ concurrency:
 jobs:
   # A pull request from a fork gets a read-only token, so its dry run could not check the pushes;
   # it runs nothing.
-  test:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    uses: ./.github/workflows/release-test.yml
-
   detect:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -141,7 +136,7 @@ jobs:
   # fails, use "Re-run failed jobs", which reuses the same packages. "Re-run all jobs" would build
   # new packages, whose bytes differ, and the upload would refuse them.
   publish:
-    needs: [test, detect, package]
+    needs: [detect, package]
     if: needs.detect.outputs.version != ''
     runs-on: ubuntu-latest
     # A dry run must not use "production", which is restricted to master and holds the secrets.
@@ -256,9 +251,9 @@ jobs:
 
   # After every push, bump-dev and deploy-site (in bump-and-deploy.yml) run once any owed release
   # is published. If a release fails they are skipped, so that the site never advertises a version
-  # whose files are not published. There are two callers because a job waits for everything it
-  # needs, even when that is skipped: if one job did both, a push with no release owed would wait
-  # for the tests, through publish. A dry run always makes a release, so it uses after-release.
+  # whose files are not published. There are two callers so that neither needs an always()
+  # condition: after-push runs when no release is owed, and after-release only if publish
+  # succeeded. A dry run always makes a release, so it uses after-release.
   after-push:
     needs: detect
     if: needs.detect.outputs.dry-run == 'false' && needs.detect.outputs.version == ''

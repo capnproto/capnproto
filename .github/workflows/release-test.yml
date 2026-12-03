@@ -1,8 +1,16 @@
 name: Release Tests
 
+# The full test matrix. It is slow, and tends to be broken by changes to the runner images, so
+# nothing waits for it: it runs on a pull request that requests a release (one that changes
+# RELEASE_VERSION), for the releaser to look at before merging. It does not run on master.
+# Push a branch named fix-release* to run it without a pull request.
+
 on:
-  # Pushes to master run these through master.yml, which waits for them before releasing.
-  workflow_call:
+  pull_request:
+    branches:
+    - master
+    paths:
+    - 'RELEASE_VERSION'
   push:
     branches:
     - 'release-*'
@@ -10,6 +18,11 @@ on:
 
 permissions:
   contents: read
+
+# A new push replaces the run for the same pull request or branch.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   Linux:

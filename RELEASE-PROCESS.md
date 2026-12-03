@@ -57,10 +57,17 @@ workflow does a dry run of the release (see "Dry runs" below), which builds the 
 and attaches them to its run, so packaging problems show up before merge. Merging the PR makes
 the release.
 
+The PR also runs the full test matrix ("Release Tests", `.github/workflows/release-test.yml`).
+It is slow, and it is sometimes broken by changes to GitHub's runner images, so nothing waits
+for it: neither the merge nor the release. Look at its results before merging and judge any
+failure yourself. It does not run again on `master`. To run it without a PR, push a branch
+named `fix-release*`.
+
 For a security release, make the change in the advisory's private fork, as part of the fix PR.
 GitHub Actions do not run in private forks, so nothing is checked until the advisory is merged
-into `master`. Check the PR locally before merging it: `./release.sh check-pr origin/master`,
-then build the packages as described under "Dry runs and local builds" below.
+into `master`, and the full test matrix does not run at all. Check the PR locally before merging
+it: `./release.sh check-pr origin/master`, then build the packages as described under "Dry runs
+and local builds" below.
 
 What CI does
 ------------
@@ -69,28 +76,27 @@ What CI does
 `./release.sh pending`, which checks whether tag `vX.Y.Z` exists for the version in
 `RELEASE_VERSION`. If it does not, the push is a release:
 
-1. `test` runs the full test matrix (`release-test.yml`).
-2. `package`, in parallel, runs `./release.sh release-commit`, which stamps the release version
-   over the tree and commits "Set release version to X.Y.Z." This commit is a child of the pushed
-   `master` commit, but is not on any branch. It then runs `./release.sh package`, which builds
-   `capnproto-c++-X.Y.Z.tar.gz` (with `make distcheck`, which runs the tests again) and
-   `capnproto-c++-win32-X.Y.Z.zip` from that commit. The files, their checksums (`SHA256SUMS`) and
-   the release commit (as a git bundle) are attached to the run. This job has read-only access
-   and no secrets.
-3. `publish` runs once both have passed. It does not build anything; it imports the release
+1. `package` runs `./release.sh release-commit`, which stamps the release version over the tree
+   and commits "Set release version to X.Y.Z." This commit is a child of the pushed `master`
+   commit, but is not on any branch. It then runs `./release.sh package`, which builds
+   `capnproto-c++-X.Y.Z.tar.gz` (with `make distcheck`, which builds it and runs its tests, on
+   Linux) and `capnproto-c++-win32-X.Y.Z.zip` from that commit. The files, their checksums
+   (`SHA256SUMS`) and the release commit (as a git bundle) are attached to the run. This job has
+   read-only access and no secrets.
+2. `publish` runs once `package` has passed. It does not build anything; it imports the release
    commit, checks that it is the one the packages were built from, and then, in this order:
    uploads the two files to the R2 bucket that serves them at `https://capnproto.org/<file>`;
    pushes tag `vX.Y.Z` for the release commit (the tag keeps it reachable); and creates a GitHub
    Release for the tag with both files and `SHA256SUMS`. It never replaces a file in the bucket
    (see "If a release fails").
-4. `bump-dev` then moves `master` to the next minor `-dev` version, if it is not ahead of the
+3. `bump-dev` then moves `master` to the next minor `-dev` version, if it is not ahead of the
    release (see below).
-5. `deploy-site` builds and deploys the web site (this job and `bump-dev` are in
+4. `deploy-site` builds and deploys the web site (this job and `bump-dev` are in
    `bump-and-deploy.yml`, which `master.yml` calls). The install page takes its version from
    `RELEASE_VERSION`, so it starts advertising the new release only now.
 
 On a push that is not a release, `detect` finds the tag, and `bump-dev` and `deploy-site` run
-straight away without waiting for the tests. So every push to `master` deploys the site.
+straight away. So every push to `master` deploys the site.
 
 No release branch is created. If you need one, create it from the tag.
 
@@ -135,14 +141,13 @@ Dry runs and local builds
 -------------------------
 
 A PR to `master` from a branch of this repository that changes the release or deploy machinery
-(`.github/`, `release.sh`, `RELEASE_VERSION`, `super-test.sh`, or the Worker and its configuration
+(`.github/`, `release.sh`, `RELEASE_VERSION`, or the Worker and its configuration
 and packages in `doc/`) runs `master.yml` as a dry run. It runs the same jobs and scripts as a
 push to `master`, and always makes a release: of `RELEASE_VERSION` if the PR changes it, and
 otherwise of `X.Y.0` for the tree's `X.Y-dev`, pretending that `RELEASE_VERSION` says so (in the
-release commit, which is not pushed, and in the jobs after it). So the full test matrix runs,
-and `package` builds real packages, which are attached to the run. Use this to give people
-something to test before a release. Each step that would publish something does a check that
-writes nothing instead:
+release commit, which is not pushed, and in the jobs after it). `package` builds real packages,
+which are attached to the run. Use this to give people something to test before a release. Each
+step that would publish something does a check that writes nothing instead:
 
 * the files are uploaded to Wrangler's local R2 simulation (`upload-release-files.sh --local`),
   not to the bucket;
