@@ -1,0 +1,67 @@
+# Called by master.yml after a push to master, once any release that push owes is published:
+# keeps master's -dev version ahead of the latest release, and deploys https://capnproto.org.
+
+name: Bump and deploy
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  bump-dev:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+      - run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          .github/scripts/push-dev-bump.sh origin master
+
+  deploy-site:
+    runs-on: ubuntu-latest
+    environment: production
+    # One at a time. The check below keeps a run that was overtaken from deploying over a newer
+    # one; the group keeps two deploys from overlapping.
+    concurrency:
+      group: ${{ github.workflow }}-deploy-site
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # for newer-pushes.sh
+          persist-credentials: false
+      - name: check for newer pushes
+        id: newer
+        run: |
+          newer=$(.github/scripts/newer-pushes.sh "$GITHUB_SHA" origin master)
+          if [ -n "$newer" ]; then
+            echo "::notice::Not deploying, because master has newer pushes whose runs will deploy:"
+            echo "$newer"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v7
+        if: steps.newer.outputs.skip != 'true'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: doc/package-lock.json
+      - name: build
+        if: steps.newer.outputs.skip != 'true'
+        working-directory: doc
+        run: |
+          npm ci
+          npm run build
+      - name: deploy
+        if: steps.newer.outputs.skip != 'true'
+        working-directory: doc
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

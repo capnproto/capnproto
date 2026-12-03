@@ -1,0 +1,59 @@
+# Checks the version on every pull request to master. If the pull request changes
+# RELEASE_VERSION, it requests a release when merged (see RELEASE-PROCESS.md), so this also checks
+# the new value and builds the release packages, so that packaging problems show up before merge.
+
+name: Version
+
+on:
+  pull_request:
+    branches:
+    - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # for the tags and the base commit
+          persist-credentials: false
+      - name: check the version
+        id: check
+        run: |
+          ./release.sh check-version
+          version=$(./release.sh check-pr "$BASE")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ -n "$version" ]; then
+            echo "::notice::Merging this pull request releases $version."
+          fi
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+      - name: install dependencies
+        if: steps.check.outputs.version != ''
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool cmake g++ make mingw-w64 dos2unix zip
+      - name: package
+        if: steps.check.outputs.version != ''
+        run: |
+          ./release.sh set-version "$VERSION"
+          ./release.sh package "$RUNNER_TEMP/packages"
+          cd "$RUNNER_TEMP/packages"
+          sha256sum -- capnproto-* > SHA256SUMS
+          cat SHA256SUMS
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+      - uses: actions/upload-artifact@v7
+        if: steps.check.outputs.version != ''
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error

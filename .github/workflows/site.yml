@@ -1,0 +1,40 @@
+# Checks the web site in doc/ on pull requests that could change it. Deploying happens in
+# master.yml, after merge.
+
+name: Site
+
+on:
+  pull_request:
+    branches:
+    - master
+    paths:
+    - 'doc/**'
+    - 'RELEASE_VERSION'  # the install page shows it
+    - '.github/workflows/site.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: doc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: doc/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run typecheck

@@ -1,11 +1,15 @@
 name: Release Tests
 
 on:
+  # Pushes to master run these through master.yml, which waits for them before releasing.
+  workflow_call:
   push:
     branches:
-    - master
     - 'release-*'
     - 'fix-release*'
+
+permissions:
+  contents: read
 
 jobs:
   Linux:

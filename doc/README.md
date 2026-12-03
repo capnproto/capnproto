@@ -76,13 +76,23 @@ build. To run them, and to type-check the Worker:
 
 ### Deploying
 
-Deploying needs a Cloudflare account with access to the Worker and bucket, via
-`npx wrangler login` or a `CLOUDFLARE_API_TOKEN`. To build and deploy:
+CI deploys the site on every push to `master` (the `deploy-site` job in
+`.github/workflows/bump-and-deploy.yml`, called by `master.yml`), so normally there is nothing to do. If that push
+requests a release, the deploy waits until the release is published. Pull requests
+that touch `doc/` are checked by `.github/workflows/site.yml`, which builds the site
+and runs the tests.
+
+To deploy by hand, you need a Cloudflare account with access to the Worker and
+bucket, via `npx wrangler login` or a `CLOUDFLARE_API_TOKEN`. Then build and deploy:
 
     npm run deploy
 
 Until `capnproto.org` is switched over to the Worker, `wrangler.jsonc` has no route,
 so this deploys only to the Worker's workers.dev URL.
+
+The files of new releases are uploaded to the bucket by the release workflow, with
+`tools/upload-release-files.sh`, which never replaces an existing file with different
+contents. See `RELEASE-PROCESS.md` at the root of the repository.
 
 ### Migrating the release files
 

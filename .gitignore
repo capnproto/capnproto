@@ -29,9 +29,6 @@
 # super-test.sh
 /tmp-staging
 
-# Jekyll-generated site
-/doc/_site
-
 # cabal-install artifacts
 /compiler/dist/
 

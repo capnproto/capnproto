@@ -1,0 +1,212 @@
+# Runs on every push to master: tests, publishes a release if one is owed, keeps master's -dev
+# version ahead of the latest release, and deploys https://capnproto.org. See RELEASE-PROCESS.md.
+#
+# A release is owed when tag v<RELEASE_VERSION> does not exist. Nothing else is recorded, so a run
+# that fails or is cancelled leaves the release owed, and the next push to master picks it up.
+#
+# Run by hand (workflow_dispatch), this is a dry run: it builds the release packages from the
+# chosen ref and attaches them to the run, and does nothing else.
+
+name: Master
+
+on:
+  push:
+    branches:
+    - master
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Version to stamp into the packages (X.Y.Z or X.Y.Z.W). Leave empty to use the version
+          in the tree.
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/release-test.yml
+
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pending.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0  # for the tags
+          persist-credentials: false
+      - id: pending
+        if: github.event_name == 'push'
+        run: |
+          version=$(./release.sh pending)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ -n "$version" ]; then
+            echo "::notice::Tag v$version does not exist, so this push releases $version."
+          fi
+
+  # Builds the packages. Runs the project's build and tests, so it gets no secrets and no write
+  # access.
+  package:
+    needs: detect
+    if: needs.detect.outputs.version != '' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: install dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool cmake g++ make mingw-w64 dos2unix zip
+      - name: create the release commit
+        id: commit
+        if: github.event_name == 'push'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          ./release.sh release-commit
+          [ "$(./release.sh check-version)" = "$VERSION" ]
+          mkdir "$RUNNER_TEMP/commit"
+          commit=$(.github/scripts/release-commit.sh export "$RUNNER_TEMP/commit/release.bundle")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          git show --stat HEAD
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+      - name: set the version
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+        run: ./release.sh set-version "$VERSION"
+        env:
+          VERSION: ${{ inputs.version }}
+      - name: package
+        run: |
+          ./release.sh package "$RUNNER_TEMP/packages"
+          cd "$RUNNER_TEMP/packages"
+          sha256sum -- capnproto-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: release-commit
+          path: ${{ runner.temp }}/commit/release.bundle
+          if-no-files-found: error
+
+  # Publishes the release: uploads the files, tags the release commit, and creates the GitHub
+  # Release. Does not build or run the project's code. Every step can be repeated, so if this
+  # fails, use "Re-run failed jobs", which reuses the same packages. "Re-run all jobs" would build
+  # new packages, whose bytes differ, and the upload would refuse them.
+  publish:
+    needs: [test, detect, package]
+    if: github.event_name == 'push' && needs.detect.outputs.version != ''
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: write
+    # One at a time, so that a run that was overtaken sees the tag of the one before it.
+    concurrency:
+      group: ${{ github.workflow }}-publish
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.detect.outputs.version }}
+      COMMIT: ${{ needs.package.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-commit
+          path: ${{ runner.temp }}/commit
+      - name: check the packages and the release commit
+        run: |
+          (cd "$RUNNER_TEMP/packages" && sha256sum --strict -c SHA256SUMS)
+          for f in "capnproto-c++-$VERSION.tar.gz" "capnproto-c++-win32-$VERSION.zip"; do
+            grep -q "  $f\$" "$RUNNER_TEMP/packages/SHA256SUMS" || { echo "missing $f"; exit 1; }
+          done
+          .github/scripts/release-commit.sh import "$RUNNER_TEMP/commit/release.bundle" \
+              "$COMMIT" "$VERSION"
+      - name: check whether the tag exists
+        id: tag
+        run: |
+          status=$(.github/scripts/release-commit.sh tag-status "$VERSION" "$COMMIT")
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          case $status in
+            new ) echo "Tag v$VERSION does not exist yet." ;;
+            ours ) echo "Tag v$VERSION already points at $COMMIT; finishing the release." ;;
+            other ) echo "::notice::Tag v$VERSION already exists, so $VERSION was released by an earlier run. Not publishing these packages." ;;
+          esac
+      - uses: actions/setup-node@v7
+        if: steps.tag.outputs.status != 'other'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: doc/package-lock.json
+      - name: install Wrangler
+        if: steps.tag.outputs.status != 'other'
+        working-directory: doc
+        run: npm ci --ignore-scripts
+      - name: upload the files to R2
+        if: steps.tag.outputs.status != 'other'
+        working-directory: doc
+        run: |
+          tools/upload-release-files.sh "$RUNNER_TEMP/packages/capnproto-c++-$VERSION.tar.gz" \
+              "$RUNNER_TEMP/packages/capnproto-c++-win32-$VERSION.zip"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: push the tag
+        if: steps.tag.outputs.status == 'new'
+        run: .github/scripts/release-commit.sh push-tag "$VERSION" "$COMMIT"
+      - name: create the GitHub Release
+        if: steps.tag.outputs.status != 'other'
+        run: |
+          cd "$RUNNER_TEMP/packages"
+          files=("capnproto-c++-$VERSION.tar.gz" "capnproto-c++-win32-$VERSION.zip" SHA256SUMS)
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            # An earlier attempt of this job created it; these are the same files.
+            gh release upload "v$VERSION" "${files[@]}" --clobber
+          else
+            gh release create "v$VERSION" "${files[@]}" --verify-tag \
+                --title "Cap'n Proto $VERSION" --notes "Cap'n Proto $VERSION for C++.
+
+          Installation instructions: https://capnproto.org/install
+
+          The files are also available at https://capnproto.org/capnproto-c++-$VERSION.tar.gz and https://capnproto.org/capnproto-c++-win32-$VERSION.zip. SHA256SUMS lists their SHA-256 checksums."
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  # After every push, bump-dev and deploy-site (in bump-and-deploy.yml) run once any owed release
+  # is published. If a release fails they are skipped, so that the site never advertises a version
+  # whose files are not published. There are two callers because a job waits for everything it
+  # needs, even when that is skipped: if one job did both, a push with no release owed would wait
+  # for the tests, through publish.
+  after-push:
+    needs: detect
+    if: github.event_name == 'push' && needs.detect.outputs.version == ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/bump-and-deploy.yml
+    secrets: inherit  # deploy-site reads the Cloudflare secrets from its environment
+
+  after-release:
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/bump-and-deploy.yml
+    secrets: inherit  # deploy-site reads the Cloudflare secrets from its environment
