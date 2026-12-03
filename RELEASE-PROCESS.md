@@ -52,9 +52,10 @@ Requesting a release
 
 Open a PR that changes `RELEASE_VERSION`, usually together with the release notes or the fix. The
 "Version" check (`.github/workflows/version.yml`) checks the new value with
-`./release.sh check-pr` (valid, greater than the old value, not yet tagged), stamps it over the
-tree and builds the release packages, so packaging problems show up before merge. The packages are
-attached to the check's run. Merging the PR makes the release.
+`./release.sh check-pr` (valid, greater than the old value, not yet tagged), and the "Master"
+workflow does a dry run of the release (see "Dry runs" below), which builds the release packages
+and attaches them to its run, so packaging problems show up before merge. Merging the PR makes
+the release.
 
 For a security release, make the change in the advisory's private fork, as part of the fix PR.
 GitHub Actions do not run in private forks, so nothing is checked until the advisory is merged
@@ -133,10 +134,37 @@ from the bucket by hand (`npx wrangler r2 object delete capnproto-releases/<file
 Dry runs and local builds
 -------------------------
 
-`master.yml` can be run by hand ("Run workflow", `workflow_dispatch`) on any branch or tag that
-has it, optionally with a version to stamp. That builds the packages and attaches them to the run,
-without testing, tagging, publishing or deploying anything. Use it to give people something to
-test before a release.
+A PR to `master` from a branch of this repository that changes the release or deploy machinery
+(`.github/`, `release.sh`, `RELEASE_VERSION`, `super-test.sh`, or the Worker and its configuration
+and packages in `doc/`) runs `master.yml` as a dry run. It runs the same jobs and scripts as a
+push to `master`, and always makes a release: of `RELEASE_VERSION` if the PR changes it, and
+otherwise of `X.Y.0` for the tree's `X.Y-dev`, pretending that `RELEASE_VERSION` says so (in the
+release commit, which is not pushed, and in the jobs after it). So the full test matrix runs,
+and `package` builds real packages, which are attached to the run. Use this to give people
+something to test before a release. Each step that would publish something does a check that
+writes nothing instead:
+
+* the files are uploaded to Wrangler's local R2 simulation (`upload-release-files.sh --local`),
+  not to the bucket;
+* the tag is pushed with `git push --dry-run`, which checks that GitHub accepts the job's token
+  for a push, but sends nothing;
+* the GitHub Release is not created; the job checks that `gh` can read the repository's releases
+  and prints the command it would run;
+* `bump-dev` makes the `-dev` bump on the PR's merge commit, as if the release were tagged, and
+  pushes it with `git push --dry-run`;
+* `deploy-site` builds the site, which shows the version of the dry run on the install page,
+  and runs `wrangler deploy --dry-run`, which bundles the Worker and checks its configuration.
+
+A dry run does not use the `production` environment, and no Cloudflare credentials. So it does
+not catch a wrong or expired Cloudflare token, a missing permission on it, or a problem with the
+real bucket or Worker. Nor does it check `master`'s rules for pushes (they are applied only to a
+real push), or anything that depends on the tag existing on GitHub. The first push to `master`
+with these workflows is the first real deploy, and the first release is the first real
+publish. A new push to the PR cancels its running dry run. PRs from forks get a read-only token,
+so the workflow runs nothing for them.
+
+The workflow cannot be run by hand: GitHub starts `workflow_dispatch` runs only for workflow files
+that are on the repository's default branch, which is `v2`, not `master`.
 
 To build the packages locally, from a checkout:
 
@@ -167,7 +195,8 @@ Before the first push to `master` with these workflows:
   restrict its deployment branches to `master`, and give it two secrets: `CLOUDFLARE_API_TOKEN`
   (the token above) and `CLOUDFLARE_ACCOUNT_ID`. Only the `publish` and `deploy-site` jobs use
   it. If you add required reviewers to it, every push to `master` waits for approval before
-  deploying.
+  deploying. Dry runs on PRs use an environment named `dry-run` instead, which GitHub creates on
+  the first dry run, and which needs no secrets or rules.
 
 * **`master` must accept pushes from the workflow's `GITHUB_TOKEN`**, for the `-dev` bump. It
   does today. If a ruleset or branch protection is ever applied to `master`, give GitHub Actions

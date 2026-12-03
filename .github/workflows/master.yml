@@ -4,8 +4,12 @@
 # A release is owed when tag v<RELEASE_VERSION> does not exist. Nothing else is recorded, so a run
 # that fails or is cancelled leaves the release owed, and the next push to master picks it up.
 #
-# Run by hand (workflow_dispatch), this is a dry run: it builds the release packages from the
-# chosen ref and attaches them to the run, and does nothing else.
+# On a pull request that changes the release or deploy machinery, the same jobs run as a dry run
+# (needs.detect.outputs.dry-run is not 'false'), which always makes a release: of RELEASE_VERSION if
+# the pull request changes it, else of a pretend X.Y.0 for the tree's X.Y-dev. Every step that
+# would publish something is paired with a dry-run step under the opposite condition, which runs
+# the same check without writing anything and without Cloudflare credentials. A step that writes
+# runs only if dry-run is exactly 'false', which only a push to master produces.
 
 name: Master
 
@@ -13,47 +17,78 @@ on:
   push:
     branches:
     - master
-  workflow_dispatch:
-    inputs:
-      version:
-        description: >-
-          Version to stamp into the packages (X.Y.Z or X.Y.Z.W). Leave empty to use the version
-          in the tree.
-        required: false
-        default: ''
+  pull_request:
+    branches:
+    - master
+    paths:
+    - '.github/**'
+    - 'release.sh'
+    - 'RELEASE_VERSION'
+    - 'super-test.sh'
+    - 'doc/tools/**'
+    - 'doc/worker/**'
+    - 'doc/wrangler.jsonc'
+    - 'doc/package.json'
+    - 'doc/package-lock.json'
 
 permissions:
   contents: read
 
+# A new push to a pull request replaces its dry run. Pushes to master each get their own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # A pull request from a fork gets a read-only token, so its dry run could not check the pushes;
+  # it runs nothing.
   test:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/release-test.yml
 
   detect:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    env:
+      # Only a push to master is real. Everything that publishes checks for exactly 'false', so an
+      # empty or missing output also means a dry run.
+      DRY_RUN: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
     outputs:
       version: ${{ steps.pending.outputs.version }}
+      dry-run: ${{ steps.pending.outputs.dry-run }}
     steps:
       - uses: actions/checkout@v7
-        if: github.event_name == 'push'
         with:
           fetch-depth: 0  # for the tags
           persist-credentials: false
       - id: pending
-        if: github.event_name == 'push'
         run: |
           version=$(./release.sh pending)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ -n "$version" ]; then
-            echo "::notice::Tag v$version does not exist, so this push releases $version."
+          if [ "$DRY_RUN" = false ]; then
+            if [ -n "$version" ]; then
+              echo "::notice::Tag v$version does not exist, so this push releases $version."
+            fi
+          elif [ -n "$version" ]; then
+            echo "::notice::Dry run of releasing $version."
+          else
+            # Pretend to release X.Y.0 from X.Y-dev, so that bump-dev moves the -dev version too.
+            dev=$(./release.sh check-version)
+            [[ $dev == *-dev ]] || { echo "::error::Expected an X.Y-dev version, found $dev."; exit 1; }
+            version=${dev%-dev}.0
+            if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+              echo "::error::Tag v$version exists, so there is no version to pretend to release. Is master's -dev bump missing?"
+              exit 1
+            fi
+            echo "::notice::Dry run of releasing $version, pretending that RELEASE_VERSION says so."
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dry-run=$DRY_RUN" >> "$GITHUB_OUTPUT"
 
   # Builds the packages. Runs the project's build and tests, so it gets no secrets and no write
   # access.
   package:
     needs: detect
-    if: needs.detect.outputs.version != '' || github.event_name == 'workflow_dispatch'
+    if: needs.detect.outputs.version != ''
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.commit.outputs.commit }}
@@ -68,11 +103,14 @@ jobs:
           sudo apt-get install -y autoconf automake libtool cmake g++ make mingw-w64 dos2unix zip
       - name: create the release commit
         id: commit
-        if: github.event_name == 'push'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          ./release.sh release-commit
+          if [ "$DRY_RUN" = false ]; then
+            ./release.sh release-commit
+          else
+            ./release.sh release-commit "$VERSION"
+          fi
           [ "$(./release.sh check-version)" = "$VERSION" ]
           mkdir "$RUNNER_TEMP/commit"
           commit=$(.github/scripts/release-commit.sh export "$RUNNER_TEMP/commit/release.bundle")
@@ -80,11 +118,7 @@ jobs:
           git show --stat HEAD
         env:
           VERSION: ${{ needs.detect.outputs.version }}
-      - name: set the version
-        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
-        run: ./release.sh set-version "$VERSION"
-        env:
-          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ needs.detect.outputs.dry-run }}
       - name: package
         run: |
           ./release.sh package "$RUNNER_TEMP/packages"
@@ -97,7 +131,6 @@ jobs:
           path: ${{ runner.temp }}/packages/
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'push'
         with:
           name: release-commit
           path: ${{ runner.temp }}/commit/release.bundle
@@ -109,14 +142,16 @@ jobs:
   # new packages, whose bytes differ, and the upload would refuse them.
   publish:
     needs: [test, detect, package]
-    if: github.event_name == 'push' && needs.detect.outputs.version != ''
+    if: needs.detect.outputs.version != ''
     runs-on: ubuntu-latest
-    environment: production
+    # A dry run must not use "production", which is restricted to master and holds the secrets.
+    environment: ${{ needs.detect.outputs.dry-run == 'false' && 'production' || 'dry-run' }}
     permissions:
       contents: write
-    # One at a time, so that a run that was overtaken sees the tag of the one before it.
+    # One at a time, so that a run that was overtaken sees the tag of the one before it. A dry run
+    # stays out of that queue, where it would delay a release or make it be cancelled.
     concurrency:
-      group: ${{ github.workflow }}-publish
+      group: ${{ needs.detect.outputs.dry-run == 'false' && format('{0}-publish', github.workflow) || format('{0}-publish-dry-run-{1}', github.workflow, github.run_id) }}
       cancel-in-progress: false
     env:
       VERSION: ${{ needs.detect.outputs.version }}
@@ -160,7 +195,7 @@ jobs:
         working-directory: doc
         run: npm ci --ignore-scripts
       - name: upload the files to R2
-        if: steps.tag.outputs.status != 'other'
+        if: steps.tag.outputs.status != 'other' && needs.detect.outputs.dry-run == 'false'
         working-directory: doc
         run: |
           tools/upload-release-files.sh "$RUNNER_TEMP/packages/capnproto-c++-$VERSION.tar.gz" \
@@ -168,11 +203,21 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: upload the files to a local R2 simulation (dry run)
+        if: steps.tag.outputs.status != 'other' && needs.detect.outputs.dry-run != 'false'
+        working-directory: doc
+        run: |
+          tools/upload-release-files.sh --local \
+              "$RUNNER_TEMP/packages/capnproto-c++-$VERSION.tar.gz" \
+              "$RUNNER_TEMP/packages/capnproto-c++-win32-$VERSION.zip"
       - name: push the tag
-        if: steps.tag.outputs.status == 'new'
+        if: steps.tag.outputs.status == 'new' && needs.detect.outputs.dry-run == 'false'
         run: .github/scripts/release-commit.sh push-tag "$VERSION" "$COMMIT"
+      - name: push the tag (dry run)
+        if: steps.tag.outputs.status == 'new' && needs.detect.outputs.dry-run != 'false'
+        run: .github/scripts/release-commit.sh push-tag --dry-run "$VERSION" "$COMMIT"
       - name: create the GitHub Release
-        if: steps.tag.outputs.status != 'other'
+        if: steps.tag.outputs.status != 'other' && needs.detect.outputs.dry-run == 'false'
         run: |
           cd "$RUNNER_TEMP/packages"
           files=("capnproto-c++-$VERSION.tar.gz" "capnproto-c++-win32-$VERSION.zip" SHA256SUMS)
@@ -190,23 +235,46 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+      # The tag was not pushed, so `gh release create --verify-tag` would fail. Check the files and
+      # that gh can talk to the repository, and show what would run.
+      - name: create the GitHub Release (dry run)
+        if: steps.tag.outputs.status != 'other' && needs.detect.outputs.dry-run != 'false'
+        run: |
+          cd "$RUNNER_TEMP/packages"
+          files=("capnproto-c++-$VERSION.tar.gz" "capnproto-c++-win32-$VERSION.zip" SHA256SUMS)
+          ls -l -- "${files[@]}"
+          gh release list --limit 1 > /dev/null
+          echo "gh can read the releases of $GH_REPO."
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "Dry run: would run: gh release upload v$VERSION ${files[*]} --clobber"
+          else
+            echo "Dry run: would run: gh release create v$VERSION ${files[*]} --verify-tag --title \"Cap'n Proto $VERSION\" --notes ..."
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
 
   # After every push, bump-dev and deploy-site (in bump-and-deploy.yml) run once any owed release
   # is published. If a release fails they are skipped, so that the site never advertises a version
   # whose files are not published. There are two callers because a job waits for everything it
   # needs, even when that is skipped: if one job did both, a push with no release owed would wait
-  # for the tests, through publish.
+  # for the tests, through publish. A dry run always makes a release, so it uses after-release.
   after-push:
     needs: detect
-    if: github.event_name == 'push' && needs.detect.outputs.version == ''
+    if: needs.detect.outputs.dry-run == 'false' && needs.detect.outputs.version == ''
     permissions:
       contents: write
     uses: ./.github/workflows/bump-and-deploy.yml
+    with:
+      dry-run: false
     secrets: inherit  # deploy-site reads the Cloudflare secrets from its environment
 
   after-release:
-    needs: publish
+    needs: [detect, publish]
     permissions:
       contents: write
     uses: ./.github/workflows/bump-and-deploy.yml
+    with:
+      dry-run: ${{ needs.detect.outputs.dry-run != 'false' }}
+      version: ${{ needs.detect.outputs.version }}
     secrets: inherit  # deploy-site reads the Cloudflare secrets from its environment

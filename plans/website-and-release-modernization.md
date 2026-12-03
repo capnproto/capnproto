@@ -542,6 +542,12 @@ Differences between this plan and the code on the branch:
   test matrix; bump-dev and deploy-site live in `bump-and-deploy.yml`, called
   from two jobs, so that ordinary pushes deploy without waiting for the tests.
   `site.yml` and `version.yml` are the pull request checks.
+- **Dry run on pull requests.** `master.yml` also runs on pull requests that
+  touch the release or deploy machinery, as a dry run of the whole pipeline
+  (always a release, of a pretend `X.Y.0` if `RELEASE_VERSION` is unchanged)
+  in which each publishing step is replaced by a non-publishing check. It
+  replaces the `workflow_dispatch` dry run, which GitHub would not offer
+  because the default branch is `v2`, and the packaging in `version.yml`.
 - **deploy-site skips** when master has newer pushes, and **bump-dev does
   nothing** while the tip's `RELEASE_VERSION` is still untagged.
 - **`_redirects` takes precedence** over the asset layer's 307 in local

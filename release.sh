@@ -19,7 +19,9 @@ usage: ./release.sh <command> [args]
   pending                Prints RELEASE_VERSION if tag v<RELEASE_VERSION> does not exist.
   check-pr <base>        If RELEASE_VERSION differs from <base>, check that the new value is
                          valid, greater than the old one and not yet tagged, and print it.
-  release-commit         Set the tree to RELEASE_VERSION and commit "Set release version to X.Y.Z."
+  release-commit [<version>]
+                         Set the tree to RELEASE_VERSION and commit "Set release version to X.Y.Z."
+                         With <version>, first write it to RELEASE_VERSION (for dry runs).
   bump-dev               If the tree's X.Y-dev is not ahead of RELEASE_VERSION, set it to the next
                          minor -dev version, commit "Set mainline version to X.Y-dev." and print it.
 EOF
@@ -216,8 +218,13 @@ check_pr() {
 
 release_commit() {
   local version
-  version=$(read_release_version)
   require_clean_tree
+  # Dry runs (in .github/workflows/master.yml) pretend that RELEASE_VERSION names an unreleased
+  # version. The release commit then carries that value too, as a real one would.
+  if [ $# = 1 ]; then
+    echo "$1" > RELEASE_VERSION
+  fi
+  version=$(read_release_version)
   set_version "$version"
   git commit -qam "Set release version to $version."
 }
@@ -246,7 +253,7 @@ case "${1-}:$#" in
   package:1 | package:2 ) shift; package "$@" ;;
   pending:1 ) pending ;;
   check-pr:2 ) check_pr "$2" ;;
-  release-commit:1 ) release_commit ;;
+  release-commit:1 | release-commit:2 ) shift; release_commit "$@" ;;
   bump-dev:1 ) bump_dev ;;
   * ) usage ;;
 esac

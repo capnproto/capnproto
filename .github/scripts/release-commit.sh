@@ -16,8 +16,9 @@
 #   release-commit.sh tag-status <version> <commit>
 #       Prints "new" if tag v<version> does not exist on the remote, "ours" if it points at
 #       <commit>, and "other" if it points at anything else.
-#   release-commit.sh push-tag <version> <commit>
-#       Pushes tag v<version> for <commit> to the remote. Fails if the tag exists.
+#   release-commit.sh push-tag [--dry-run] <version> <commit>
+#       Pushes tag v<version> for <commit> to the remote. Fails if the tag exists. With --dry-run,
+#       runs `git push --dry-run` instead, which checks the push with the remote but writes nothing.
 #
 # The remote is $REMOTE, default origin.
 
@@ -25,7 +26,7 @@ set -euo pipefail
 
 REMOTE=${REMOTE:-origin}
 
-usage() { sed -n '3,22p' "$0" | sed 's/^# \?//' >&2; exit 2; }
+usage() { sed -n '3,23p' "$0" | sed 's/^# \?//' >&2; exit 2; }
 fail() { echo "release-commit.sh: $*" >&2; exit 1; }
 
 case "${1:-}:$#" in
@@ -56,8 +57,14 @@ case "${1:-}:$#" in
       echo other
     fi
     ;;
-  push-tag:3 )
-    git push -q "$REMOTE" "$3:refs/tags/v$2"
+  push-tag:3 | push-tag:4 )
+    flag=-q
+    if [ $# = 4 ]; then
+      [ "$2" = --dry-run ] || usage
+      flag=--dry-run
+      shift
+    fi
+    git push "$flag" "$REMOTE" "$3:refs/tags/v$2"
     ;;
   * ) usage ;;
 esac

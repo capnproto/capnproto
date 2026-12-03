@@ -1,10 +1,23 @@
 # Called by master.yml after a push to master, once any release that push owes is published:
 # keeps master's -dev version ahead of the latest release, and deploys https://capnproto.org.
+#
+# In a dry run (master.yml on a pull request), works on the pull request's merge commit, as if
+# RELEASE_VERSION said `version` and its tag existed, and pushes and deploys nothing. As in
+# master.yml, each step that writes has a dry-run twin under the opposite condition.
 
 name: Bump and deploy
 
 on:
   workflow_call:
+    inputs:
+      dry-run:
+        type: boolean
+        required: true
+      version:
+        description: The version that the dry run released. Unused otherwise.
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -17,20 +30,39 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: master
+          # The dry run cannot use master's tip, which need not have this pull request's changes.
+          ref: ${{ !inputs.dry-run && 'master' || github.sha }}
           fetch-depth: 0
-      - run: |
+      - name: bump the -dev version
+        if: ${{ !inputs.dry-run }}
+        run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           .github/scripts/push-dev-bump.sh origin master
+      - name: bump the -dev version (dry run)
+        if: inputs.dry-run
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Stand in for the release that the dry run did not publish, in this clone only: the
+          # checked-out commit says RELEASE_VERSION=$VERSION, and tag v$VERSION exists.
+          if [ "$(cat RELEASE_VERSION)" != "$VERSION" ]; then
+            echo "$VERSION" > RELEASE_VERSION
+            git commit -qam "Dry run: pretend that RELEASE_VERSION is $VERSION."
+          fi
+          git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null || git tag "v$VERSION"
+          .github/scripts/push-dev-bump.sh --dry-run origin master
+        env:
+          VERSION: ${{ inputs.version }}
 
   deploy-site:
     runs-on: ubuntu-latest
-    environment: production
+    # A dry run must not use "production", which is restricted to master and holds the secrets.
+    environment: ${{ !inputs.dry-run && 'production' || 'dry-run' }}
     # One at a time. The check below keeps a run that was overtaken from deploying over a newer
-    # one; the group keeps two deploys from overlapping.
+    # one; the group keeps two deploys from overlapping. A dry run stays out of that queue.
     concurrency:
-      group: ${{ github.workflow }}-deploy-site
+      group: ${{ !inputs.dry-run && format('{0}-deploy-site', github.workflow) || format('{0}-deploy-site-dry-run-{1}', github.workflow, github.run_id) }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
@@ -39,6 +71,7 @@ jobs:
           persist-credentials: false
       - name: check for newer pushes
         id: newer
+        if: ${{ !inputs.dry-run }}
         run: |
           newer=$(.github/scripts/newer-pushes.sh "$GITHUB_SHA" origin master)
           if [ -n "$newer" ]; then
@@ -46,6 +79,16 @@ jobs:
             echo "$newer"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
+      # The merge commit of a pull request is not on master, so the check above means nothing
+      # there. Run the script anyway, to check that it works, and ignore what it prints.
+      - name: check for newer pushes (dry run)
+        if: inputs.dry-run
+        run: .github/scripts/newer-pushes.sh "$GITHUB_SHA" origin master
+      - name: pretend RELEASE_VERSION (dry run)
+        if: inputs.dry-run
+        run: echo "$VERSION" > RELEASE_VERSION
+        env:
+          VERSION: ${{ inputs.version }}
       - uses: actions/setup-node@v7
         if: steps.newer.outputs.skip != 'true'
         with:
@@ -59,9 +102,19 @@ jobs:
           npm ci
           npm run build
       - name: deploy
-        if: steps.newer.outputs.skip != 'true'
+        if: ${{ steps.newer.outputs.skip != 'true' && !inputs.dry-run }}
         working-directory: doc
         run: npx wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      # Bundles the Worker and checks the configuration, without credentials. Does not upload.
+      - name: deploy (dry run)
+        if: inputs.dry-run
+        working-directory: doc
+        run: |
+          grep -q "capnproto-c++-$VERSION[.]tar[.]gz" dist/install.html ||
+              { echo "::error::The install page does not offer $VERSION."; exit 1; }
+          npx wrangler deploy --dry-run
+        env:
+          VERSION: ${{ inputs.version }}
