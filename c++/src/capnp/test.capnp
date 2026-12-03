@@ -615,6 +615,32 @@ struct TestGenericsUnion(Foo, Bar) {
   }
 }
 
+struct TestGenericsShadowing(Foo, Bar) {
+  # Nested types and generic methods that declare a parameter with the same name as a parameter of
+  # an enclosing type. At one point this generated C++ that failed to compile, because C++ doesn't
+  # allow a template parameter to shadow another.
+
+  foo @0 :Foo;
+  inner @1 :Inner(Bar, Foo);
+
+  struct Inner(Foo, Baz) {
+    foo @0 :Foo;
+    bar @1 :Bar;
+    baz @2 :Baz;
+    deepNest @3 :DeepNest(Bar, Foo);
+
+    struct DeepNest(Foo, Bar) {
+      foo @0 :Foo;
+      bar @1 :Bar;
+      baz @2 :Baz;
+    }
+  }
+
+  interface Interface(Foo) {
+    call @0 [Foo, Bar] (foo :Foo, bar :Bar) -> (inner :Inner(Foo, Bar));
+  }
+}
+
 struct TestUseGenerics $TestGenerics(Text, Data).ann("foo") {
   basic @0 :TestGenerics(TestAllTypes, TestAnyPointer);
   inner @1 :TestGenerics(TestAllTypes, TestAnyPointer).Inner;
