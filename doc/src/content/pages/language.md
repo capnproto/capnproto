@@ -402,27 +402,16 @@ Cap'n Proto generics work very similarly to Java generics or C++ templates. Some
   substituting the type parameters manually. For example, `Map(Text, Person)` is encoded exactly
   the same as:
 
-  <figure class="highlight"><pre><code class="language-capnp" data-lang="capnp"><span></span><span class="k">struct</span> <span class="n">PersonMap</span> {
-    <span class="c1"># Encoded the same as Map(Text, Person).</span>
-    <span class="n">entries</span> <span class="nd">@0</span> <span class="nc">:List(Entry)</span>;
-    <span class="k">struct</span> <span class="n">Entry</span> {
-      <span class="n">key</span> <span class="nd">@0</span> <span class="nc">:Text</span>;
-      <span class="n">value</span> <span class="nd">@1</span> <span class="nc">:Person</span>;
+  ```capnp
+  struct PersonMap {
+    # Encoded the same as Map(Text, Person).
+    entries @0 :List(Entry);
+    struct Entry {
+      key @0 :Text;
+      value @1 :Person;
     }
-  }</code></pre></figure>
-
-  <!--
-  Highlighter manually invoked because of: https://github.com/jekyll/jekyll/issues/588
-  Original code was:
-    struct PersonMap {
-      # Encoded the same as Map(Text, Person).
-      entries @0 :List(Entry);
-      struct Entry {
-        key @0 :Text;
-        value @1 :Person;
-      }
-    }
-  -->
+  }
+  ```
 
   Therefore, it is possible to upgrade non-generic types to generic types while retaining
   backwards-compatibility.
@@ -752,47 +741,27 @@ without changing the [canonical](encoding#canonicalization) encoding of a messag
   be replaced with the new generic parameter so long as all existing users of the type are updated
   to bind that generic parameter to the type it replaced. For example:
 
-  <figure class="highlight"><pre><code class="language-capnp" data-lang="capnp"><span></span><span class="k">struct</span> <span class="n">Map</span> {
-    <span class="n">entries</span> <span class="nd">@0</span> <span class="nc">:List(Entry)</span>;
-    <span class="k">struct</span> <span class="n">Entry</span> {
-      <span class="n">key</span> <span class="nd">@0</span> <span class="nc">:Text</span>;
-      <span class="n">value</span> <span class="nd">@1</span> <span class="nc">:Text</span>;
+  ```capnp
+  struct Map {
+    entries @0 :List(Entry);
+    struct Entry {
+      key @0 :Text;
+      value @1 :Text;
     }
-  }</code></pre></figure>
-
-  <!--
-  Highlighter manually invoked because of: https://github.com/jekyll/jekyll/issues/588
-  Original code was:
-    struct Map {
-      entries @0 :List(Entry);
-      struct Entry {
-        key @0 :Text;
-        value @1 :Text;
-      }
-    }
-  -->
+  }
+  ```
 
   Can change to:
 
-  <figure class="highlight"><pre><code class="language-capnp" data-lang="capnp"><span></span><span class="k">struct</span> <span class="n">Map</span>(<span class="n">Key</span>, <span class="n">Value</span>) {
-    <span class="n">entries</span> <span class="nd">@0</span> <span class="nc">:List(Entry)</span>;
-    <span class="k">struct</span> <span class="n">Entry</span> {
-      <span class="n">key</span> <span class="nd">@0</span> <span class="nc">:Key</span>;
-      <span class="n">value</span> <span class="nd">@1</span> <span class="nc">:Value</span>;
+  ```capnp
+  struct Map(Key, Value) {
+    entries @0 :List(Entry);
+    struct Entry {
+      key @0 :Key;
+      value @1 :Value;
     }
-  }</code></pre></figure>
-
-  <!--
-  Highlighter manually invoked because of: https://github.com/jekyll/jekyll/issues/588
-  Original code was:
-    struct Map(Key, Value) {
-      entries @0 :List(Entry);
-      struct Entry {
-        key @0 :Key;
-        value @1 :Value;
-      }
-    }
-  -->
+  }
+  ```
 
   As long as all existing uses of `Map` are replaced with `Map(Text, Text)` (and any uses of
   `Map.Entry` are replaced with `Map(Text, Text).Entry`).

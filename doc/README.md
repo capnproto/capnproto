@@ -27,6 +27,10 @@ Link between pages without `.html`, e.g. `[RPC](rpc#introduction)` or `/rpc`.
 Templates live in `src/layouts/` and `src/components/`. Stylesheets, scripts and
 images in `public/` are copied to the site unchanged.
 
+Fenced code blocks are highlighted at build time by [Shiki](https://shiki.style). Use
+`capnp`, `cpp` or `python` as the language. The Cap'n Proto grammar and the colour
+theme are in `src/highlight/`.
+
 The install page refers to the release version as `0.0.0`. The build replaces it
 with the contents of `RELEASE_VERSION` at the root of the repository.
 

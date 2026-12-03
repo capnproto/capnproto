@@ -1,6 +1,8 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
+import capnpGrammar from './src/highlight/capnp.tmLanguage.json' with { type: 'json' };
+import capnprotoTheme from './src/highlight/capnproto-theme.json' with { type: 'json' };
 import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -59,7 +61,13 @@ export default defineConfig({
     format: 'preserve',
   },
   markdown: {
-    syntaxHighlight: false,
+    shikiConfig: {
+      // A port of the Pygments lexer, and the Pygments colours, that the site
+      // used before it moved to Astro.
+      langs: [capnpGrammar],
+      theme: /** @type {import('shiki').ThemeRegistration} */ (capnprotoTheme),
+      langAlias: { 'c++': 'cpp' },
+    },
   },
   integrations: [sitemap({ serialize: serializeSitemapItem }), oldHtmlRedirects()],
 });

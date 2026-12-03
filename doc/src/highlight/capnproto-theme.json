@@ -1,0 +1,144 @@
+{
+  "name": "capnproto",
+  "displayName": "Cap'n Proto",
+  "type": "light",
+  "colors": {
+    "editor.background": "#ffffff",
+    "editor.foreground": "#222222"
+  },
+  "tokenColors": [
+    {
+      "name": "Cap'n Proto: comments",
+      "scope": "comment.line.number-sign.capnp",
+      "settings": { "foreground": "#808080", "fontStyle": "italic" }
+    },
+    {
+      "name": "Cap'n Proto: keywords",
+      "scope": "keyword.other.capnp",
+      "settings": { "foreground": "#000099", "fontStyle": "bold" }
+    },
+    {
+      "name": "Cap'n Proto: @N ordinals and IDs",
+      "scope": "constant.numeric.ordinal.capnp",
+      "settings": { "foreground": "#0099FF", "fontStyle": "" }
+    },
+    {
+      "name": "Cap'n Proto: :Type",
+      "scope": "entity.name.type.capnp",
+      "settings": { "foreground": "#009900", "fontStyle": "" }
+    },
+    {
+      "name": "Cap'n Proto: = value",
+      "scope": "constant.other.value.capnp",
+      "settings": { "foreground": "#003399", "fontStyle": "" }
+    },
+    {
+      "name": "Cap'n Proto: $annotation",
+      "scope": "entity.other.attribute-name.annotation.capnp",
+      "settings": { "foreground": "#999900", "fontStyle": "" }
+    },
+
+    {
+      "name": "Comments",
+      "scope": ["comment", "punctuation.definition.comment"],
+      "settings": { "foreground": "#808080", "fontStyle": "italic" }
+    },
+    {
+      "name": "Keywords",
+      "scope": [
+        "keyword.control",
+        "keyword.other",
+        "keyword.operator.new",
+        "keyword.operator.delete",
+        "keyword.operator.sizeof",
+        "keyword.operator.alignof",
+        "keyword.operator.cast",
+        "storage.type.struct",
+        "storage.type.class",
+        "storage.type.union",
+        "storage.type.enum",
+        "storage.type.namespace",
+        "storage.type.template",
+        "storage.type.template.argument.typename",
+        "storage.type.template.argument.class",
+        "storage.type.decltype",
+        "storage.type.modifier",
+        "storage.type.function.python",
+        "storage.type.class.python",
+        "storage.modifier"
+      ],
+      "settings": { "foreground": "#000099", "fontStyle": "bold" }
+    },
+    {
+      "name": "Built-in types",
+      "scope": [
+        "storage.type.built-in",
+        "storage.type.primitive",
+        "support.type.built-in",
+        "storage.type.template.argument"
+      ],
+      "settings": { "foreground": "#009900", "fontStyle": "bold" }
+    },
+    {
+      "name": "Operators",
+      "scope": [
+        "keyword.operator",
+        "storage.modifier.reference",
+        "storage.modifier.pointer",
+        "punctuation.separator.scope-resolution",
+        "punctuation.separator.pointer-access",
+        "punctuation.section.angle-brackets",
+        "punctuation.separator.colon.inheritance",
+        "punctuation.separator.colon.access.control",
+        "punctuation.separator.initializers",
+        "punctuation.definition.lambda.return-type",
+        "source.python punctuation.separator.period"
+      ],
+      "settings": { "foreground": "#555555", "fontStyle": "" }
+    },
+    {
+      "name": "Preprocessor directives",
+      "scope": [
+        "keyword.control.directive",
+        "punctuation.definition.directive",
+        "meta.preprocessor.macro entity.name.function.preprocessor"
+      ],
+      "settings": { "foreground": "#009999", "fontStyle": "" }
+    },
+    {
+      "name": "Strings, numbers and built-in constants",
+      "scope": ["string", "constant.numeric", "constant.language", "support.constant"],
+      "settings": { "foreground": "#0000FF" }
+    },
+    {
+      "name": "Python strings",
+      "scope": "source.python string",
+      "settings": { "foreground": "#CC3300" }
+    },
+    {
+      "name": "Escape sequences",
+      "scope": "constant.character.escape",
+      "settings": { "foreground": "#CC3300", "fontStyle": "bold" }
+    },
+    {
+      "name": "#include file names",
+      "scope": ["string.quoted.other.lt-gt.include", "string.quoted.double.include"],
+      "settings": { "foreground": "#222222" }
+    },
+    {
+      "name": "Class names",
+      "scope": [
+        "entity.name.type.class",
+        "entity.name.type.struct",
+        "entity.name.type.union",
+        "entity.name.type.enum"
+      ],
+      "settings": { "foreground": "#00AA88", "fontStyle": "bold" }
+    },
+    {
+      "name": "Namespace names",
+      "scope": "entity.name.namespace",
+      "settings": { "foreground": "#00CCFF", "fontStyle": "bold" }
+    }
+  ]
+}
