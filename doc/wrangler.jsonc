@@ -12,11 +12,27 @@
     // permanently redirects the old .html URLs.
     "html_handling": "auto-trailing-slash"
   },
+  // Cloudflare's cache sits in front of the ReleaseFiles entrypoint (worker/index.ts) and
+  // follows its Cache-Control, so a release file is read from R2 once and then served from
+  // cache. The cache also answers Range requests itself, from the full file. Entries are kept
+  // across deploys, since release files never change.
+  //
+  // The default entrypoint, which serves the site, is not cached: the cache would make every
+  // request for a static asset billable, and the pages are revalidated on every request anyway.
+  "cache": { "enabled": true, "cross_version_cache": true },
+  "exports": {
+    "default": { "type": "worker", "cache": { "enabled": false } },
+    "ReleaseFiles": { "type": "worker", "cache": { "enabled": true } }
+  },
   "r2_buckets": [
     { "binding": "RELEASES", "bucket_name": "capnproto-releases" }
   ],
-  // Until the cutover, deploys go only to capnproto-org.<account>.workers.dev.
-  // "routes": [
-  //   { "pattern": "capnproto.org", "custom_domain": true }
-  // ]
+  // The Worker is the origin for capnproto.org. A deploy from CI replaces any DNS record that
+  // capnproto.org already has, without asking.
+  "routes": [
+    { "pattern": "capnproto.org", "custom_domain": true }
+  ],
+  // No second copy of the site on workers.dev.
+  "workers_dev": false,
+  "preview_urls": false
 }

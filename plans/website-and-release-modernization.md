@@ -561,10 +561,17 @@ Differences between this plan and the code on the branch:
   confirm on a real deployment.
 - **Heading IDs** from Astro's default Markdown engine already match
   kramdown's, so no plugin was needed.
-- **The Worker is about 95 lines**, not 40, because of Range, conditional and
-  HEAD handling.
-- **The production route is commented out** in `doc/wrangler.jsonc`, so a
-  deploy goes only to workers.dev until cutover.
+- **The Worker is about 85 lines**, not 40: it has a second entrypoint for
+  the release files. It handles neither `Range` nor preconditions; the cache
+  in front of the release files answers ranges.
+- **The production route was commented out** in `doc/wrangler.jsonc` until
+  the release files were migrated; the cutover is the change that enables it
+  and turns workers.dev off.
+- **Cloudflare's cache sits in front of the release files** (`cache.enabled`),
+  so they are served from cache as they were by the old server, not read from
+  R2 on every request. They have their own entrypoint, `ReleaseFiles`, so
+  that only they are cached: the cache makes every request to a cached
+  entrypoint billable, static assets included.
 - **Three old content bugs were fixed** during the port: two broken links and
   a stray backslash in news posts.
 - **`.zip` files are uploaded as `application/zip`.** The old server sends

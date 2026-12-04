@@ -2,93 +2,79 @@
 // (see wrangler.jsonc) answers every request that matches a file in dist/, and
 // applies dist/_redirects; only the remaining requests reach this script.
 
+import { WorkerEntrypoint } from 'cloudflare:workers';
+
 // Release files live at the site root, e.g. /capnproto-c++-1.5.0.tar.gz. Only
 // names of this shape are looked up, so other bucket keys are never exposed.
 const RELEASE_FILE = /^capnproto-[A-Za-z0-9.+_-]+\.(tar\.gz|zip)$/;
 
 const CONTENT_TYPES: Record<string, string> = { 'tar.gz': 'application/gzip', zip: 'application/zip' };
 
+// The name of the release file that a URL asks for, if it asks for one.
+function releaseFile(url: URL): string | null {
+  let name: string;
+  try {
+    name = decodeURIComponent(url.pathname).slice(1);
+  } catch {
+    return null;
+  }
+  return RELEASE_FILE.test(name) ? name : null;
+}
+
+// Reads release files from R2. wrangler.jsonc turns on Cloudflare's cache for this entrypoint
+// only, so a file is read from R2 once and then served from cache. It is a separate entrypoint
+// because the cache makes every request to a cached entrypoint billable, including requests
+// for static assets, which are otherwise free and gain nothing from it.
+//
+// Whatever this returns may be cached and served to anyone, so it must not depend on the
+// request's headers: it ignores preconditions, and always returns the whole file. The cache
+// answers Range requests from its copy.
+export class ReleaseFiles extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const name = releaseFile(new URL(request.url));
+    const bucket = this.env.RELEASES;
+    const object = name === null ? null : await (request.method === 'HEAD' ? bucket.head(name) : bucket.get(name));
+    if (!name || !object) {
+      // Not cached, so that a file requested just before it is published does not stay missing.
+      return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    const headers = new Headers();
+    object.writeHttpMetadata(headers);
+    if (!headers.has('Content-Type')) headers.set('Content-Type', CONTENT_TYPES[RELEASE_FILE.exec(name)![1]]);
+    headers.set('ETag', object.httpEtag);
+    headers.set('Last-Modified', object.uploaded.toUTCString());
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    headers.set('Content-Length', String(object.size));
+
+    return new Response('body' in object ? (object as R2ObjectBody).body : null, { headers });
+  }
+}
+
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx): Promise<Response> {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
     }
 
     const url = new URL(request.url);
-    let path: string;
-    try {
-      path = decodeURIComponent(url.pathname);
-    } catch {
-      return notFound(request, env);
+    const name = releaseFile(url);
+    if (name !== null) {
+      // The call goes through the cache. The key leaves out the query string and any percent
+      // encoding, so that neither gives the same file a second entry.
+      const response = await ctx.exports.ReleaseFiles.fetch(request, { cf: { cacheKey: '/' + name } });
+      return response.status === 404 ? notFound(request, env) : response;
     }
-
-    const match = RELEASE_FILE.exec(path.slice(1));
-    if (match) return serveRelease(request, env, path.slice(1), CONTENT_TYPES[match[1]]);
 
     // Go resolves import paths like capnproto.org/go/capnp/v3 by fetching
     // them with ?go-get=1. They all share the meta tags on /go/capnp/.
-    if (path.startsWith('/go/capnp/')) {
+    if (url.pathname.startsWith('/go/capnp/')) {
       return Response.redirect(new URL('/go/capnp/', url).href, 301);
     }
 
     return notFound(request, env);
   },
 } satisfies ExportedHandler<Env>;
-
-async function serveRelease(request: Request, env: Env, key: string, fallbackType: string) {
-  let object: R2Object | null;
-  try {
-    object = await env.RELEASES.get(key, { onlyIf: request.headers, range: request.headers });
-  } catch (e) {
-    // R2 rejects ranges it cannot satisfy, and multiple ranges. Anything else is R2's own
-    // failure: head() failing too, or a range that starts inside the object.
-    const range = request.headers.get('Range');
-    if (range === null) throw e;
-    const head = await env.RELEASES.head(key);
-    if (!head) return notFound(request, env);
-    const start = /^bytes=(\d+)-\d*$/.exec(range.trim());
-    if (start && Number(start[1]) < head.size) throw e;
-    return new Response('Range Not Satisfiable', { status: 416, headers: { 'Content-Range': `bytes */${head.size}` } });
-  }
-  if (!object) return notFound(request, env);
-
-  const headers = new Headers();
-  object.writeHttpMetadata(headers);
-  if (!headers.has('Content-Type')) headers.set('Content-Type', fallbackType);
-  headers.set('ETag', object.httpEtag);
-  headers.set('Last-Modified', object.uploaded.toUTCString());
-  headers.set('Accept-Ranges', 'bytes');
-  headers.set('Cache-Control', 'public, max-age=31536000, immutable');
-
-  if (!('body' in object)) {
-    // A precondition failed. R2 does not say which one.
-    const status = request.headers.has('If-Match') || request.headers.has('If-Unmodified-Since') ? 412 : 304;
-    return new Response(null, { status, headers });
-  }
-
-  const { body, size } = object as R2ObjectBody;
-  let status = 200;
-  let length = size;
-  if (request.headers.has('Range') && object.range) {
-    // object.range echoes the request, which may run past the end of the file.
-    const r = object.range as { offset?: number; length?: number; suffix?: number };
-    const offset = r.suffix !== undefined ? Math.max(size - r.suffix, 0) : (r.offset ?? 0);
-    length = Math.min(r.length ?? Infinity, size - offset);
-    if (length <= 0) {
-      await body.cancel();
-      return new Response('Range Not Satisfiable', { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
-    }
-    status = 206;
-    headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${size}`);
-  }
-  headers.set('Content-Length', String(length));
-
-  if (request.method === 'HEAD') {
-    await body.cancel();
-    return new Response(null, { status, headers });
-  }
-  return new Response(body, { status, headers });
-}
 
 async function notFound(request: Request, env: Env) {
   // dist/404.html is served at /404 (a request for /404.html would redirect).

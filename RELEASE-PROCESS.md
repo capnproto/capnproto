@@ -136,7 +136,9 @@ again, `publish` finds a file in the bucket with different contents and fails, n
 Since the tag does not exist, that file was never announced. Either re-run the earlier attempt's
 failed `publish` job, which finishes the release with its own files, or inspect the file, delete it
 from the bucket by hand (`npx wrangler r2 object delete capnproto-releases/<file> --remote` in
-`doc/`) and re-run the failed job.
+`doc/`) and re-run the failed job. Prefer the first: if anyone fetched the leftover file's URL,
+Cloudflare's cache holds that copy for up to a year and would keep serving it in place of the new
+one.
 
 Dry runs and local builds
 -------------------------
@@ -192,8 +194,8 @@ Before the first push to `master` with these workflows:
 * **Cloudflare.** The Worker `capnproto-org` and the R2 bucket `capnproto-releases` (see
   `doc/README.md`). Create an API token for the account with permission to deploy Workers
   ("Account / Workers Scripts: Edit"; the "Edit Cloudflare Workers" template is a good start) and
-  to write to R2 ("Account / Workers R2 Storage: Edit"). Once `doc/wrangler.jsonc` routes
-  `capnproto.org` to the Worker, the token also needs to manage Workers routes on that zone.
+  to write to R2 ("Account / Workers R2 Storage: Edit"). `doc/wrangler.jsonc` makes the Worker
+  the origin for `capnproto.org`, so the token also needs to manage Workers routes on that zone.
 
 * **GitHub environment.** In the repository settings, create an environment named `production`,
   restrict its deployment branches to `master`, and give it two secrets: `CLOUDFLARE_API_TOKEN`
