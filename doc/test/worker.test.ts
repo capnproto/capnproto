@@ -55,6 +55,7 @@ describe('release files', () => {
   it('returns 404 for a missing release file', async () => {
     const res = await get('/capnproto-c++-9.9.9.tar.gz');
     expect(res.status).toBe(404);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
     expect(await text(res)).toContain('Test 404 page');
   });
 

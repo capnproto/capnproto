@@ -12,6 +12,12 @@
     // permanently redirects the old .html URLs.
     "html_handling": "auto-trailing-slash"
   },
+  // Cloudflare's cache sits in front of the Worker and follows each response's Cache-Control,
+  // so a release file is read from R2 once and then served from cache. Entries are kept across
+  // deploys: release files never change, and the pages are revalidated on every request
+  // (the asset layer sends max-age=0, must-revalidate). The cache also answers Range requests
+  // itself, from the full file, so the Worker never sees a Range header in production.
+  "cache": { "enabled": true, "cross_version_cache": true },
   "r2_buckets": [
     { "binding": "RELEASES", "bucket_name": "capnproto-releases" }
   ],

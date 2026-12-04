@@ -136,7 +136,9 @@ again, `publish` finds a file in the bucket with different contents and fails, n
 Since the tag does not exist, that file was never announced. Either re-run the earlier attempt's
 failed `publish` job, which finishes the release with its own files, or inspect the file, delete it
 from the bucket by hand (`npx wrangler r2 object delete capnproto-releases/<file> --remote` in
-`doc/`) and re-run the failed job.
+`doc/`) and re-run the failed job. Prefer the first: if anyone fetched the leftover file's URL,
+Cloudflare's cache holds that copy for up to a year and would keep serving it in place of the new
+one.
 
 Dry runs and local builds
 -------------------------

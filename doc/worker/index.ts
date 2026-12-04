@@ -95,6 +95,11 @@ async function notFound(request: Request, env: Env) {
   const page = await env.ASSETS.fetch(new URL('/404', request.url));
   return new Response(request.method === 'HEAD' ? null : page.body, {
     status: 404,
-    headers: { 'Content-Type': page.headers.get('Content-Type') ?? 'text/html; charset=utf-8' },
+    headers: {
+      'Content-Type': page.headers.get('Content-Type') ?? 'text/html; charset=utf-8',
+      // Without this, the cache in front of the Worker would keep a 404 for a few minutes, and
+      // go on serving it for a release file or a page that has since been published.
+      'Cache-Control': 'no-store',
+    },
   });
 }
