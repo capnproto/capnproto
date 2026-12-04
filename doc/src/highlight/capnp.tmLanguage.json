@@ -1,0 +1,64 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "capnp",
+  "displayName": "Cap'n Proto",
+  "scopeName": "source.capnp",
+  "fileTypes": ["capnp"],
+  "comment": "A port of the Pygments lexer the site used to use. After ':', '=' or '$', everything up to a delimiter is one type, value or annotation, with nested brackets tracked so that e.g. ':List(Text)' and '$foo(a = 1, b = 2)' are one token. Each state ends without consuming the delimiter, so the delimiter is lexed again by the enclosing rule.",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#ordinal" },
+    { "include": "#value" },
+    { "include": "#type" },
+    { "include": "#annotation" },
+    { "include": "#keyword" },
+    { "include": "#name" }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.number-sign.capnp",
+      "match": "#.*$"
+    },
+    "ordinal": {
+      "comment": "Field and method ordinals (@0) and file and type IDs (@0x...).",
+      "name": "constant.numeric.ordinal.capnp",
+      "match": "@[0-9a-zA-Z]*"
+    },
+    "value": {
+      "comment": "A default value or constant, after '='.",
+      "name": "constant.other.value.capnp",
+      "begin": "=",
+      "end": "(?=[\\];,){}$])",
+      "patterns": [{ "include": "#brackets" }]
+    },
+    "type": {
+      "comment": "A type, after ':'.",
+      "name": "entity.name.type.capnp",
+      "begin": ":",
+      "end": "(?=[\\]=;,){}$])",
+      "patterns": [{ "include": "#brackets" }]
+    },
+    "annotation": {
+      "comment": "An annotation application, after '$'.",
+      "name": "entity.other.attribute-name.annotation.capnp",
+      "begin": "\\$",
+      "end": "(?=[\\];,){}=:])",
+      "patterns": [{ "include": "#brackets" }]
+    },
+    "brackets": {
+      "comment": "Brackets nested in a type, value or annotation, which take the enclosing rule's scope. They end at the matching bracket (of either kind), or at a ';', which also ends the enclosing rules.",
+      "begin": "[\\[(]",
+      "end": "[\\])]|(?=;)",
+      "patterns": [{ "include": "#brackets" }]
+    },
+    "keyword": {
+      "name": "keyword.other.capnp",
+      "match": "(struct|enum|interface|union|import|using|const|annotation|extends|in|of|on|as|with|from|fixed|bulk|realtime)\\b"
+    },
+    "name": {
+      "comment": "Consumes whole identifiers, so that keywords only match at the start of one.",
+      "name": "variable.other.capnp",
+      "match": "[a-zA-Z0-9_][a-zA-Z0-9_.]*"
+    }
+  }
+}

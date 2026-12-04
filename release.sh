@@ -1,362 +1,266 @@
 #! /usr/bin/env bash
+#
+# Release tooling for Cap'n Proto 1.x. See RELEASE-PROCESS.md for the process. The release
+# workflow calls these commands; all of them can also be run by hand.
 
 set -euo pipefail
+shopt -s inherit_errexit
 
-if [ "$1" != "package" ] && [ "$1" != "bump-major" ]; then
-  if (git grep -Er KJ_DBG c++/src | egrep -v '/debug(-test)?[.]' | grep -v 'See KJ_DBG\.$'); then
-    echo '*** Error:  There are instances of KJ_DBG in the code.' >&2
-    exit 1
-  fi
+usage() {
+  cat >&2 <<'EOF'
+usage: ./release.sh <command> [args]
 
-  if (git grep -Er 'TODO\((now|soon)\)' *); then
-    echo '*** Error:  There are release-blocking TODOs in the code.' >&2
-    exit 1
-  fi
-fi
+  set-version <version>  Write <version> (X.Y-dev, X.Y.Z or X.Y.Z.W) into the four places in
+                         c++/ that carry it. Does not commit.
+  check-version          Check that those four places agree. Prints the version.
+  package [<outdir>]     Build capnproto-c++-<version>.tar.gz and
+                         capnproto-c++-win32-<version>.zip from the version in the tree, into
+                         <outdir> (default: the repo root).
+  pending                Prints RELEASE_VERSION if tag v<RELEASE_VERSION> does not exist.
+  check-pr <base>        If RELEASE_VERSION differs from <base>, check that the new value is
+                         valid, greater than the old one and not yet tagged, and print it.
+  release-commit [<version>]
+                         Set the tree to RELEASE_VERSION and commit "Set release version to X.Y.Z."
+                         With <version>, first write it to RELEASE_VERSION (for dry runs).
+  bump-dev               If the tree's X.Y-dev is not ahead of RELEASE_VERSION, set it to the next
+                         minor -dev version, commit "Set mainline version to X.Y-dev." and print it.
+EOF
+  exit 2
+}
 
-doit() {
-  echo "@@@@ $@"
+CALLER_DIR=$PWD
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+fail() {
+  echo "release.sh: $*" >&2
+  exit 1
+}
+
+run() {
+  echo "@@@@ $*" >&2
   "$@"
 }
 
-get_version() {
-  local VERSION=$(grep '^AC_INIT' c++/configure.ac | sed -e 's/^[^]]*],\[\([^]]*\)].*$/\1/g')
-  if [[ ! "$VERSION" =~ $1 ]]; then
-    echo "Couldn't parse version: $VERSION" >&2
-    exit 1
-  fi
-  echo "$VERSION"
+NUM='(0|[1-9][0-9]*)'
+RELEASE_RE="^$NUM[.]$NUM[.]$NUM([.]$NUM)?\$"
+DEV_RE="^$NUM[.]$NUM-dev\$"
+
+# Prints the CAPNP_VERSION_MAJOR, _MINOR and _MICRO values for a version, separated by spaces.
+version_parts() {
+  local IFS=.
+  local parts=(${1%-dev})
+  echo "${parts[0]} ${parts[1]} ${parts[2]:-0}"
 }
 
-get_release_version() {
-  get_version '^[0-9]+[.][0-9]+[.][0-9]+(-rc[0-9]+|[.][0-9]+)?$'
+capnp_headers() {
+  git ls-files 'c++/src/*.capnp.h'
 }
 
-update_version() {
-  local OLD=$1
-  local NEW=$2
-  local BRANCH_DESC=$3
-
-  local OLD_REGEX=${OLD//./[.]}
-  doit sed -i -e "s/$OLD_REGEX/$NEW/g" c++/configure.ac
-  doit sed -i -e "s/set(VERSION.*)/set(VERSION $NEW)/g" c++/CMakeLists.txt
-
-  local NEW_NOTAG=${NEW%%-*}
-  declare -a NEW_ARR=(${NEW_NOTAG//./ })
-  doit sed -i -re "
-      s/^#define CAPNP_VERSION_MAJOR [0-9]+\$/#define CAPNP_VERSION_MAJOR ${NEW_ARR[0]}/g;
-      s/^#define CAPNP_VERSION_MINOR [0-9]+\$/#define CAPNP_VERSION_MINOR ${NEW_ARR[1]}/g;
-      s/^#define CAPNP_VERSION_MICRO [0-9]+\$/#define CAPNP_VERSION_MICRO ${NEW_ARR[2]:-0}/g" \
-      c++/src/capnp/common.h
-
-  local NEW_COMBINED=$(( ${NEW_ARR[0]} * 1000000 + ${NEW_ARR[1]} * 1000 + ${NEW_ARR[2]:-0 }))
-  doit sed -i -re "s/^#elif CAPNP_VERSION != [0-9]*\$/#elif CAPNP_VERSION != $NEW_COMBINED/g" \
-      c++/src/*/*.capnp.h c++/src/*/*/*.capnp.h
-
-  doit git commit -a -m "Set $BRANCH_DESC version to $NEW."
+read_release_version() {
+  local version
+  version=$(cat RELEASE_VERSION)
+  [[ $version =~ $RELEASE_RE ]] || fail "RELEASE_VERSION must be X.Y.Z or X.Y.Z.W, not '$version'"
+  echo "$version"
 }
 
-build_packages() {
-  local VERSION=$1
-  local VERSION_BASE=${VERSION%%-*}
-
-  echo "========================================================================="
-  echo "Building C++ package..."
-  echo "========================================================================="
-
-  # make dist tarball and move into ..
-  cd c++
-  doit autoreconf -i
-  doit ./configure
-  doit make -j$(nproc) distcheck
-  doit mv capnproto-c++-$VERSION.tar.gz ..
-  doit make distclean
-
-  # build windows executables
-  doit ./configure --host=i686-w64-mingw32 --with-external-capnp \
-      --disable-shared CXXFLAGS='-static-libgcc -static-libstdc++'
-  doit make -j$(nproc) capnp.exe capnpc-c++.exe capnpc-capnp.exe
-  doit i686-w64-mingw32-strip capnp.exe capnpc-c++.exe capnpc-capnp.exe
-  doit mkdir capnproto-tools-win32-$VERSION
-  doit mv capnp.exe capnpc-c++.exe capnpc-capnp.exe capnproto-tools-win32-$VERSION
-  doit make maintainer-clean
-
-  # repack dist tarball and win32 tools into win32 zip, with DOS line endings
-  doit tar zxf ../capnproto-c++-$VERSION.tar.gz
-  find capnproto-c++-$VERSION -name '*.c++' -o -name '*.h' -o -name '*.capnp' -o -name '*.md' -o -name '*.txt' | grep -v testdata | doit xargs unix2dos
-  doit zip -r ../capnproto-c++-win32-$VERSION.zip capnproto-c++-$VERSION capnproto-tools-win32-$VERSION
-
-  rm -rf capnproto-c++-$VERSION capnproto-tools-win32-$VERSION
-  cd ..
+require_clean_tree() {
+  git diff --quiet HEAD || fail "the working tree has uncommitted changes"
 }
 
-cherry_pick() {
-  shift
-  if [ $# -gt 0 ]; then
-    echo "========================================================================="
-    echo "Cherry-picking fixes"
-    echo "========================================================================="
-    doit git cherry-pick "$@"
-  fi
+tag_exists() {
+  # A checkout without tags would make every version look unreleased.
+  [ -n "$(git tag -l 'v*')" ] || fail "no v* tags found; fetch tags first"
+  git rev-parse -q --verify "refs/tags/v$1" > /dev/null
 }
 
-done_banner() {
-  local VERSION=$1
-  local PUSH=$2
-  local FINAL=$3
-  echo "========================================================================="
-  echo "Done"
-  echo "========================================================================="
-  echo "Ready to release:"
-  echo "  capnproto-c++-$VERSION.tar.gz"
-  echo "  capnproto-c++-win32-$VERSION.zip"
-  echo "Don't forget to push changes:"
-  echo "  git push origin $PUSH"
+check_version() {
+  local version cmake header major minor micro combined file found
+  version=$(sed -nE 's/^AC_INIT\(\[[^]]*\],\[([^]]*)\].*$/\1/p' c++/configure.ac)
+  [[ $version =~ $RELEASE_RE || $version =~ $DEV_RE ]] ||
+      fail "can't parse the version in c++/configure.ac: '$version'"
 
-  read -s -n 1 -p "Shall I push to git and upload to capnproto.org now? (y/N)" YESNO
+  cmake=$(sed -nE 's/^set\(VERSION ([^)]*)\)$/\1/p' c++/CMakeLists.txt)
+  [ "$cmake" = "$version" ] ||
+      fail "c++/CMakeLists.txt has version '$cmake' but c++/configure.ac has '$version'"
 
-  echo
-  case "$YESNO" in
-    y | Y )
-      doit git push origin $PUSH
-      doit gce-ss copy-files capnproto-c++-$VERSION.tar.gz capnproto-c++-win32-$VERSION.zip \
-          alpha2:/var/www/capnproto.org
+  read major minor micro <<< "$(version_parts "$version")"
+  header=$(sed -nE 's/^#define CAPNP_VERSION_(MAJOR|MINOR|MICRO) ([0-9]+)$/\1=\2/p' \
+      c++/src/capnp/common.h | paste -sd ' ')
+  [ "$header" = "MAJOR=$major MINOR=$minor MICRO=$micro" ] ||
+      fail "c++/src/capnp/common.h has '$header' but c++/configure.ac has '$version'"
 
-      if [ "$FINAL" = yes ]; then
-        echo "========================================================================="
-        echo "Publishing docs"
-        echo "========================================================================="
-        cd doc
-        doit ./push-site.sh
-        cd ..
-        echo "========================================================================="
-        echo "Really done"
-        echo "========================================================================="
-      fi
+  combined=$(( major * 1000000 + minor * 1000 + micro ))
+  found=0
+  for file in $(capnp_headers); do
+    found=1
+    grep -qx "#elif CAPNP_VERSION != $combined" "$file" ||
+        fail "$file does not check for CAPNP_VERSION $combined (version '$version')"
+  done
+  [ $found = 1 ] || fail "no checked-in *.capnp.h files found"
 
-      echo "Release is available at:"
-      echo "  http://capnproto.org/capnproto-c++-$VERSION.tar.gz"
-      ;;
-    * )
-      echo "OK, do it yourself then."
-      ;;
+  echo "$version"
+}
+
+set_version() {
+  local version=$1 major minor micro
+  [[ $version =~ $RELEASE_RE || $version =~ $DEV_RE ]] ||
+      fail "version must be X.Y-dev, X.Y.Z or X.Y.Z.W, not '$version'"
+  read major minor micro <<< "$(version_parts "$version")"
+
+  sed -i -E "s/^(AC_INIT\(\[[^]]*\],\[)[^]]*\]/\1$version]/" c++/configure.ac
+  sed -i -E "s/^set\(VERSION [^)]*\)$/set(VERSION $version)/" c++/CMakeLists.txt
+  sed -i -E "
+      s/^(#define CAPNP_VERSION_MAJOR) [0-9]+\$/\1 $major/
+      s/^(#define CAPNP_VERSION_MINOR) [0-9]+\$/\1 $minor/
+      s/^(#define CAPNP_VERSION_MICRO) [0-9]+\$/\1 $micro/" c++/src/capnp/common.h
+  capnp_headers | xargs sed -i -E \
+      "s/^#elif CAPNP_VERSION != [0-9]+\$/#elif CAPNP_VERSION != $(( major * 1000000 + minor * 1000 + micro ))/"
+
+  [ "$(check_version)" = "$version" ] || fail "failed to set version to $version"
+}
+
+package() {
+  local out=${1:-.} tool missing="" version work name tools jobs
+  case $out in
+    /* ) ;;
+    * ) [ $# = 0 ] || out=$CALLER_DIR/$out ;;
   esac
+  mkdir -p "$out"
+  out=$(cd "$out" && pwd)
+
+  for tool in autoreconf automake libtoolize make cmake i686-w64-mingw32-g++ \
+      i686-w64-mingw32-strip unix2dos zip; do
+    command -v $tool > /dev/null || missing="$missing $tool"
+  done
+  [ -z "$missing" ] || fail "missing required tools:$missing
+(on Ubuntu: apt-get install autoconf automake libtool cmake g++ mingw-w64 dos2unix zip)"
+
+  version=$(check_version)
+  name=capnproto-c++-$version
+  tools=capnproto-tools-win32-$version
+  jobs=$(nproc)
+
+  if git grep -E KJ_DBG c++/src | grep -Ev '/debug(-test)?[.]' | grep -v 'See KJ_DBG\.$'; then
+    fail "there are instances of KJ_DBG in the code"
+  fi
+  if git grep -E 'TODO\((now|soon)\)'; then
+    fail "there are release-blocking TODOs in the code"
+  fi
+
+  # Build from a copy of the tracked files, so that the result does not depend on whatever else
+  # is in the working tree (such as an in-tree build) and the build leaves no files behind.
+  work=$(mktemp -d)
+  trap "rm -rf '$work'" EXIT
+  git ls-files -z c++ | tar --null -T - -cf - | tar -xf - -C "$work"
+
+  echo "========================================================================="
+  echo "Building $name.tar.gz"
+  echo "========================================================================="
+  cd "$work/c++"
+  run autoreconf -i
+  run ./configure
+  run make -j$jobs distcheck
+  run mv $name.tar.gz "$work"
+  cd "$work"
+  run tar -xzf $name.tar.gz
+
+  echo "========================================================================="
+  echo "Building Windows executables"
+  echo "========================================================================="
+  # Building just the executables never runs capnp: the only rule that does generates the test
+  # schemas, for `make all` and `make check`. --with-external-capnp stops those from trying to run
+  # capnp.exe, and since nothing here uses it, no native capnp is needed. Setting CXXFLAGS
+  # replaces configure's default of -O2 -DNDEBUG, so it is repeated.
+  mkdir win32 $tools
+  cd "$work/win32"
+  run ../$name/configure --host=i686-w64-mingw32 --with-external-capnp --disable-shared \
+      CXXFLAGS='-O2 -DNDEBUG -static-libgcc -static-libstdc++'
+  run make -j$jobs capnp.exe capnpc-c++.exe capnpc-capnp.exe
+  run i686-w64-mingw32-strip capnp.exe capnpc-c++.exe capnpc-capnp.exe
+  run mv capnp.exe capnpc-c++.exe capnpc-capnp.exe "$work/$tools"
+
+  echo "========================================================================="
+  echo "Building capnproto-c++-win32-$version.zip"
+  echo "========================================================================="
+  # The zip holds the tarball's contents with DOS line endings, plus the executables.
+  mkdir "$work/zip"
+  cd "$work/zip"
+  run tar -xzf ../$name.tar.gz
+  find $name -name '*.c++' -o -name '*.h' -o -name '*.capnp' -o -name '*.md' -o -name '*.txt' |
+      grep -v testdata | xargs unix2dos -q
+  mv ../$tools .
+  run zip -qr ../capnproto-c++-win32-$version.zip $name $tools
+
+  run mv "$work/$name.tar.gz" "$work/capnproto-c++-win32-$version.zip" "$out"
+  echo "Built:"
+  echo "  $out/$name.tar.gz"
+  echo "  $out/capnproto-c++-win32-$version.zip"
 }
 
-BRANCH=$(git rev-parse --abbrev-ref HEAD)
+pending() {
+  local version
+  version=$(read_release_version)
+  tag_exists "$version" || echo "$version"
+}
 
-case "${1-}:$BRANCH" in
-  bump-major:* )
-    echo "Bump major version number on HEAD."
-    HEAD_VERSION=$(get_version '^[0-9]+[.][0-9]+-dev$')
-    OLD_MAJOR=$(echo $HEAD_VERSION | cut -d. -f1)
-    NEW_VERSION=$(( OLD_MAJOR + 1 )).0-dev
-    update_version $HEAD_VERSION $NEW_VERSION "mainline"
-    ;;
+check_pr() {
+  local old new
+  git rev-parse -q --verify "$1^{commit}" > /dev/null || fail "can't read commit '$1'"
+  if ! git cat-file -e "$1:RELEASE_VERSION" 2> /dev/null; then
+    # <base> predates RELEASE_VERSION, so there is no old value to compare with. The change
+    # requests a release only if the version is not tagged yet.
+    pending
+    return
+  fi
+  old=$(git show "$1:RELEASE_VERSION")
+  new=$(cat RELEASE_VERSION)
+  [ "$new" != "$old" ] || return 0
 
-  bump-minor:* )
-    echo "Bump minor version number on HEAD."
-    HEAD_VERSION=$(get_version '^[0-9]+[.][0-9]+-dev$')
-    RELEASE_VERSION=${HEAD_VERSION%%-dev}.0
-    declare -a VERSION_ARR=(${RELEASE_VERSION//./ })
-    NEXT_VERSION=${VERSION_ARR[0]}.$((VERSION_ARR[1] + 1))
-    update_version $HEAD_VERSION $NEXT_VERSION-dev "mainline"
-    ;;
+  new=$(read_release_version)
+  [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$new" ] ||
+      fail "RELEASE_VERSION must increase, but it went from $old to $new"
+  ! tag_exists "$new" || fail "tag v$new already exists"
+  echo "$new"
+}
 
-  # ======================================================================================
-  candidate:master )
-    echo "New major release."
+release_commit() {
+  local version
+  require_clean_tree
+  # Dry runs (in .github/workflows/master.yml) pretend that RELEASE_VERSION names an unreleased
+  # version. The release commit then carries that value too, as a real one would.
+  if [ $# = 1 ]; then
+    echo "$1" > RELEASE_VERSION
+  fi
+  version=$(read_release_version)
+  set_version "$version"
+  git commit -qam "Set release version to $version."
+}
 
-    if [ $# -gt 1 ]; then
-      echo "Cannot cherry-pick when starting from master.  Do it yourself." >&2
-      exit 1
-    fi
+bump_dev() {
+  local release dev release_major release_minor dev_major dev_minor next
+  release=$(read_release_version)
+  dev=$(check_version)
+  [[ $dev =~ $DEV_RE ]] || fail "expected an X.Y-dev version in the tree, found $dev"
+  IFS=. read release_major release_minor _ <<< "$release"
+  IFS=. read dev_major dev_minor <<< "${dev%-dev}"
 
-    HEAD_VERSION=$(get_version '^[0-9]+[.][0-9]+-dev$')
-    RELEASE_VERSION=${HEAD_VERSION%%-dev}.0
+  if (( dev_major < release_major ||
+        (dev_major == release_major && dev_minor <= release_minor) )); then
+    next=$release_major.$(( release_minor + 1 ))-dev
+    require_clean_tree
+    set_version "$next"
+    git commit -qam "Set mainline version to $next."
+    echo "$next"
+  fi
+}
 
-    echo "Version: $RELEASE_VERSION"
-
-    echo "========================================================================="
-    echo "Creating release branch..."
-    echo "========================================================================="
-    doit git checkout -b release-$RELEASE_VERSION
-
-    update_version $HEAD_VERSION $RELEASE_VERSION-rc1 "release branch"
-
-    build_packages $RELEASE_VERSION-rc1
-
-    echo "========================================================================="
-    echo "Updating version in master branch..."
-    echo "========================================================================="
-
-    doit git checkout master
-    declare -a VERSION_ARR=(${RELEASE_VERSION//./ })
-    NEXT_VERSION=${VERSION_ARR[0]}.$((VERSION_ARR[1] + 1))
-
-    update_version $HEAD_VERSION $NEXT_VERSION-dev "mainline"
-
-    done_banner $RELEASE_VERSION-rc1 "master release-$RELEASE_VERSION" no
-    ;;
-
-  # ======================================================================================
-  candidate:release-* )
-    echo "New release candidate."
-    OLD_VERSION=$(get_release_version)
-
-    if [[ $OLD_VERSION == *-rc* ]]; then
-      # New release candidate for existing release.
-
-      RC=${OLD_VERSION##*-rc}
-      BRANCH_VERSION=${OLD_VERSION%%-rc*}
-      RC_VERSION=$BRANCH_VERSION-rc$(( RC + 1 ))
-
-      echo "Version: $RC_VERSION"
-    else
-      # New micro release.
-
-      declare -a VERSION_ARR=(${OLD_VERSION//./ })
-      BRANCH_VERSION=${VERSION_ARR[0]}.${VERSION_ARR[1]}.$((VERSION_ARR[2] + 1))
-
-      RC_VERSION=$BRANCH_VERSION-rc1
-      echo "Version: $RC_VERSION"
-
-      echo "========================================================================="
-      echo "Creating new release branch..."
-      echo "========================================================================="
-
-      doit git checkout -b release-$BRANCH_VERSION
-    fi
-
-    echo "========================================================================="
-    echo "Updating version number to $RC_VERSION..."
-    echo "========================================================================="
-
-    update_version $OLD_VERSION $RC_VERSION "release branch"
-
-    cherry_pick "$@"
-
-    build_packages $RC_VERSION
-
-    done_banner $RC_VERSION release-$BRANCH_VERSION no
-    ;;
-
-  # ======================================================================================
-  final:release-* )
-    echo "Final release."
-    OLD_VERSION=$(get_release_version)
-
-    if [[ $OLD_VERSION != *-rc* ]]; then
-      echo "Current version is already a final release.  You need to create a new candidate first." >&2
-      exit 1
-    fi
-
-    if [ $# -gt 1 ]; then
-      echo "Cannot cherry-pick into final release.  Make another candidate." >&2
-      exit 1
-    fi
-
-    RC=${OLD_VERSION##*-rc}
-    NEW_VERSION=${OLD_VERSION%%-rc*}
-
-    echo "Version: $NEW_VERSION"
-
-    echo "========================================================================="
-    echo "Updating version number to $NEW_VERSION..."
-    echo "========================================================================="
-
-    doit sed -i -re "s/capnproto-c[+][+]-[0-9]+[.][0-9]+[.][0-9]+([.][0-9]+)?\>/capnproto-c++-$NEW_VERSION/g" doc/install.md
-    doit sed -i -re "s/capnproto-c[+][+]-win32-[0-9]+[.][0-9]+[.][0-9]+([.][0-9]+)?\>/capnproto-c++-win32-$NEW_VERSION/g" doc/install.md
-    doit sed -i -re "s/capnproto-tools-win32-[0-9]+[.][0-9]+[.][0-9]+([.][0-9]+)?\>/capnproto-tools-win32-$NEW_VERSION/g" doc/install.md
-    update_version $OLD_VERSION $NEW_VERSION "release branch"
-
-    doit git tag v$NEW_VERSION
-
-    build_packages $NEW_VERSION
-
-    done_banner $NEW_VERSION "v$NEW_VERSION release-$NEW_VERSION" yes
-    ;;
-
-  # ======================================================================================
-  security:release-* )
-    echo "Security release."
-    OLD_VERSION=$(get_release_version)
-
-    if [[ $OLD_VERSION == *-rc* ]]; then
-      echo "Security releases don't have candidates." >&2
-      exit 1
-    fi
-
-    declare -a VERSION_ARR=(${OLD_VERSION//./ } 0)
-    NEW_VERSION=${VERSION_ARR[0]}.${VERSION_ARR[1]}.${VERSION_ARR[2]}.$((VERSION_ARR[3] + 1))
-
-    echo "Version: $NEW_VERSION"
-
-    echo "========================================================================="
-    echo "Updating version number to $NEW_VERSION..."
-    echo "========================================================================="
-
-    doit sed -i -re "s/capnproto-c[+][+]-[0-9]+[.][0-9]+[.][0-9]+([.][0-9]+)?\>/capnproto-c++-$NEW_VERSION/g" doc/install.md
-    doit sed -i -re "s/capnproto-c[+][+]-win32-[0-9]+[.][0-9]+[.][0-9]+([.][0-9]+)?\>/capnproto-c++-win32-$NEW_VERSION/g" doc/install.md
-    doit sed -i -re "s/capnproto-tools-win32-[0-9]+[.][0-9]+[.][0-9]+([.][0-9]+)?\>/capnproto-tools-win32-$NEW_VERSION/g" doc/install.md
-    update_version $OLD_VERSION $NEW_VERSION "release branch"
-
-    cherry_pick "$@"
-
-    doit git tag v$NEW_VERSION
-
-    build_packages $NEW_VERSION
-
-    done_banner $NEW_VERSION "v$NEW_VERSION release-$NEW_VERSION" yes
-    ;;
-
-  # ======================================================================================
-  retry:release-* )
-    echo "Retrying release."
-    OLD_VERSION=$(get_release_version)
-    echo "Version: $OLD_VERSION"
-
-    if [[ $OLD_VERSION == *-rc* ]]; then
-      # We can add more cherry-picks when retrying a candidate.
-      cherry_pick "$@"
-    else
-      if [ $# -gt 1 ]; then
-        echo "Cannot cherry-pick into final release.  Make another candidate." >&2
-        exit 1
-      fi
-    fi
-
-    OLD_VERSION=$(get_release_version)
-    build_packages $OLD_VERSION
-
-    if [[ $OLD_VERSION == *-rc* ]]; then
-      BRANCH_VERSION=${OLD_VERSION%%-rc*}
-      done_banner $OLD_VERSION release-$BRANCH_VERSION no
-    else
-      doit git tag v$OLD_VERSION
-      done_banner $OLD_VERSION "v$OLD_VERSION release-$OLD_VERSION" no
-    fi
-    ;;
-
-  # ======================================================================================
-  package:* )
-    echo "Just building a package."
-    build_packages $(get_version '.*')
-    ;;
-
-  # ======================================================================================
-  *:master )
-    echo "Invalid command for mainline branch.  Only command is 'candidate'." >&2
-    exit 1
-    ;;
-
-  *:release-* )
-    echo "Invalid command for release branch.  Commands are 'candidate', 'final', and 'retry'." >&2
-    exit 1
-    ;;
-
-  * )
-    echo "Not a master or release branch." >&2
-    exit 1
-    ;;
+case "${1-}:$#" in
+  set-version:2 ) set_version "$2" ;;
+  check-version:1 ) check_version ;;
+  package:1 | package:2 ) shift; package "$@" ;;
+  pending:1 ) pending ;;
+  check-pr:2 ) check_pr "$2" ;;
+  release-commit:1 | release-commit:2 ) shift; release_commit "$@" ;;
+  bump-dev:1 ) bump_dev ;;
+  * ) usage ;;
 esac

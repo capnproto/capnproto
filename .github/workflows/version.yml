@@ -1,0 +1,43 @@
+# Checks the version on every pull request to master. If the pull request changes
+# RELEASE_VERSION, it requests a release when merged (see RELEASE-PROCESS.md), so this also checks
+# the new value. The release itself, including the packages, is tried out by the dry run in
+# master.yml, which runs on such a pull request.
+
+name: Version
+
+on:
+  pull_request:
+    branches:
+    - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # for the tags and the base commit
+          persist-credentials: false
+      - name: check the version
+        run: |
+          # master always carries an X.Y-dev version; only the release commit that CI makes, which
+          # is not on master, has a release version. A release version here would give builds of
+          # master the soname of a published release.
+          dev=$(./release.sh check-version)
+          if [[ $dev != *-dev ]]; then
+            echo "::error::Expected an X.Y-dev version on master, found $dev."
+            exit 1
+          fi
+          version=$(./release.sh check-pr "$BASE")
+          if [ -n "$version" ]; then
+            echo "::notice::Merging this pull request releases $version."
+          fi
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}

@@ -1,0 +1,36 @@
+---
+// Layout for slide decks. Each <section> in the content is one slide; main.js
+// shows one at a time.
+import Head from '../components/Head.astro';
+
+const { frontmatter } = Astro.props;
+const url = new URL(Astro.url.pathname.replace(/index\.html$/, ''), 'https://capnproto.org');
+---
+<!DOCTYPE html>
+<html>
+  <Head title={frontmatter.title} />
+  <body class="slides">
+    <header>
+      <img src="/images/logo.png">
+      <h1 class="title"></h1>
+    </header>
+
+    <!-- MAIN CONTENT -->
+    <main>
+      <slot />
+    </main>
+
+    <!-- FOOTER  -->
+    <footer>
+      <p class="url">
+        <button class="back">&#9664;</button>
+        <button class="forward">&#9654;</button>
+        {url.href}<span id="slide-num"></span>
+      </p>
+      <h2>Kenton Varda</h2>
+      <p>May 18, 2017</p>
+    </footer>
+
+    <script is:inline type="text/javascript">setupSlides();</script>
+  </body>
+</html>

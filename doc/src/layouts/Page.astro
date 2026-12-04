@@ -1,0 +1,32 @@
+---
+// Layout for every regular page: banner, content, sidebar menu, footer.
+import Head from '../components/Head.astro';
+import Header from '../components/Header.astro';
+import Menu from '../components/Menu.astro';
+import Footer from '../components/Footer.astro';
+
+interface Props {
+  title: string;
+  canonical?: boolean;
+}
+const { title, canonical } = Astro.props;
+const isHome = title === 'Introduction';
+---
+<!DOCTYPE html>
+<html>
+  <Head title={title} canonical={canonical} />
+  <body class="desktop">
+    <Header isHome={isHome} />
+
+    <!-- MAIN CONTENT -->
+    <div id="main_content_wrap" class="outer">
+      <section id="main_content" class="inner">
+        <slot />
+        <div style="clear: both;"></div>
+      </section>
+      <Menu />
+    </div>
+
+    <Footer />
+  </body>
+</html>
