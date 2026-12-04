@@ -27,7 +27,14 @@ jobs:
           persist-credentials: false
       - name: check the version
         run: |
-          ./release.sh check-version
+          # master always carries an X.Y-dev version; only the release commit that CI makes, which
+          # is not on master, has a release version. A release version here would give builds of
+          # master the soname of a published release.
+          dev=$(./release.sh check-version)
+          if [[ $dev != *-dev ]]; then
+            echo "::error::Expected an X.Y-dev version on master, found $dev."
+            exit 1
+          fi
           version=$(./release.sh check-pr "$BASE")
           if [ -n "$version" ]; then
             echo "::notice::Merging this pull request releases $version."

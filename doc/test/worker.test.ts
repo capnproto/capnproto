@@ -10,8 +10,8 @@ function get(path: string, init?: RequestInit) {
   return exports.default.fetch(new Request(ORIGIN + path, { redirect: 'manual', ...init }));
 }
 
-function rangeRequest() {
-  return new Request<unknown, IncomingRequestCfProperties>(ORIGIN + '/' + TARBALL, { headers: { Range: 'bytes=50-60' } });
+function rangeRequest(range = 'bytes=50-60') {
+  return new Request<unknown, IncomingRequestCfProperties>(ORIGIN + '/' + TARBALL, { headers: { Range: range } });
 }
 
 // Response.text() warns about non-text content types.
@@ -121,8 +121,16 @@ describe('release files', () => {
 
   it('does not report an R2 failure as an unsatisfiable Range', async () => {
     const down = () => Promise.reject(new Error('R2 is down'));
-    const stubEnv = { ...env, RELEASES: { get: down, head: down } as unknown as R2Bucket };
-    await expect(worker.fetch(rangeRequest(), stubEnv)).rejects.toThrow('R2 is down');
+    const head = (key: string) => env.RELEASES.head(key);
+    // The whole of R2 fails, or only the read does, for a range that the object can satisfy.
+    for (const [bucket, range] of [
+      [{ get: down, head: down }, 'bytes=50-60'],
+      [{ get: down, head }, 'bytes=0-3'],
+      [{ get: down, head }, 'bytes=19-'],
+    ] as const) {
+      const stubEnv = { ...env, RELEASES: bucket as unknown as R2Bucket };
+      await expect(worker.fetch(rangeRequest(range), stubEnv)).rejects.toThrow('R2 is down');
+    }
   });
 
   it('answers conditional requests', async () => {

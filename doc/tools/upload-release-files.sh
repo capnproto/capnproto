@@ -79,7 +79,7 @@ A published release file must never change, so nothing was uploaded. If tag v<ve
 exist, this object is left over from an earlier attempt to release that uploaded files but never
 tagged, so it was never announced. Either re-run that attempt's failed publish job, which finishes
 the release with its own files, or inspect the object, delete it by hand, and re-run this job:
-  npx wrangler r2 object delete $BUCKET/$name --remote
+  npx wrangler r2 object delete $BUCKET/$name $mode
 EOF
       conflict=1
     fi

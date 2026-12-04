@@ -174,7 +174,7 @@ To build the packages locally, from a checkout:
 
     ./release.sh set-version 1.6.0      # optional; otherwise the -dev version is used
     ./release.sh package                # writes both files to the repo root
-    git checkout c++                    # undo set-version
+    ./release.sh set-version 1.6-dev    # undo set-version: put back the version you started with
 
 `package` needs autoconf, automake, libtool, cmake, a C++ compiler, MinGW-w64 (for the Windows
 executables), `unix2dos` and `zip`. It builds from a temporary copy of the tracked files, so it
@@ -215,7 +215,7 @@ Recommended:
 * **Add an R2 bucket lock rule**, as a second guard against overwriting a published file:
 
       npx wrangler r2 bucket lock add capnproto-releases release-files capnproto- \
-          --retention-indefinite --remote
+          --retention-indefinite
 
   The upload script already refuses to replace a file with different contents, but the lock
   makes the bucket itself refuse. Note that it also stops you from deleting a file left over from

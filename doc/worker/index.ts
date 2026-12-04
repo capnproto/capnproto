@@ -40,11 +40,14 @@ async function serveRelease(request: Request, env: Env, key: string, fallbackTyp
   try {
     object = await env.RELEASES.get(key, { onlyIf: request.headers, range: request.headers });
   } catch (e) {
-    // R2 rejects ranges it cannot satisfy, and multiple ranges. If the object can be read without
-    // the range, that was the problem; if not, head() fails too, and the error is R2's.
-    if (!request.headers.has('Range')) throw e;
+    // R2 rejects ranges it cannot satisfy, and multiple ranges. Anything else is R2's own
+    // failure: head() failing too, or a range that starts inside the object.
+    const range = request.headers.get('Range');
+    if (range === null) throw e;
     const head = await env.RELEASES.head(key);
     if (!head) return notFound(request, env);
+    const start = /^bytes=(\d+)-\d*$/.exec(range.trim());
+    if (start && Number(start[1]) < head.size) throw e;
     return new Response('Range Not Satisfiable', { status: 416, headers: { 'Content-Range': `bytes */${head.size}` } });
   }
   if (!object) return notFound(request, env);
