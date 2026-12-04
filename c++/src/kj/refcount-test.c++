@@ -19,12 +19,22 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+#if _WIN32
+#include "win32-api-version.h"
+#endif
+
 #include "refcount.h"
 #include "thread.h"
 #include <kj/compat/gtest.h>
 
 #include <atomic>
-#include <thread>
+
+#if _WIN32
+#include <windows.h>
+#include "windows-sanity.h"
+#else
+#include <sched.h>
+#endif
 
 namespace kj {
 
@@ -153,7 +163,11 @@ KJ_TEST("atomicAddRef is safe under concurrent reference-count changes") {
 
   auto addRefs = [&]() noexcept {
     while (!start.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+#if _WIN32
+      Sleep(0);
+#else
+      sched_yield();
+#endif
     }
     for (uint i = 0; i < 1000; ++i) {
       auto ref = kj::atomicAddRef(*object);

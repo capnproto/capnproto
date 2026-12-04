@@ -42,7 +42,9 @@ jobs:
         run: |
             ./super-test.sh quick ${{ matrix.configuration.compiler }}
   Linux:
-    runs-on: ubuntu-latest
+    # Pinned because Ubuntu 26.04 doesn't package clang-15. Clang 19 through 21 emit new
+    # deprecation warnings in C++20 mode that break this branch's -Werror build.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
