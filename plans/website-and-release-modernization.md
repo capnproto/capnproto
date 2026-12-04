@@ -563,8 +563,12 @@ Differences between this plan and the code on the branch:
   kramdown's, so no plugin was needed.
 - **The Worker is about 95 lines**, not 40, because of Range, conditional and
   HEAD handling.
-- **The production route is commented out** in `doc/wrangler.jsonc`, so a
-  deploy goes only to workers.dev until cutover.
+- **The production route was commented out** in `doc/wrangler.jsonc` until
+  the release files were migrated; the cutover is the change that enables it
+  and turns workers.dev off.
+- **Cloudflare's cache sits in front of the Worker** (`cache.enabled`), so
+  release files are served from cache as they were by the old server, not
+  read from R2 on every request.
 - **Three old content bugs were fixed** during the port: two broken links and
   a stray backslash in news posts.
 - **`.zip` files are uploaded as `application/zip`.** The old server sends

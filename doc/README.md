@@ -87,8 +87,8 @@ bucket, via `npx wrangler login` or a `CLOUDFLARE_API_TOKEN`. Then build and dep
 
     npm run deploy
 
-Until `capnproto.org` is switched over to the Worker, `wrangler.jsonc` has no route,
-so this deploys only to the Worker's workers.dev URL.
+`wrangler.jsonc` makes the Worker the origin for `capnproto.org`, so this deploys the
+live site. The Worker has no workers.dev URL.
 
 The files of new releases are uploaded to the bucket by the release workflow, with
 `tools/upload-release-files.sh`, which never replaces an existing file with different
@@ -103,7 +103,7 @@ names them, one per line:
     npx wrangler r2 bucket create capnproto-releases
     tools/migrate-release-files.sh upload LIST DIR
     npm run deploy
-    tools/migrate-release-files.sh verify LIST DIR https://capnproto-org.<account>.workers.dev
+    tools/migrate-release-files.sh verify LIST DIR https://capnproto.org
 
 `upload` downloads each file from https://capnproto.org into `DIR`, records its
 SHA-256 in `DIR/SHA256SUMS`, and uploads it to the bucket. `verify` downloads each

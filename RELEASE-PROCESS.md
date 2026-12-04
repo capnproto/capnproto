@@ -194,8 +194,8 @@ Before the first push to `master` with these workflows:
 * **Cloudflare.** The Worker `capnproto-org` and the R2 bucket `capnproto-releases` (see
   `doc/README.md`). Create an API token for the account with permission to deploy Workers
   ("Account / Workers Scripts: Edit"; the "Edit Cloudflare Workers" template is a good start) and
-  to write to R2 ("Account / Workers R2 Storage: Edit"). Once `doc/wrangler.jsonc` routes
-  `capnproto.org` to the Worker, the token also needs to manage Workers routes on that zone.
+  to write to R2 ("Account / Workers R2 Storage: Edit"). `doc/wrangler.jsonc` makes the Worker
+  the origin for `capnproto.org`, so the token also needs to manage Workers routes on that zone.
 
 * **GitHub environment.** In the repository settings, create an environment named `production`,
   restrict its deployment branches to `master`, and give it two secrets: `CLOUDFLARE_API_TOKEN`

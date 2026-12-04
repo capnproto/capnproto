@@ -21,8 +21,12 @@
   "r2_buckets": [
     { "binding": "RELEASES", "bucket_name": "capnproto-releases" }
   ],
-  // Until the cutover, deploys go only to capnproto-org.<account>.workers.dev.
-  // "routes": [
-  //   { "pattern": "capnproto.org", "custom_domain": true }
-  // ]
+  // The Worker is the origin for capnproto.org. A deploy from CI replaces any DNS record that
+  // capnproto.org already has, without asking.
+  "routes": [
+    { "pattern": "capnproto.org", "custom_domain": true }
+  ],
+  // No second copy of the site on workers.dev.
+  "workers_dev": false,
+  "preview_urls": false
 }
