@@ -397,13 +397,13 @@ class QueuedClient final: public ClientHook, public kj::Refcounted {
 
 public:
   QueuedClient(kj::Promise<kj::Own<ClientHook>>&& promiseParam)
-      : promise(promiseParam.fork()),
-        resolveOp(promise.addBranch().then([this](kj::Own<ClientHook>&& inner) {
+      : promise(promiseParam.then([this](kj::Own<ClientHook>&& inner) {
           resolve(kj::mv(inner));
-        }, [this](kj::Exception&& exception) {
-          resolve(newBrokenCap(kj::mv(exception)));
-        }).eagerlyEvaluate(nullptr)),
-        promiseForClientResolution(promise.addBranch().fork()) {}
+          return KJ_ASSERT_NONNULL(redirect)->addRef();
+        }, [this](kj::Exception&& exception) -> kj::Own<ClientHook> {
+          resolve(newBrokenCap(exception.clone()));
+          kj::throwFatalException(kj::mv(exception));
+        }).fork()) {}
 
   Request<AnyPointer, AnyPointer> newCall(
       uint64_t interfaceId, uint16_t methodId, kj::Maybe<MessageSize> sizeHint,
@@ -434,19 +434,21 @@ public:
     if (hints.noPromisePipelining) {
       // Optimize for no pipelining.
       return VoidPromiseAndPipeline {
-        promise.then([](CallResult&& result) { return kj::mv(kj::get<0>(result)); }),
+        promise.then([](CallResult&& result) { return kj::mv(result.completion); }),
         getDisabledPipeline()
       };
     } else if (hints.onlyPromisePipeline) {
       auto pipelinePromise = promise.then([](CallResult&& result) {
-        return kj::mv(kj::get<1>(result));
+        return kj::mv(result.pipeline);
       });
       return VoidPromiseAndPipeline {
         kj::NEVER_DONE,
         kj::refcounted<QueuedPipeline>(kj::mv(pipelinePromise))
       };
     } else {
-      auto split = promise.split();
+      auto split = promise.then([](CallResult&& result) {
+        return kj::tuple(kj::mv(result.completion), kj::mv(result.pipeline));
+      }).split();
 
       kj::Promise<void> completionPromise = kj::mv(kj::get<0>(split));
       kj::Promise<kj::Own<PipelineHook>> pipelinePromise = kj::mv(kj::get<1>(split));
@@ -467,7 +469,7 @@ public:
   }
 
   kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
-    return promiseForClientResolution.addBranch();
+    return promise.addBranch();
   }
 
   kj::Own<ClientHook> addRef() override {
@@ -493,7 +495,13 @@ public:
 
 private:
   typedef kj::ForkedPromise<kj::Own<ClientHook>> ClientHookPromiseFork;
-  typedef kj::Tuple<kj::Promise<void>, kj::Own<PipelineHook>> CallResult;
+
+  struct CallResult {
+    // What a queued call produces once resolve() forwards it.
+
+    kj::Promise<void> completion;
+    kj::Own<PipelineHook> pipeline;
+  };
 
   class QueuedCall {
     // Adapter for a call that waits in `queue` until resolve() forwards it.
@@ -515,12 +523,10 @@ private:
 
     void forward(ClientHook& target) {
       // The caller has already removed this call from the queue.
-      KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() {
+      fulfiller.rejectIfThrows([&]() {
         auto vpap = target.call(interfaceId, methodId, kj::mv(context), hints);
-        fulfiller.fulfill(kj::tuple(kj::mv(vpap.promise), kj::mv(vpap.pipeline)));
-      })) {
-        fulfiller.reject(kj::mv(exception));
-      }
+        fulfiller.fulfill({ kj::mv(vpap.promise), kj::mv(vpap.pipeline) });
+      });
     }
 
     kj::ListLink<QueuedCall> link;
@@ -560,23 +566,15 @@ private:
   // reference to this client, so the queue is empty whenever the client is destroyed.
 
   ClientHookPromiseFork promise;
-  // Promise that resolves when we have a new ClientHook to forward to.
+  // Resolves to the ClientHook we forward to, after calling resolve(). A fork is evaluated eagerly,
+  // so resolve() runs as soon as the original promise resolves, and the fork runs it before it
+  // releases any branch.
   //
-  // This fork shall only have two branches:  `resolveOp` and `promiseForClientResolution`, in that
-  // order.
-
-  kj::Promise<void> resolveOp;
-  // Calls resolve() when the promise resolves. This must happen *before* any 'whenMoreResolved()'
-  // promises resolve, because we want to make sure previously-queued calls are delivered before
-  // any new calls made in response to the resolution.
-
-  ClientHookPromiseFork promiseForClientResolution;
-  // whenMoreResolved() returns forks of this promise.  These must resolve *after* queued calls
-  // have been initiated (so that any calls made in the whenMoreResolved() handler are correctly
-  // delivered after calls made earlier), but *before* any queued calls return (because it might
-  // confuse the application if a queued call returns before the capability on which it was made
-  // resolves).  Luckily, we know that queued calls will involve, at the very least, an
-  // eventLoop.evalLater.
+  // whenMoreResolved() returns branches of this fork. They resolve *after* queued calls have been
+  // initiated (so that any calls made in the whenMoreResolved() handler are correctly delivered
+  // after calls made earlier), but *before* any queued calls return (because it might confuse the
+  // application if a queued call returns before the capability on which it was made resolves).
+  // Luckily, we know that queued calls will involve, at the very least, an eventLoop.evalLater.
 };
 
 kj::Own<ClientHook> QueuedPipeline::getPipelinedCap(kj::Array<PipelineOp>&& ops) {

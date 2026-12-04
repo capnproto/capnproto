@@ -1203,6 +1203,36 @@ KJ_TEST("promise client keeps queued calls ahead of calls made on its resolution
   KJ_EXPECT(laterCall.wait(waitScope).getN() == 3);
 }
 
+KJ_TEST("promise client forwards a queued call after the caller drops the client") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto paf = kj::newPromiseAndFulfiller<test::TestCallOrder::Client>();
+  auto call = [&]() {
+    test::TestCallOrder::Client client = kj::mv(paf.promise);
+    return client.getCallSequenceRequest().send();
+  }();
+
+  paf.fulfiller->fulfill(kj::heap<TestCallOrderImpl>());
+  KJ_EXPECT(call.wait(waitScope).getN() == 0);
+}
+
+KJ_TEST("promise client doesn't forward a queued call whose promise was dropped") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto paf = kj::newPromiseAndFulfiller<test::TestCallOrder::Client>();
+  test::TestCallOrder::Client client = kj::mv(paf.promise);
+
+  {
+    auto droppedCall = client.getCallSequenceRequest().send();
+  }
+  auto keptCall = client.getCallSequenceRequest().send();
+
+  paf.fulfiller->fulfill(kj::heap<TestCallOrderImpl>());
+  KJ_EXPECT(keptCall.wait(waitScope).getN() == 0);
+}
+
 KJ_TEST("Promise<RemotePromise<T>> automatically reduces to RemotePromise<T>") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
