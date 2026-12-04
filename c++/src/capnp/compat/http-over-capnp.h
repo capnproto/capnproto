@@ -82,12 +82,18 @@ public:
   kj::HttpHeaders capnpToKj(capnp::List<capnp::HttpHeader>::Reader capnpHeaders) const;
   // Returned headers may alias into `capnpHeaders`.
 
-  static kj::Maybe<capnp::WebSocket::Client> tryGetDownSocket(kj::WebSocket& webSocket);
-  // If `webSocket` was returned by `acceptWebSocket()` on the response of a request that arrived
-  // through `kjToCapnp()`, or by `newServerWebSocket()`, returns the capability it sends messages
-  // to: the `downSocket` that the client returned from `startWebSocket()`. Returns kj::none for
-  // any other WebSocket, including one wrapped by another implementation, and once the WebSocket
-  // has been disconnected.
+  static kj::Maybe<capnp::WebSocket::Client> tryGetOutgoingCapnpClient(kj::WebSocket& webSocket);
+  // If `webSocket` sends its messages as calls on a capnp `WebSocket`, returns that capability.
+  // A WebSocket returned by `acceptWebSocket()` on the response of a request that arrived through
+  // `kjToCapnp()` does: its outgoing capability is the `downSocket` that the client returned from
+  // `startWebSocket()`. So does one returned by `newServerWebSocket()`. Returns kj::none for any
+  // other WebSocket, including one wrapped by another implementation, and once the WebSocket has
+  // been disconnected.
+  //
+  // This covers the outgoing direction only. `webSocket` still receives the messages the peer
+  // sends to the capability `webSocket` handed it, so continuing the WebSocket elsewhere with
+  // `newServerWebSocket()` needs the peer's cooperation: it must switch its sends to the new
+  // `upSocket`, and the two ends must agree on which messages the old end already handled.
 
   struct ServerWebSocket {
     kj::Own<kj::WebSocket> webSocket;
@@ -100,7 +106,8 @@ public:
   static ServerWebSocket newServerWebSocket(capnp::WebSocket::Client downSocket);
   // Creates the server end of a WebSocket carried over capnp, as `acceptWebSocket()` does for a
   // response, but without a request: for example, to continue a WebSocket on a new server whose
-  // client already hosts `downSocket`. Hand `upSocket` to the client to complete it.
+  // client already hosts `downSocket`. Hand `upSocket` to the client to complete it. See
+  // `tryGetOutgoingCapnpClient()` for what moving an existing WebSocket requires of the client.
 
 private:
   ByteStreamFactory& streamFactory;

@@ -840,15 +840,15 @@ KJ_TEST("HTTP-over-Cap'n Proto WebSocket server end can continue elsewhere") {
   auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
   auto serverWs = wsPaf.promise.wait(waitScope);
 
-  // A WebSocket that is not carried over capnp has no downSocket.
+  // A WebSocket that is not carried over capnp has no outgoing capnp client.
   auto plainPipe = kj::newWebSocketPipe();
-  KJ_EXPECT(HttpOverCapnpFactory::tryGetDownSocket(*plainPipe.ends[0]) == kj::none);
+  KJ_EXPECT(HttpOverCapnpFactory::tryGetOutgoingCapnpClient(*plainPipe.ends[0]) == kj::none);
 
   // The accepted server end exposes the client's downSocket, and a new server end built on it
   // reaches the same client.
-  auto downSocket = KJ_ASSERT_NONNULL(HttpOverCapnpFactory::tryGetDownSocket(*serverWs));
+  auto downSocket = KJ_ASSERT_NONNULL(HttpOverCapnpFactory::tryGetOutgoingCapnpClient(*serverWs));
   auto moved = HttpOverCapnpFactory::newServerWebSocket(kj::mv(downSocket));
-  KJ_EXPECT(HttpOverCapnpFactory::tryGetDownSocket(*moved.webSocket) != kj::none);
+  KJ_EXPECT(HttpOverCapnpFactory::tryGetOutgoingCapnpClient(*moved.webSocket) != kj::none);
 
   {
     auto send = moved.webSocket->send("from the new server"_kj);

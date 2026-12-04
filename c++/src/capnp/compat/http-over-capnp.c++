@@ -1103,7 +1103,7 @@ capnp::HttpService::Client HttpOverCapnpFactory::kjToCapnp(kj::Own<kj::HttpServi
   return kj::heap<CapnpToKjHttpServiceAdapter>(*this, kj::mv(service));
 }
 
-kj::Maybe<capnp::WebSocket::Client> HttpOverCapnpFactory::tryGetDownSocket(
+kj::Maybe<capnp::WebSocket::Client> HttpOverCapnpFactory::tryGetOutgoingCapnpClient(
     kj::WebSocket& webSocket) {
   KJ_IF_SOME(adapter, kj::dynamicDowncastIfAvailable<KjToCapnpWebSocketAdapter>(webSocket)) {
     return adapter.getOut();
