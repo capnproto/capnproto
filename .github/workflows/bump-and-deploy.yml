@@ -36,6 +36,8 @@ jobs:
       - name: bump the -dev version
         if: ${{ !inputs.dry-run }}
         run: |
+          # 41898282 is the user ID of github-actions[bot]. With this address, GitHub attributes the
+          # commit to that account.
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           .github/scripts/push-dev-bump.sh origin master
