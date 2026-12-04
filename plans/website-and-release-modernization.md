@@ -561,8 +561,8 @@ Differences between this plan and the code on the branch:
   confirm on a real deployment.
 - **Heading IDs** from Astro's default Markdown engine already match
   kramdown's, so no plugin was needed.
-- **The Worker is about 95 lines**, not 40, because of Range, conditional and
-  HEAD handling.
+- **The Worker is about 80 lines**, not 40, because of conditional and HEAD
+  handling. It does not handle `Range`: the cache in front of it does.
 - **The production route was commented out** in `doc/wrangler.jsonc` until
   the release files were migrated; the cutover is the change that enables it
   and turns workers.dev off.

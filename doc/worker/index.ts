@@ -36,20 +36,9 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 async function serveRelease(request: Request, env: Env, key: string, fallbackType: string) {
-  let object: R2Object | null;
-  try {
-    object = await env.RELEASES.get(key, { onlyIf: request.headers, range: request.headers });
-  } catch (e) {
-    // R2 rejects ranges it cannot satisfy, and multiple ranges. Anything else is R2's own
-    // failure: head() failing too, or a range that starts inside the object.
-    const range = request.headers.get('Range');
-    if (range === null) throw e;
-    const head = await env.RELEASES.head(key);
-    if (!head) return notFound(request, env);
-    const start = /^bytes=(\d+)-\d*$/.exec(range.trim());
-    if (start && Number(start[1]) < head.size) throw e;
-    return new Response('Range Not Satisfiable', { status: 416, headers: { 'Content-Range': `bytes */${head.size}` } });
-  }
+  // Ranges are not handled here. The cache in front of the Worker (see wrangler.jsonc) asks for
+  // the whole file, without the Range header, and answers Range requests from its copy.
+  const object = await env.RELEASES.get(key, { onlyIf: request.headers });
   if (!object) return notFound(request, env);
 
   const headers = new Headers();
@@ -57,7 +46,6 @@ async function serveRelease(request: Request, env: Env, key: string, fallbackTyp
   if (!headers.has('Content-Type')) headers.set('Content-Type', fallbackType);
   headers.set('ETag', object.httpEtag);
   headers.set('Last-Modified', object.uploaded.toUTCString());
-  headers.set('Accept-Ranges', 'bytes');
   headers.set('Cache-Control', 'public, max-age=31536000, immutable');
 
   if (!('body' in object)) {
@@ -67,27 +55,12 @@ async function serveRelease(request: Request, env: Env, key: string, fallbackTyp
   }
 
   const { body, size } = object as R2ObjectBody;
-  let status = 200;
-  let length = size;
-  if (request.headers.has('Range') && object.range) {
-    // object.range echoes the request, which may run past the end of the file.
-    const r = object.range as { offset?: number; length?: number; suffix?: number };
-    const offset = r.suffix !== undefined ? Math.max(size - r.suffix, 0) : (r.offset ?? 0);
-    length = Math.min(r.length ?? Infinity, size - offset);
-    if (length <= 0) {
-      await body.cancel();
-      return new Response('Range Not Satisfiable', { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
-    }
-    status = 206;
-    headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${size}`);
-  }
-  headers.set('Content-Length', String(length));
-
+  headers.set('Content-Length', String(size));
   if (request.method === 'HEAD') {
     await body.cancel();
-    return new Response(null, { status, headers });
+    return new Response(null, { headers });
   }
-  return new Response(body, { status, headers });
+  return new Response(body, { headers });
 }
 
 async function notFound(request: Request, env: Env) {
