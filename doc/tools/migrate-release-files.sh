@@ -3,6 +3,11 @@
 # One-time migration of the release files (capnproto-*.tar.gz, *.zip) from the
 # old web server to the R2 bucket that the capnproto-org Worker serves them from.
 #
+# The migration was done in December 2026, before capnproto.org was switched to
+# the Worker. This script is kept as a record. To run `upload` again, --origin
+# must name the old server: capnproto.org is now the Worker, which serves these
+# files from the bucket itself.
+#
 #   tools/migrate-release-files.sh upload [--local] [--origin URL] LIST DIR
 #     Downloads each file named in LIST (one per line) from the origin (default
 #     https://capnproto.org) into DIR, records its SHA-256 in DIR/SHA256SUMS,
@@ -11,16 +16,16 @@
 #     used by `wrangler dev` (in doc/.wrangler/state).
 #
 #   tools/migrate-release-files.sh verify LIST DIR BASE_URL
-#     Downloads each file again from BASE_URL (e.g. the Worker's workers.dev
-#     URL, or http://localhost:8787 for `wrangler dev`) and fails if any
-#     SHA-256 differs from DIR/SHA256SUMS.
+#     Downloads each file again from BASE_URL (e.g. https://capnproto.org, or
+#     http://localhost:8787 for `wrangler dev`) and fails if any SHA-256
+#     differs from DIR/SHA256SUMS.
 
 set -euo pipefail
 
 BUCKET=capnproto-releases
 DOC_DIR=$(cd "$(dirname "$0")/.." && pwd)
 
-usage() { sed -n '3,16p' "$0" | sed 's/^# \?//' >&2; exit 1; }
+usage() { sed -n '3,21p' "$0" | sed 's/^# \?//' >&2; exit 1; }
 
 # Reads the non-blank lines of LIST into the array NAMES.
 read_list() {

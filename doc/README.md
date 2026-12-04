@@ -94,23 +94,21 @@ The files of new releases are uploaded to the bucket by the release workflow, wi
 `tools/upload-release-files.sh`, which never replaces an existing file with different
 contents. See `RELEASE-PROCESS.md` at the root of the repository.
 
-### Migrating the release files
+### The migration of the release files
 
-The release files used to live in the root of the old web server.
-`tools/migrate-release-files.sh` copies them to R2, once. Given a file `LIST` that
-names them, one per line:
+The release files used to live in the root of the old web server. They were copied to
+R2 once, in December 2026, with `tools/migrate-release-files.sh`, before `capnproto.org`
+was switched to the Worker. The script is kept as a record of how that was done; it
+does not need to be run again.
 
-    npx wrangler r2 bucket create capnproto-releases
-    tools/migrate-release-files.sh upload LIST DIR
-    npm run deploy
+Given a file `LIST` that names the files, one per line, `upload LIST DIR` downloaded
+each one from the old server into `DIR`, recorded its SHA-256 in `DIR/SHA256SUMS`, and
+uploaded it to the bucket. `verify LIST DIR BASE_URL` downloads each file again from
+`BASE_URL` and fails if any differs, so it can still be used to check what the Worker
+serves:
+
     tools/migrate-release-files.sh verify LIST DIR https://capnproto.org
 
-`upload` downloads each file from https://capnproto.org into `DIR`, records its
-SHA-256 in `DIR/SHA256SUMS`, and uploads it to the bucket. `verify` downloads each
-file again through the Worker and fails if any differs.
-
-To try this without an account, run `npm run preview:worker` in one terminal and,
-in another, give `upload` the `--local` flag and `verify` the local URL:
-
-    tools/migrate-release-files.sh upload --local LIST DIR
-    tools/migrate-release-files.sh verify LIST DIR http://localhost:8787
+`upload` takes its files from `https://capnproto.org` unless `--origin` says otherwise.
+That is now the Worker, so running it again would need `--origin` to name the old
+server.
