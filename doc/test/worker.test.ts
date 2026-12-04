@@ -49,7 +49,6 @@ describe('release files', () => {
   it('returns 404 for a missing release file', async () => {
     const res = await get('/capnproto-c++-9.9.9.tar.gz');
     expect(res.status).toBe(404);
-    expect(res.headers.get('Cache-Control')).toBe('no-store');
     expect(await text(res)).toContain('Test 404 page');
   });
 
@@ -72,33 +71,37 @@ describe('release files', () => {
     expect(await text(res)).toBe('');
   });
 
-  // The cache in front of the Worker answers Range requests; the Worker returns the whole file.
-  it('ignores a Range', async () => {
-    const res = await get('/' + TARBALL, { headers: { Range: 'bytes=5-9' } });
+  // The cache may serve what the Worker returns to anyone, so the answer must not depend on
+  // the request's headers. The cache answers Range requests itself.
+  it.each([
+    ['Range', 'bytes=5-9'],
+    ['If-Match', '"other"'],
+    ['If-None-Match', '*'],
+    ['If-Modified-Since', 'Fri, 01 Jan 2100 00:00:00 GMT'],
+  ])('ignores %s', async (name, value) => {
+    const res = await get('/' + TARBALL, { headers: { [name]: value } });
     expect(res.status).toBe(200);
     expect(await text(res)).toBe(CONTENT);
   });
 
-  it('answers conditional requests', async () => {
-    const first = await get('/' + TARBALL);
-    await first.arrayBuffer();
-    const etag = first.headers.get('ETag')!;
-    const lastModified = first.headers.get('Last-Modified')!;
+  it('serves the same file whatever the query string or encoding', async () => {
+    for (const path of ['/' + TARBALL + '?x=1', '/capnproto-c%2B%2B-1.5.0.tar.gz?y']) {
+      const res = await get(path);
+      expect(res.status, path).toBe(200);
+      expect(await text(res), path).toBe(CONTENT);
+    }
+  });
 
-    const byEtag = await get('/' + TARBALL, { headers: { 'If-None-Match': etag } });
-    expect(byEtag.status).toBe(304);
-    expect(byEtag.headers.get('ETag')).toBe(etag);
-    expect(await text(byEtag)).toBe('');
+  // What the cached entrypoint returns decides what the cache keeps.
+  it('lets the cache keep files, but not a 404', async () => {
+    const found = await exports.ReleaseFiles.fetch(new Request(ORIGIN + '/' + TARBALL));
+    expect(found.status).toBe(200);
+    expect(found.headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable');
+    await found.arrayBuffer();
 
-    const byDate = await get('/' + TARBALL, { headers: { 'If-Modified-Since': lastModified } });
-    expect(byDate.status).toBe(304);
-
-    const changed = await get('/' + TARBALL, { headers: { 'If-None-Match': '"other"' } });
-    expect(changed.status).toBe(200);
-    expect(await text(changed)).toBe(CONTENT);
-
-    const failed = await get('/' + TARBALL, { headers: { 'If-Match': '"other"' } });
-    expect(failed.status).toBe(412);
+    const missing = await exports.ReleaseFiles.fetch(new Request(ORIGIN + '/capnproto-c++-9.9.9.tar.gz'));
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get('Cache-Control')).toBe('no-store');
   });
 });
 
