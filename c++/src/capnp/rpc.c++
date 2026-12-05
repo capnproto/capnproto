@@ -2825,24 +2825,35 @@ private:
 
     void fulfill(kj::Promise<kj::Own<RpcResponse>>&& promise) {
       // Pipelined caps must get notified of resolution before the app does to maintain ordering.
+      kj::Maybe<kj::Own<PipelineHook>> newPipeline;
       if (waitingPipeline != kj::none || !waitingPromises.empty()) {
         auto fork = promise.fork();
-        auto newPipeline = newLocalPromisePipeline(fork.addBranch()
+        newPipeline = newLocalPromisePipeline(fork.addBranch()
             .then([](kj::Own<RpcResponse> response) {
           AnyPointer::Reader results = response->getResults();
           return newLocalPipeline(kj::mv(response), results);
         }));
         promise = fork.addBranch();
+      }
+      fulfill(kj::mv(promise), kj::mv(newPipeline));
+    }
 
-        callAfterTpaEmbargo([this, newPipeline = kj::mv(newPipeline)]() mutable {
-          for (auto& w: waitingPromises) {
-            w.resolveQuestion(*newPipeline);
-          }
+    void fulfill(kj::Promise<kj::Own<RpcResponse>>&& promise,
+                 kj::Maybe<kj::Own<PipelineHook>> newPipeline) {
+      // Like `fulfill(promise)`, but pipelined caps resolve through `newPipeline`, which must
+      // eventually lead to the same results.
+      KJ_IF_SOME(np, newPipeline) {
+        if (waitingPipeline != kj::none || !waitingPromises.empty()) {
+          callAfterTpaEmbargo([this, pipeline = kj::mv(np)]() mutable {
+            for (auto& w: waitingPromises) {
+              w.resolveQuestion(*pipeline);
+            }
 
-          KJ_IF_SOME(w, waitingPipeline) {
-            w.forward({}, kj::mv(newPipeline));
-          }
-        });
+            KJ_IF_SOME(w, waitingPipeline) {
+              w.forward({}, kj::mv(pipeline));
+            }
+          });
+        }
       }
 
       KJ_IF_SOME(f, fulfiller) {
@@ -3767,6 +3778,59 @@ private:
     kj::Own<PipelineHook> inner;
 
     kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>> clientMap;
+  };
+
+  class TakenAnswerPipeline final: public PipelineHook, public kj::Refcounted {
+    // The pipeline of one of our own answers, for a call the peer made with
+    // `sendResultsTo.yourself` and then handed back to one of our questions with
+    // `Return.takeFromOtherQuestion`. Calls we pipelined on that question went to the peer, which
+    // forwarded them back to us through this answer's pipeline, so the question's pipelined
+    // capabilities resolve through it too: this is what the peer would have meant by
+    // `receiverAnswer`. (Waiting for the answer's results instead would deadlock if the answer
+    // waits for a pipelined call, and they could resolve to a different place than where the
+    // forwarded calls went.)
+    //
+    // As with `receiverAnswer`, if a pipelined capability is hosted by the peer, new calls sent
+    // straight to it could overtake the ones being forwarded, so it's wrapped so that the promise
+    // resolving to it applies an embargo.
+    //
+    // The answer's call keeps running while anything pipelined on the question is held, as it
+    // would if the call were on the peer's side: everything this hands out keeps it alive. Once
+    // the call is done, what this hands out holds nothing of it, so that a capability from it
+    // doesn't keep the call's context, its response, or the connection.
+  public:
+    TakenAnswerPipeline(RpcConnectionState& connectionState, kj::Own<PipelineHook> inner,
+                        kj::Promise<kj::Own<RpcResponse>> results)
+        : connectionState(kj::addRef(connectionState)),
+          inner(kj::mv(inner)),
+          call(kj::refcounted<RunningCall>(kj::mv(results))) {}
+
+    kj::Own<PipelineHook> addRef() override {
+      return kj::addRef(*this);
+    }
+
+    kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+      kj::Own<ClientHook> cap = inner->getPipelinedCap(ops);
+      KJ_IF_SOME(rpcClient, connectionState->unwrapIfSameConnection(*cap)) {
+        cap = kj::refcounted<RequireEmbargoWrapper>(*connectionState, kj::addRef(rpcClient));
+      }
+      return cap.attach(kj::addRef(*call));
+    }
+
+  private:
+    struct RunningCall final: public kj::Refcounted {
+      explicit RunningCall(kj::Promise<kj::Own<RpcResponse>> results)
+          : running(results.ignoreResult().eagerlyEvaluate([](kj::Exception&&) {
+              // Whoever waits for the results sees this.
+            })) {}
+
+      kj::Promise<void> running;
+      // Drops the results, and the call, once they arrive.
+    };
+
+    kj::Own<RpcConnectionState> connectionState;
+    kj::Own<PipelineHook> inner;
+    kj::Own<RunningCall> call;
   };
 
   class PostReturnRpcPipeline final: public PipelineHook, public kj::Refcounted {
@@ -5244,7 +5308,15 @@ private:
           case rpc::Return::TAKE_FROM_OTHER_QUESTION:
             KJ_IF_SOME(answer, answers.find(ret.getTakeFromOtherQuestion())) {
               KJ_IF_SOME(response, answer.task.tryGet<Answer::RedirectedToSelf>()) {
-                questionRef.fulfill(kj::mv(response));
+                KJ_IF_SOME(pipeline, answer.pipeline) {
+                  // Calls pipelined on our question went to the peer, which forwarded them back
+                  // to us through this answer's pipeline, so resolve them through it too.
+                  auto forked = kj::mv(response).fork();
+                  questionRef.fulfill(forked.addBranch(), kj::refcounted<TakenAnswerPipeline>(
+                      *this, pipeline->addRef(), forked.addBranch()));
+                } else {
+                  questionRef.fulfill(kj::mv(response));
+                }
                 answer.task = Answer::Finished();
 
                 KJ_IF_SOME(context, answer.callContext) {
