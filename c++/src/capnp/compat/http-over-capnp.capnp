@@ -30,14 +30,19 @@ $Cxx.allowCancellation;
 
 interface HttpService {
   request @1 (request :HttpRequest, context :ClientRequestContext)
-          -> (requestBody :ByteStream);
+          -> (requestBody :ByteStream, response :HttpResponse);
   # Perform an HTTP request.
   #
   # The client sends the request method/url/headers. The server responds with a `ByteStream` where
   # the client can make calls to stream up the request body. `requestBody` will be null in the case
   # that request.bodySize.fixed == 0.
   #
-  # The server will send a response by invoking a method on `callback`.
+  # The server will send a response by invoking a method on `context`.
+  #
+  # Alternatively, if `response` is non-null in the results, it is the whole response, and the
+  # server made no call to `context`. The body is `inlineBody`, or empty if that is null. A server
+  # only does this if the request's `maxResponseForm` is at least `responseFormReturned`: a client
+  # that does not look for a response in the results finishes the request without one.
   #
   # `request()` does not return until the server is completely done processing the request,
   # including sending the response. The client therefore must use promise pipelining to send the
@@ -156,6 +161,26 @@ struct HttpRequest {
 
   methodName @5 :Text;
   # The method's name, if `method` is `other`. Null otherwise.
+
+  maxResponseForm @6 :UInt8;
+  # The highest form of response that the client reads: one of the `responseForm` constants
+  # below. Each form includes the ones before it, and the server uses none above this one. A
+  # client that does not set the field, as one that predates it, gets `responseFormStreamed`.
+  #
+  # An intermediary that passes a request on with the value it received has to relay the response
+  # in whichever of those forms it arrives.
+
+  const responseFormStreamed :UInt8 = 0;
+  # `startResponse()` carries the status and headers, and returns the stream that the server
+  # writes the body to.
+
+  const responseFormInlineBody :UInt8 = 1;
+  # `startResponse()` may also carry the body, in `HttpResponse.inlineBody`, and then returns no
+  # stream.
+
+  const responseFormReturned :UInt8 = 2;
+  # The results of `request()` may also carry the whole response, in which case the server makes
+  # no call to `context`.
 }
 
 struct HttpResponse {
@@ -168,6 +193,15 @@ struct HttpResponse {
     unknown @3 :Void;   # e.g. due to transfer-encoding: chunked
     fixed @4 :UInt64;   # e.g. due to content-length
   }
+
+  inlineBody @5 :Data;
+  # If non-null, the response body. `bodySize` is `fixed`; if `inlineBody` is shorter than that,
+  # the body ended early, as if the stream had been dropped at that point.
+  #
+  # Sent in `startResponse()`, which then returns no `body` stream, and in the results of
+  # `request()`. Only sent if the request's `maxResponseForm` is at least
+  # `responseFormInlineBody`: a client that does not know this field returns a stream from
+  # `startResponse()`, which is then dropped unused, and sees the body end before its first byte.
 }
 
 enum HttpMethod {
