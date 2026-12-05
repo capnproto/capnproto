@@ -213,14 +213,31 @@ static bool rmrf(int fd, StringPtr path) {
       KJ_FAIL_SYSCALL("lstat(path)", error, path);
   }
 
+  // Another thread or process may remove the entry after the fstatat() above. Report that the same
+  // way as an entry that was never there.
   if (S_ISDIR(stats.st_mode)) {
     int subdirFd;
-    KJ_SYSCALL(subdirFd = openat(
-        fd, path.cStr(), O_RDONLY | MAYBE_O_DIRECTORY | MAYBE_O_CLOEXEC | O_NOFOLLOW));
+    KJ_SYSCALL_HANDLE_ERRORS(subdirFd = openat(
+        fd, path.cStr(), O_RDONLY | MAYBE_O_DIRECTORY | MAYBE_O_CLOEXEC | O_NOFOLLOW)) {
+      case ENOENT:
+        return false;
+      default:
+        KJ_FAIL_SYSCALL("openat(fd, path)", error, path);
+    }
     rmrfChildrenAndClose(subdirFd);
-    KJ_SYSCALL(unlinkat(fd, path.cStr(), AT_REMOVEDIR));
+    KJ_SYSCALL_HANDLE_ERRORS(unlinkat(fd, path.cStr(), AT_REMOVEDIR)) {
+      case ENOENT:
+        return false;
+      default:
+        KJ_FAIL_SYSCALL("unlinkat(fd, path, AT_REMOVEDIR)", error, path);
+    }
   } else {
-    KJ_SYSCALL(unlinkat(fd, path.cStr(), 0));
+    KJ_SYSCALL_HANDLE_ERRORS(unlinkat(fd, path.cStr(), 0)) {
+      case ENOENT:
+        return false;
+      default:
+        KJ_FAIL_SYSCALL("unlinkat(fd, path)", error, path);
+    }
   }
 
   return true;

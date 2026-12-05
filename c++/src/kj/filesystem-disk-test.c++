@@ -31,6 +31,8 @@
 #include "encoding.h"
 #include <stdlib.h>
 #include <string>
+#include <atomic>
+#include "thread.h"
 #if _WIN32
 #include <windows.h>
 #include "windows-sanity.h"
@@ -597,6 +599,25 @@ KJ_TEST("DiskDirectory") {
   KJ_EXPECT(!dir->exists(Path({"corge", "grault"})));
   KJ_EXPECT(!dir->tryRemove(Path("corge")));
 }
+
+#if !_WIN32
+KJ_TEST("DiskDirectory tryRemove() races a concurrent remover") {
+  // tryRemove() returns false rather than throwing when another thread or process removes the
+  // file between its stat and its unlink. Without that, this fails within a few thousand
+  // iterations.
+  TempDir tempDir;
+  auto dir = tempDir.get();
+  std::atomic<bool> stop{false};
+  kj::Thread remover([&]() {
+    while (!stop.load()) dir->tryRemove(Path("foo"));
+  });
+  KJ_DEFER(stop.store(true));
+  for (int i = 0; i < 20000; i++) {
+    dir->openFile(Path("foo"), WriteMode::CREATE | WriteMode::MODIFY);
+    dir->tryRemove(Path("foo"));
+  }
+}
+#endif
 
 #if !_WIN32  // Creating symlinks on Win32 requires admin privileges prior to Windows 10.
 KJ_TEST("DiskDirectory symlinks") {
