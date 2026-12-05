@@ -401,6 +401,52 @@ KJ_TEST("revoke membrane") {
       thing.passThroughRequest().send().wait(env.waitScope));
 }
 
+class DestructionTrackingThing final: public Thing::Server {
+public:
+  DestructionTrackingThing(bool& destroyed): destroyed(destroyed) {}
+  ~DestructionTrackingThing() noexcept(false) { destroyed = true; }
+
+private:
+  bool& destroyed;
+};
+
+class DestructionTrackingMembraneImpl final: public test::TestMembrane::Server {
+public:
+  DestructionTrackingMembraneImpl(bool& destroyed): destroyed(destroyed) {}
+
+protected:
+  kj::Promise<void> makeThing(MakeThingContext context) override {
+    context.getResults().setThing(kj::heap<DestructionTrackingThing>(destroyed));
+    return kj::READY_NOW;
+  }
+
+private:
+  bool& destroyed;
+};
+
+KJ_TEST("revoking a membrane releases what its pipelines hold") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  bool destroyed = false;
+
+  test::TestMembrane::Client membraned = membrane(
+      kj::heap<DestructionTrackingMembraneImpl>(destroyed),
+      kj::refcounted<MembranePolicyImpl>(kj::mv(paf.promise)));
+
+  // Keep only the call's pipeline, which holds its results inside the membrane.
+  auto promise = membraned.makeThingRequest().send();
+  promise.wait(waitScope);
+  KJ_EXPECT(!destroyed);
+
+  paf.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "foobar"));
+  waitScope.poll();
+  KJ_EXPECT(destroyed);
+
+  KJ_EXPECT_THROW_MESSAGE("foobar",
+      promise.getThing().passThroughRequest().send().wait(waitScope));
+}
+
 }  // namespace
 }  // namespace _
 }  // namespace capnp
