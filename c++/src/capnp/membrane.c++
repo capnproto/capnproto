@@ -122,8 +122,14 @@ private:
 class MembranePipelineHook final: public PipelineHook, public kj::Refcounted {
 public:
   MembranePipelineHook(
-      kj::Own<PipelineHook>&& inner, kj::Own<MembranePolicy>&& policy, bool reverse)
-      : inner(kj::mv(inner)), policy(kj::mv(policy)), reverse(reverse) {}
+      kj::Own<PipelineHook>&& inner, kj::Own<MembranePolicy>&& policyParam, bool reverse)
+      : inner(kj::mv(inner)), policy(kj::mv(policyParam)), reverse(reverse) {
+    KJ_IF_SOME(r, policy->onRevoked()) {
+      revocationTask = r.eagerlyEvaluate([this](kj::Exception&& exception) {
+        this->inner = newBrokenPipeline(kj::mv(exception));
+      });
+    }
+  }
 
   kj::Own<PipelineHook> addRef() override {
     return kj::addRef(*this);
@@ -141,6 +147,7 @@ private:
   kj::Own<PipelineHook> inner;
   kj::Own<MembranePolicy> policy;
   bool reverse;
+  kj::Promise<void> revocationTask = nullptr;
 };
 
 class MembraneResponseHook final: public ResponseHook {
