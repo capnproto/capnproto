@@ -2299,6 +2299,113 @@ KJ_TEST("clean connection shutdown") {
   KJ_EXPECT(context.alice.vatNetwork.getReceivedCount() == received);
 }
 
+KJ_TEST("three-party handoff of a capability back to its host") {
+  // Alice holds a capability that Carol handed her, hosted by Bob, and hasn't accepted it yet.
+  // When Alice sends it to Bob, she accepts it and hands it off from Bob to Bob, exporting the
+  // accepted capability as the vine: a promise on her connection to Bob. Bob echoes it back,
+  // naming the vine as `receiverHosted`, and by the time Alice reads that, the promise has
+  // resolved. Bob couldn't have known, so it is not a protocol error.
+
+  TestContext context;
+  auto& alice = context.alice;
+
+  int carolCallCount = 0;
+  int carolHandleCount = 0;
+  test::TestMoreStuff::Client carolObject =
+      kj::heap<TestMoreStuffImpl>(carolCallCount, carolHandleCount);
+  auto& carol = context.initVat("carol", carolObject);
+
+  // Carol holds Bob's capability, and hands it to Alice.
+  auto carolsBob = carol.connect<test::TestInterface>("bob");
+  carolsBob.whenResolved().wait(context.waitScope);
+  {
+    auto req = carolObject.holdRequest();
+    req.setCap(kj::mv(carolsBob));
+    req.send().wait(context.waitScope);
+  }
+  auto handedOff = alice.connect<test::TestMoreStuff>("carol")
+      .getHeldRequest().send().wait(context.waitScope).getCap();
+
+  // Alice sends it to Bob, who sends it straight back.
+  auto bobsObject = alice.connect<test::TestInterface>("bob")
+      .getTestMoreStuffRequest().send().wait(context.waitScope).getCap();
+  auto echoRequest = bobsObject.echoRequest();
+  echoRequest.setCap(handedOff.castAs<test::TestCallOrder>());
+  auto echo = echoRequest.send();
+  auto echoed = echo.getCap();
+  echo.wait(context.waitScope);
+
+  // The connection survives.
+  getCallSequence(bobsObject, 0).wait(context.waitScope);
+}
+
+class HandOffThenTailCall final: public test::TestTailCaller::Server {
+  // The first call returns `cap`. Later calls tail-call the callee.
+
+public:
+  kj::Maybe<test::TestCallOrder::Client> cap;
+
+  kj::Promise<void> foo(FooContext context) override {
+    KJ_IF_SOME(c, cap) {
+      context.getResults().setC(kj::mv(c));
+      cap = kj::none;
+      return kj::READY_NOW;
+    }
+    auto params = context.getParams();
+    auto req = params.getCallee().fooRequest();
+    req.setI(params.getI());
+    return context.tailCall(kj::mv(req));
+  }
+};
+
+class ReturnCapCallee final: public test::TestTailCallee::Server {
+public:
+  explicit ReturnCapCallee(test::TestCallOrder::Client cap): cap(kj::mv(cap)) {}
+
+  kj::Promise<void> foo(FooContext context) override {
+    context.getResults().setC(cap);
+    return kj::READY_NOW;
+  }
+
+private:
+  test::TestCallOrder::Client cap;
+};
+
+KJ_TEST("three-party handoff of an accepted capability back through a tail call") {
+  // Alice accepts a capability that Carol handed her, hosted by Bob. Then a call to Carol
+  // tail-calls back to Alice, whose results contain that capability, and Alice resolves the
+  // pipelined capability from those results to it. It came from her own results, not off the
+  // wire, so it's no surprise that it has already been accepted.
+
+  TestContext context;
+  auto& alice = context.alice;
+
+  auto ownCarolServer = kj::heap<HandOffThenTailCall>();
+  auto& carolServer = *ownCarolServer;
+  auto& carol = context.initVat("carol", test::TestTailCaller::Client(kj::mv(ownCarolServer)));
+  auto carolsBob = carol.connect<test::TestInterface>("bob")
+      .getTestMoreStuffRequest().send().getCap();
+  carolsBob.whenResolved().wait(context.waitScope);
+  carolServer.cap = carolsBob;
+
+  auto carolsObject = alice.connect<test::TestTailCaller>("carol");
+  auto handedOff = carolsObject.fooRequest().send().wait(context.waitScope).getC();
+  getCallSequence(handedOff, 0).wait(context.waitScope);
+
+  auto req = carolsObject.fooRequest();
+  req.setCallee(kj::heap<ReturnCapCallee>(handedOff));
+  auto tail = req.send();
+  auto tailCap = tail.getC();
+  auto pipelined = getCallSequence(tailCap, 1);
+  tail.wait(context.waitScope);
+  pipelined.wait(context.waitScope);
+
+  // The connection survives.
+  auto again = carolsObject.fooRequest();
+  again.setCallee(kj::heap<ReturnCapCallee>(handedOff));
+  again.send().wait(context.waitScope);
+}
+
 KJ_TEST("basic three-party handoff") {
   TestContext context;
 

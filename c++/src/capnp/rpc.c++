@@ -1357,11 +1357,16 @@ private:
 
     bool promiseResolvedToThis(bool receivedCall) override {
       // Some other promise resolved to *this* promise.
-      KJ_REQUIRE(!isResolved,
-          "peer committed RPC protocol error: a promise cannot resolve to another promise "
-          "where the latter promise is itself already resolved; see "
-          "`CapDescriptor.senderPromise`.");
-      this->receivedCall = this->receivedCall || receivedCall;
+      //
+      // A peer may not describe a promise it has already resolved, and import() checks that.
+      // But we can also be reached through our own state, not a descriptor: an export or answer
+      // named by `receiverHosted` or `receiverAnswer`, or the results of a call we answered
+      // ourselves, which `takeFromOtherQuestion` hands to a question. Then we may have resolved
+      // since the peer wrote its message, which it couldn't have known. Calls that reach us now
+      // go to our resolution, so there's nothing left to record.
+      if (!isResolved) {
+        this->receivedCall = this->receivedCall || receivedCall;
+      }
       return false;
     }
 
@@ -1592,31 +1597,16 @@ private:
         : RpcClient(connectionState), state(Deferred {kj::mv(contact), kj::mv(vine)}) {}
 
     bool promiseResolvedToThis(bool receivedCall) override {
-      if (receivedCall) {
+      if (receivedCall && state.is<Deferred>()) {
         // A promise resolved to us, and it had received calls that were pipelined. If we end up
         // accepting this capability locally, we will need to use an embargo.
+        //
+        // If we've already been accepted, the promise didn't resolve to us off the wire, since a
+        // `ThirdPartyCapDescriptor` always creates a fresh `DeferredThirdPartyClient`. We were
+        // reached through our own state instead; see PromiseClient::promiseResolvedToThis(). It's
+        // too late to embargo the accept. Where the peer named an export or answer of ours,
+        // `RequireEmbargoWrapper` embargoes the promise on this connection instead.
         needEmbargo = true;
-
-        // promiseResolvedToThis() is always called immediately after the resolution capability was
-        // received off the wire, so there should not have been a chance for it to have been
-        // accepted yet. This is good, because we need to make sure we embargo it on accept.
-        //
-        // Note that we know for sure that the resolution message could only have created a new
-        // `DeferredThirdPartyClient` -- not referred to an existing one -- because:
-        // - If the type was `senderHosted` or `senderPromise`, it refers to an import, and we
-        //   never place `DeferredThirdPartyClient` directly on the import table. (Its vine is on
-        //   the import table, but the `DeferredThirdPartyClient` object itself is not.)
-        // - If the type was `receiverHosted` or `receiverAnswer` then promiseResolvedToThis()
-        //   would not have been called on it, because `unwrapIfSameConnection()` would have
-        //   returned kj::none.
-        // - Therefore the only possibility is that the resolve message contained a
-        //   `ThirdPartyCapDescriptor`, which casued a fresh `DeferredThirdPartyClient` to be
-        //   created.
-        //
-        // It's good that this all works out, because otherwise we'd probably need to change the
-        // embargo protocol so that an embargo could be established *after* accepting the
-        // capability.
-        KJ_ASSERT(state.is<Deferred>());
       }
       return false;
     }
@@ -2092,6 +2082,10 @@ private:
       // We need to construct a PromiseClient around this import, if we haven't already.
       KJ_IF_SOME(c, import.appClient) {
         // Use the existing one.
+        KJ_REQUIRE(c.getResolved() == kj::none,
+            "peer committed RPC protocol error: a promise cannot resolve to another promise "
+            "where the latter promise is itself already resolved; see "
+            "`CapDescriptor.senderPromise`.");
         return kj::addRef(c);
       } else {
         // Create a promise for this import's resolution.
