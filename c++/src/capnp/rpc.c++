@@ -469,12 +469,8 @@ public:
 
     question.isAwaitingReturn = true;
 
-    auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Own<RpcResponse>>>();
-
-    auto questionRef = kj::refcounted<QuestionRef>(*this, questionId, kj::mv(paf.fulfiller));
+    auto questionRef = kj::refcounted<QuestionRef>(*this, questionId, kj::none);
     question.selfRef = *questionRef;
-
-    paf.promise = paf.promise.attach(kj::addRef(*questionRef));
 
     {
       auto message = connection.get<Connected>().connection->newOutgoingMessage(
@@ -485,9 +481,7 @@ public:
       message->send();
     }
 
-    auto pipeline = kj::refcounted<RpcPipeline>(*this, kj::mv(questionRef), kj::mv(paf.promise));
-
-    return pipeline->getPipelinedCap(kj::Array<const PipelineOp>(nullptr));
+    return questionRef->newPipelinedPromise(nullptr);
   }
 
   void taskFailed(kj::Exception&& exception) override {
@@ -560,10 +554,10 @@ public:
       KJ_DEFER(tasks.clear());
 
       // All current questions complete with exceptions.
+      kj::Vector<kj::Own<QuestionRef>> questionsToReject;
       questions.forEach([&](QuestionId id, Question& question) {
         KJ_IF_SOME(questionRef, question.selfRef) {
           // QuestionRef still present.
-          questionRef.reject(networkException.clone());
 
           // We need to fully disconnect each QuestionRef otherwise it holds a reference back to
           // the connection state. Meanwhile `tasks` may hold streaming calls that end up holding
@@ -571,11 +565,18 @@ public:
           // is broken on disconnect (which happens when the RpcSystem itself is destroyed), then
           // we're OK.
           questionRef.disconnect();
+          questionsToReject.add(kj::addRef(questionRef));
         }
       });
       // Since we've disconnected the QuestionRefs, they won't clean up the questions table for
       // us, so do that here.
       questions.release();
+
+      // Rejecting a question resolves its pipelined promises, which can drop the last references
+      // to it, so do it outside the loop.
+      for (auto& questionRef: questionsToReject) {
+        questionRef->reject(networkException.clone());
+      }
 
       answers.forEach([&](AnswerId id, Answer& answer) {
         KJ_IF_SOME(p, answer.pipeline) {
@@ -597,11 +598,18 @@ public:
         exp = Export();
       });
 
+      kj::Vector<kj::Own<PromiseClient>> promisesToReject;
       imports.forEach([&](ImportId id, Import& import) {
-        KJ_IF_SOME(f, import.promiseFulfiller) {
-          f->reject(networkException.clone());
+        KJ_IF_SOME(promise, import.promiseClient) {
+          if (promise.getResolved() == kj::none) {
+            promisesToReject.add(kj::addRef(promise));
+          }
         }
       });
+      // Rejecting a promise can release its import, so do it outside the loop.
+      for (auto& promise: promisesToReject) {
+        promise->resolve(newBrokenCap(networkException.clone()), false);
+      }
 
       embargoes.forEach([&](EmbargoId id, Embargo& embargo) {
         KJ_IF_SOME(f, embargo.fulfiller) {
@@ -807,8 +815,13 @@ private:
     // Becomes null when it is discarded *or* when the import is destroyed (e.g. the promise is
     // resolved and the import is no longer needed).
 
-    kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Own<ClientHook>>>> promiseFulfiller;
-    // If non-null, the import is a promise.
+    bool isPromise = false;
+    // True once the peer has named the import as a promise. It stays true if the peer later names
+    // it with `senderHosted`, as a `Resolve` that resolves the promise to its own export ID does.
+
+    kj::Maybe<PromiseClient&> promiseClient;
+    // If `isPromise`, the import's PromiseClient, which `handleResolve()` resolves. Becomes null
+    // when it is discarded.
   };
 
   typedef uint32_t EmbargoId;
@@ -1316,30 +1329,29 @@ private:
   class PromiseClient final: public RpcClient {
     // A ClientHook that initially wraps one client (in practice, an ImportClient or a
     // PipelineClient) and then, later on, redirects to some other client.
+    //
+    // The message that settles the promise (a `Resolve` for an import, or the `Return` for a
+    // pipelined capability) calls `resolve()` while it is being handled. Resolving synchronously
+    // keeps promises resolving in the order the messages arrived: in particular, the promises for
+    // capabilities a `Return` delivered have resolved by the time a later `Resolve` for one of
+    // those capabilities is handled.
 
   public:
     PromiseClient(RpcConnectionState& connectionState,
                   kj::Own<RpcClient> initial,
-                  kj::Promise<kj::Own<ClientHook>> eventual,
                   kj::Maybe<ImportId> importId)
         : RpcClient(connectionState),
           cap(kj::mv(initial)),
-          importId(importId),
-          fork(eventual.then(
-              [this](kj::Own<ClientHook>&& resolution) {
-                return resolve(kj::mv(resolution));
-              }, [this](kj::Exception&& exception) {
-                return resolve(newBrokenCap(kj::mv(exception)));
-              }).catch_([&](kj::Exception&& e) {
-                // Make any exceptions thrown from resolve() go to the connection's TaskSet which
-                // will cause the connection to be terminated.
-                connectionState.tasks.add(e.clone());
-                return newBrokenCap(kj::mv(e));
-              }).fork()) {}
-    // Create a client that starts out forwarding all calls to `initial` but, once `eventual`
-    // resolves, will forward there instead.
+          importId(importId) {}
+    // Create a client that starts out forwarding all calls to `initial` but, once `resolve()` is
+    // called, will forward to the resolution instead.
 
     ~PromiseClient() noexcept(false) {
+      KJ_IF_SOME(q, question) {
+        // We're still waiting for a `Return`; stop waiting.
+        q.forgetPipelinedPromise(*this);
+      }
+
       KJ_IF_SOME(id, importId) {
         // This object is representing an import promise.  That means the import table may still
         // contain a pointer back to it.  Remove that pointer.  Note that we have to verify that
@@ -1349,6 +1361,11 @@ private:
           KJ_IF_SOME(c, import.appClient) {
             if (&c == this) {
               import.appClient = kj::none;
+            }
+          }
+          KJ_IF_SOME(c, import.promiseClient) {
+            if (&c == this) {
+              import.promiseClient = kj::none;
             }
           }
         }
@@ -1433,7 +1450,19 @@ private:
     }
 
     kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
-      return fork.addBranch();
+      if (isResolved) {
+        return kj::Promise<kj::Own<ClientHook>>(cap->addRef());
+      }
+      // Each waiter holds a reference to this promise, so that the promise keeps waiting for its
+      // resolution as long as anyone waits for it, even after the caller drops the capability.
+      // `ClientHook::whenResolved()`, for one, drops what a promise resolved to while waiting for
+      // that to resolve in turn.
+      KJ_IF_SOME(f, resolutionFork) {
+        return f.addBranch().attach(kj::addRef(*this));
+      }
+      auto paf = kj::newPromiseAndFulfiller<kj::Own<ClientHook>>();
+      resolutionFulfiller = kj::mv(paf.fulfiller);
+      return resolutionFork.emplace(paf.promise.fork()).addBranch().attach(kj::addRef(*this));
     }
 
     kj::Maybe<int> getFd() override {
@@ -1455,17 +1484,69 @@ private:
       cap->debugInfo(chain);
     }
 
+    void resolve(kj::Own<ClientHook> replacement, bool reflected) {
+      // Redirect to `replacement`. If this throws, for example because the peer committed a
+      // protocol error, the promise resolves to a broken capability before the error propagates.
+      //
+      // `reflected` is true if `replacement` came from one of our own answers' pipelines, which
+      // the peer forwarded calls on this promise back to, so they're still on their way back to
+      // us, as when the peer names one of our capabilities with `receiverAnswer`.
+      KJ_IF_SOME(e, kj::runCatchingExceptions([&]() {
+        resolveImpl(kj::mv(replacement), reflected);
+      })) {
+        if (!isResolved) {
+          setResolution(newBrokenCap(e.clone()));
+        }
+        kj::throwRecoverableException(kj::mv(e));
+      }
+    }
+
+    void waitForReturn(QuestionRef& questionRef, kj::Array<PipelineOp> ops) {
+      // Called by QuestionRef, which will call `resolve()` with the capability at `ops` in the
+      // results when the question returns.
+      question = questionRef;
+      pipelineOps = kj::mv(ops);
+    }
+
+    kj::ArrayPtr<const PipelineOp> stopWaitingForReturn() {
+      // Called by QuestionRef just before it resolves this promise, or when it no longer can.
+      question = kj::none;
+      return pipelineOps;
+    }
+
+    kj::ListLink<PromiseClient> questionLink;
+    // Links this promise into QuestionRef's list while `question` is non-null.
+
   private:
     kj::Own<ClientHook> cap;
 
     kj::Maybe<ImportId> importId;
-    kj::ForkedPromise<kj::Own<ClientHook>> fork;
+
+    kj::Maybe<QuestionRef&> question;
+    kj::Array<PipelineOp> pipelineOps;
+    // If this is the promise for a pipelined capability whose question has yet to return, the
+    // question and the path to the capability in its results.
+
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Own<ClientHook>>>> resolutionFulfiller;
+    kj::Maybe<kj::ForkedPromise<kj::Own<ClientHook>>> resolutionFork;
+    // Created when `whenMoreResolved()` is first called before the promise resolves.
 
     bool receivedCall = false;
     bool isResolved = false;
 
-    kj::Promise<kj::Own<ClientHook>> resolve(kj::Own<ClientHook> replacement) {
-      KJ_ASSERT(!isResolved, "peer committed RPC protocol error: resolved a promise that was "
+    void setResolution(kj::Own<ClientHook> resolution) {
+      cap = kj::mv(resolution);
+      isResolved = true;
+      KJ_IF_SOME(f, resolutionFulfiller) {
+        f->fulfill(cap->addRef());
+      }
+      // The fork's branches keep what they need, and `whenMoreResolved()` won't use it again.
+      resolutionFulfiller = kj::none;
+      resolutionFork = kj::none;
+    }
+
+    void resolveImpl(kj::Own<ClientHook> replacement, bool reflected) {
+      KJ_REQUIRE(!isResolved, "peer committed RPC protocol error: resolved a promise that was "
           "already resolved");
       KJ_ASSERT(replacement.get() != this, "can't resolve promise to itself");
 
@@ -1493,7 +1574,14 @@ private:
         // to another on the same connection, an embargo is still needed, because the remote end
         // didn't know that it was resolving back to itself and will be forwarding pipelined
         // calls our way in the meantime.
-        needsEmbargo = rpcReplacement.promiseResolvedToThis(receivedCall);
+        //
+        // If `reflected`, the peer forwarded calls on this promise back to us, so they're still on
+        // their way back to us, and we need an embargo just as `RequireEmbargoWrapper` forces.
+        if (reflected) {
+          needsEmbargo = receivedCall;
+        } else {
+          needsEmbargo = rpcReplacement.promiseResolvedToThis(receivedCall);
+        }
       } else if (replacement->isNull() || replacement->isError()) {
         // Null or broken capabilities appear to be local capabilities, but they aren't really.
         // Rather, they are capabilities that are "passed by value". Sending a disembargo to them
@@ -1571,10 +1659,7 @@ private:
         message->send();
       }
 
-      cap = replacement->addRef();
-      isResolved = true;
-
-      return kj::mv(replacement);
+      setResolution(kj::mv(replacement));
     }
   };
 
@@ -2093,17 +2178,11 @@ private:
         // Use the existing one.
         return kj::addRef(c);
       } else {
-        // Create a promise for this import's resolution.
-        auto paf = kj::newPromiseAndFulfiller<kj::Own<ClientHook>>();
-        import.promiseFulfiller = kj::mv(paf.fulfiller);
-
-        // Make sure the import is not destroyed while this promise exists.
-        paf.promise = paf.promise.attach(kj::addRef(*importClient));
-
-        // Create a PromiseClient around it and return it.
-        auto result = kj::refcounted<PromiseClient>(
-            *this, kj::mv(importClient), kj::mv(paf.promise), importId);
+        // Create a PromiseClient around it and return it. `handleResolve()` will resolve it.
+        auto result = kj::refcounted<PromiseClient>(*this, kj::mv(importClient), importId);
         import.appClient = *result;
+        import.isPromise = true;
+        import.promiseClient = *result;
         return kj::mv(result);
       }
     } else {
@@ -2338,6 +2417,11 @@ private:
           auto questionRef = kj::refcounted<QuestionRef>(other, questionId, kj::mv(paf.fulfiller));
           question.selfRef = *questionRef;
 
+          // Drop the vine as soon as the Accept completes (or is canceled), which lets the
+          // introducer know that it can finish out the Provide.
+          tasks.add(paf.promise.then([vine = kj::mv(vine)](kj::Own<RpcResponse>&&) {},
+                                     [](kj::Exception&&) {}));
+
           // Send the Accept message.
           {
             auto acceptMsg = otherConn.newOutgoingMessage(messageSizeHint<rpc::Accept>() +
@@ -2354,16 +2438,8 @@ private:
             acceptMsg->send();
           }
 
-          // Construct the ClientHook representing all this. We attach the vine to this promise so
-          // that we drop it as soon as the Accept completes, which lets the introducer know that it
-          // can finish out the Provide.
-          kj::Promise<kj::Own<ClientHook>> promise = paf.promise
-              .then([q = kj::addRef(*questionRef), vine = kj::mv(vine)]
-                    (kj::Own<RpcResponse> response) {
-            return ClientHook::from(response->getResults().getAs<Capability>());
-          });
-          auto pipeline = kj::refcounted<PipelineClient>(other, kj::mv(questionRef), nullptr);
-          return kj::refcounted<PromiseClient>(other, kj::mv(pipeline), kj::mv(promise), kj::none);
+          // Construct the ClientHook representing all this.
+          return questionRef->newPipelinedPromise(nullptr);
         } else {
           // We've been introduced to ourselves. A corresponding `Provide` message will come
           // directly to us via another connection.
@@ -2448,19 +2524,84 @@ private:
 
     inline QuestionId getId() const { return id; }
 
+    kj::Own<ClientHook> newPipelinedPromise(kj::Array<PipelineOp> ops) {
+      // Returns a promise for the capability at `ops` in the results, which pipelines calls on
+      // this question until the question returns, and then resolves.
+      auto& state = *KJ_ASSERT_NONNULL(connectionState);
+      auto promise = kj::refcounted<PromiseClient>(state,
+          kj::refcounted<PipelineClient>(state, kj::addRef(*this), kj::heapArray(ops.asPtr())),
+          kj::none);
+      promise->waitForReturn(*this, kj::mv(ops));
+      pipelinedPromises.add(*promise);
+      return kj::mv(promise);
+    }
+
+    void forgetPipelinedPromise(PromiseClient& promise) {
+      pipelinedPromises.remove(promise);
+    }
+
+    void setPipeline(RpcPipeline& newPipeline) {
+      pipeline = newPipeline;
+    }
+
+    void forgetPipeline(RpcPipeline& oldPipeline) {
+      KJ_IF_SOME(p, pipeline) {
+        if (&p == &oldPipeline) {
+          pipeline = kj::none;
+        }
+      }
+    }
+
+    // Each of the following resolves the pipeline and pipelined promises first, so that they
+    // have resolved by the time the app learns the outcome, or the next message is handled.
+    // Resolving them may drop the last other references to this QuestionRef, so each holds one
+    // of its own.
+
     void fulfill(kj::Own<RpcResponse>&& response) {
+      auto self = kj::addRef(*this);
+      if (isPipelined()) {
+        settlePipeline(kj::refcounted<RpcResponsePipeline>(response->addRef()), false);
+      }
       KJ_IF_SOME(f, fulfiller) {
         f->fulfill(kj::mv(response));
       }
     }
 
-    void fulfill(kj::Promise<kj::Own<RpcResponse>>&& promise) {
+    void fulfill(kj::Promise<kj::Own<RpcResponse>>&& promise,
+                 kj::Maybe<kj::Own<PipelineHook>> answerPipeline) {
+      // For `Return.takeFromOtherQuestion`: `promise` is for the results of one of our answers,
+      // which may still be computing them, and `answerPipeline` is that answer's pipeline, if it
+      // still has one.
+      auto self = kj::addRef(*this);
+      if (isPipelined()) {
+        KJ_IF_SOME(p, answerPipeline) {
+          // The peer forwarded the calls pipelined on this question back to us through the
+          // answer's pipeline, so the pipeline and its promises resolve through it, as if the peer
+          // had named it with `receiverAnswer`. They can't wait for the results, which may wait
+          // for a call made on one of them. Capabilities pipelined on the question keep the call
+          // running as long as they would if the app had made it locally.
+          settlePipeline(kj::mv(p), true);
+        } else {
+          // The answer has already dropped its pipeline, since no call pipelined on it could
+          // succeed, so its results are ready. Resolve to local promises for them.
+          auto forked = promise.fork();
+          settlePipeline(newLocalPromisePipeline(forked.addBranch().then(
+              [](kj::Own<RpcResponse>&& response) -> kj::Own<PipelineHook> {
+            return kj::refcounted<RpcResponsePipeline>(kj::mv(response));
+          })), true);
+          promise = forked.addBranch();
+        }
+      }
       KJ_IF_SOME(f, fulfiller) {
         f->fulfill(kj::mv(promise));
       }
     }
 
     void reject(kj::Exception&& exception) {
+      auto self = kj::addRef(*this);
+      if (isPipelined()) {
+        settlePipeline(newBrokenPipeline(exception.clone()), false);
+      }
       KJ_IF_SOME(f, fulfiller) {
         f->reject(kj::mv(exception));
       }
@@ -2482,6 +2623,43 @@ private:
     kj::Maybe<kj::Own<RpcConnectionState>> connectionState;
     QuestionId id;
     kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Promise<kj::Own<RpcResponse>>>>> fulfiller;
+
+    kj::Maybe<RpcPipeline&> pipeline;
+    // The question's RpcPipeline, if it's still waiting for the question to return.
+
+    kj::List<PromiseClient, &PromiseClient::questionLink> pipelinedPromises;
+    // Promises from `newPipelinedPromise()` that are waiting for the question to return. Each
+    // holds a reference to this QuestionRef, through its PipelineClient.
+
+    bool isPipelined() {
+      return pipeline != kj::none || !pipelinedPromises.empty();
+    }
+
+    void settlePipeline(kj::Own<PipelineHook> resolution, bool reflected) {
+      // Resolves the pipeline and the promises pipelined on the question to `resolution`.
+      // `reflected` is true if it is one of our own pipelines; see `PromiseClient::resolve()`.
+
+      KJ_IF_SOME(p, pipeline) {
+        pipeline = kj::none;
+        p.resolve(resolution->addRef());
+      }
+
+      while (!pipelinedPromises.empty()) {
+        auto& promise = pipelinedPromises.front();
+        pipelinedPromises.remove(promise);
+        auto ref = kj::addRef(promise);
+        auto ops = promise.stopWaitingForReturn();
+        kj::Own<ClientHook> cap;
+        KJ_IF_SOME(e, kj::runCatchingExceptions([&]() {
+          cap = resolution->getPipelinedCap(ops);
+        })) {
+          // For example, the results have something other than a capability where the call was
+          // pipelined. Only calls made on this promise fail.
+          cap = newBrokenCap(kj::mv(e));
+        }
+        promise.resolve(kj::mv(cap), reflected);
+      }
+    }
   };
 
   class RpcRequest final: public RequestHook {
@@ -2535,14 +2713,12 @@ private:
         kj::Own<PipelineHook> pipeline;
         if (noPromisePipelining) {
           pipeline = getDisabledPipeline();
+        } else KJ_IF_SOME(e, sendResult.sendError) {
+          pipeline = newBrokenPipeline(kj::mv(e));
         } else {
-          auto forkedPromise = sendResult.promise.fork();
-
-          // The pipeline must get notified of resolution before the app does to maintain ordering.
+          // The QuestionRef resolves the pipeline before the app learns of the results.
           pipeline = kj::refcounted<RpcPipeline>(
-              *connectionState, kj::mv(sendResult.questionRef), forkedPromise.addBranch());
-
-          sendResult.promise = forkedPromise.addBranch();
+              *connectionState, kj::mv(sendResult.questionRef), true);
         }
 
         auto appPromise = sendResult.promise.then(
@@ -2601,7 +2777,7 @@ private:
       } else {
         auto questionRef = sendForPipelineInternal();
         kj::Own<PipelineHook> pipeline = kj::refcounted<RpcPipeline>(
-            *connectionState, kj::mv(questionRef));
+            *connectionState, kj::mv(questionRef), false);
         return AnyPointer::Pipeline(kj::mv(pipeline));
       }
     }
@@ -2645,7 +2821,8 @@ private:
       if (noPromisePipelining) {
         pipeline = getDisabledPipeline();
       } else {
-        pipeline = kj::refcounted<RpcPipeline>(*connectionState, kj::mv(sendResult.questionRef));
+        pipeline = kj::refcounted<RpcPipeline>(
+            *connectionState, kj::mv(sendResult.questionRef), false);
       }
 
       return TailInfo { questionId, kj::mv(promise), kj::mv(pipeline) };
@@ -2663,6 +2840,9 @@ private:
     struct SendInternalResult {
       kj::Own<QuestionRef> questionRef;
       kj::Promise<kj::Own<RpcResponse>> promise = nullptr;
+
+      kj::Maybe<kj::Exception> sendError;
+      // If sending the call failed, why. `promise` is rejected with the same error.
     };
 
     struct SetupSendResult: public SendInternalResult {
@@ -2716,7 +2896,8 @@ private:
         result.question.isAwaitingReturn = false;
         result.question.skipFinish = true;
         connectionState->releaseExports(result.question.paramExports);
-        result.questionRef->reject(kj::mv(exception));
+        result.questionRef->reject(exception.clone());
+        result.sendError = kj::mv(exception);
       }
 
       // Send and return.
@@ -2800,30 +2981,28 @@ private:
   class RpcPipeline final: public PipelineHook, public kj::Refcounted {
   public:
     RpcPipeline(RpcConnectionState& connectionState, kj::Own<QuestionRef>&& questionRef,
-                kj::Promise<kj::Own<RpcResponse>>&& redirectLaterParam)
+                bool resolvesOnReturn)
         : connectionState(kj::addRef(connectionState)),
-          redirectLater(redirectLaterParam.fork()),
-          resolveSelfPromise(KJ_ASSERT_NONNULL(redirectLater).addBranch().then(
-              [this](kj::Own<RpcResponse>&& response) {
-                resolve(kj::mv(response));
-              }, [this](kj::Exception&& exception) {
-                resolve(kj::mv(exception));
-              }).eagerlyEvaluate([&](kj::Exception&& e) {
-                // Make any exceptions thrown from resolve() go to the connection's TaskSet which
-                // will cause the connection to be terminated.
-                connectionState.tasks.add(kj::mv(e));
-              })) {
-      // Construct a new RpcPipeline.
+          resolvesOnReturn(resolvesOnReturn) {
+      // Construct a new RpcPipeline. If `resolvesOnReturn` is false, the question's results are
+      // sent elsewhere, or not at all, and its pipelined capabilities never resolve.
 
+      if (resolvesOnReturn) {
+        questionRef->setPipeline(*this);
+      }
       state.init<Waiting>(kj::mv(questionRef));
     }
 
-    RpcPipeline(RpcConnectionState& connectionState, kj::Own<QuestionRef>&& questionRef)
-        : connectionState(kj::addRef(connectionState)),
-          resolveSelfPromise(nullptr) {
-      // Construct a new RpcPipeline that is never expected to resolve.
+    ~RpcPipeline() noexcept(false) {
+      KJ_IF_SOME(questionRef, state.tryGet<Waiting>()) {
+        questionRef->forgetPipeline(*this);
+      }
+    }
 
-      state.init<Waiting>(kj::mv(questionRef));
+    void resolve(kj::Own<PipelineHook> resolution) {
+      // Called by the QuestionRef when the question returns.
+      KJ_ASSERT(state.is<Waiting>(), "Already resolved?");
+      state.init<Resolved>(kj::mv(resolution));
     }
 
     // implements PipelineHook ---------------------------------------
@@ -2842,75 +3021,63 @@ private:
 
     kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
       return clientMap.findOrCreate(ops.asPtr(), [&]() {
-        if (state.is<Waiting>()) {
-          // Wrap a PipelineClient in a PromiseClient.
-          auto pipelineClient = kj::refcounted<PipelineClient>(
-              *connectionState, kj::addRef(*state.get<Waiting>()), kj::heapArray(ops.asPtr()));
-
-          KJ_IF_SOME(r, redirectLater) {
-            auto resolutionPromise = r.addBranch().then(
-                [ops = kj::heapArray(ops.asPtr())](kj::Own<RpcResponse>&& response) {
-                  return response->getResults().getPipelinedCap(kj::mv(ops));
-                });
-
-            return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
-              kj::mv(ops),
-              kj::refcounted<PromiseClient>(
-                  *connectionState, kj::mv(pipelineClient), kj::mv(resolutionPromise), kj::none)
-            };
-          } else {
-            // Oh, this pipeline will never get redirected, so just return the PipelineClient.
-            return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
-              kj::mv(ops), kj::mv(pipelineClient)
-            };
+        kj::Own<ClientHook> cap;
+        KJ_SWITCH_ONEOF(state) {
+          KJ_CASE_ONEOF(questionRef, Waiting) {
+            if (resolvesOnReturn) {
+              cap = questionRef->newPipelinedPromise(kj::heapArray(ops.asPtr()));
+            } else {
+              cap = kj::refcounted<PipelineClient>(
+                  *connectionState, kj::addRef(*questionRef), kj::heapArray(ops.asPtr()));
+            }
           }
-        } else if (state.is<Resolved>()) {
-          auto pipelineClient = state.get<Resolved>()->getResults().getPipelinedCap(ops);
-          return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
-            kj::mv(ops), kj::mv(pipelineClient)
-          };
-        } else {
-          return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
-            kj::mv(ops), newBrokenCap(state.get<Broken>().clone())
-          };
+          KJ_CASE_ONEOF(resolution, Resolved) {
+            cap = resolution->getPipelinedCap(ops);
+          }
         }
+        return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
+          kj::mv(ops), kj::mv(cap)
+        };
       })->addRef();
     }
 
   private:
     kj::Own<RpcConnectionState> connectionState;
-    kj::Maybe<kj::ForkedPromise<kj::Own<RpcResponse>>> redirectLater;
+    bool resolvesOnReturn;
 
     typedef kj::Own<QuestionRef> Waiting;
-    typedef kj::Own<RpcResponse> Resolved;
-    typedef kj::Exception Broken;
-    kj::OneOf<Waiting, Resolved, Broken> state;
+    typedef kj::Own<PipelineHook> Resolved;
+    kj::OneOf<Waiting, Resolved> state;
 
     kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>> clientMap;
     // See QueuedPipeline::clientMap in capability.c++ for a discussion of why we must memoize
     // the results of getPipelinedCap(). RpcPipeline has a similar problem when a capability we
     // return is later subject to an embargo. It's important that the embargo is correctly applied
     // across all calls to the same capability.
-
-    // Keep this last, because the continuation uses *this, so it should be destroyed first to
-    // ensure the continuation is not still running.
-    kj::Promise<void> resolveSelfPromise;
-
-    void resolve(kj::Own<RpcResponse>&& response) {
-      KJ_ASSERT(state.is<Waiting>(), "Already resolved?");
-      state.init<Resolved>(kj::mv(response));
-    }
-
-    void resolve(kj::Exception&& exception) {
-      KJ_ASSERT(state.is<Waiting>(), "Already resolved?");
-      state.init<Broken>(kj::mv(exception));
-    }
   };
 
   class RpcResponse: public ResponseHook {
   public:
     virtual AnyPointer::Reader getResults() = 0;
     virtual kj::Own<RpcResponse> addRef() = 0;
+  };
+
+  class RpcResponsePipeline final: public PipelineHook, public kj::Refcounted {
+    // The pipeline of a question that has returned: pipelined capabilities are the ones in the
+    // results.
+  public:
+    explicit RpcResponsePipeline(kj::Own<RpcResponse> response): response(kj::mv(response)) {}
+
+    kj::Own<PipelineHook> addRef() override {
+      return kj::addRef(*this);
+    }
+
+    kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+      return response->getResults().getPipelinedCap(ops);
+    }
+
+  private:
+    kj::Own<RpcResponse> response;
   };
 
   class RpcResponseImpl final: public RpcResponse, public kj::Refcounted {
@@ -3662,6 +3829,10 @@ private:
       //   would be a large-ish refactoring, but would probably be good for performance as there
       //   would be far fewer event loop tasks needed on each Return / Resolve (and a lot less
       //   allocation).
+      //
+      //   Resolutions now work that way: see `PromiseClient::resolve()` and
+      //   `QuestionRef::settlePipeline()`. Whether this yield is still needed for anything else
+      //   remains to be checked.
       co_await kj::yield();
     }
   }
@@ -4111,7 +4282,8 @@ private:
           case rpc::Return::TAKE_FROM_OTHER_QUESTION:
             KJ_IF_SOME(answer, answers.find(ret.getTakeFromOtherQuestion())) {
               KJ_IF_SOME(response, answer.task.tryGet<Answer::Redirected>()) {
-                questionRef.fulfill(kj::mv(response));
+                questionRef.fulfill(kj::mv(response), answer.pipeline.map(
+                    [](kj::Own<PipelineHook>& p) { return p->addRef(); }));
                 answer.task = Answer::Finished();
 
                 KJ_IF_SOME(context, answer.callContext) {
@@ -4241,7 +4413,6 @@ private:
 
   void handleResolve(kj::Own<IncomingRpcMessage>&& message, const rpc::Resolve::Reader& resolve) {
     kj::Own<ClientHook> replacement;
-    kj::Maybe<kj::Exception> exception;
 
     // Extract the replacement capability.
     switch (resolve.which()) {
@@ -4254,24 +4425,24 @@ private:
         break;
 
       case rpc::Resolve::EXCEPTION:
-        // We can't set `replacement` to a new broken cap here because this will confuse
-        // PromiseClient::Resolve() into thinking that the remote promise resolved to a local
-        // capability and therefore a Disembargo is needed. We must actually reject the promise.
-        exception = toException(resolve.getException());
+        // PromiseClient::resolve() doesn't embargo broken capabilities.
+        replacement = newBrokenCap(toException(resolve.getException()));
         break;
 
       default:
         KJ_FAIL_REQUIRE("Unknown 'Resolve' type.");
     }
 
-    // If the import is on the table, fulfill it.
+    // If the import is on the table, resolve it.
     KJ_IF_SOME(import, imports.find(resolve.getPromiseId())) {
-      KJ_IF_SOME(fulfiller, import.promiseFulfiller) {
-        // OK, this is in fact an unfulfilled promise!
-        KJ_IF_SOME(e, exception) {
-          fulfiller->reject(kj::mv(e));
+      if (import.isPromise) {
+        KJ_IF_SOME(c, import.promiseClient) {
+          // Resolve the promise now, before we handle the next message. This may release the
+          // import, so don't touch `import` afterwards.
+          auto promise = kj::addRef(c);
+          promise->resolve(kj::mv(replacement), false);
         } else {
-          fulfiller->fulfill(kj::mv(replacement));
+          // Nobody is using the promise any more.
         }
       } else if (import.importClient != kj::none) {
         // It appears this is a valid entry on the import table, but was not expected to be a
