@@ -3394,6 +3394,160 @@ kj::Promise<void> RpcFuzzObject::newObject(NewObjectContext context) {
   return request.send().ignoreResult();
 }
 
+KJ_TEST("embargo when a forwarded tail call returns before calls pipelined on it arrive") {
+  // x calls y.tailEcho(via = y's import of z's bootstrap, cap = y's bootstrap). y tail-calls
+  // `via.echo(cap)` on to z, and z echoes y's bootstrap. y forwarded call 0, which x pipelined on
+  // the result, to z, so when z's response arrives, y embargoes its pipelined capability until
+  // z has reflected call 0 back. y returns to x right away, though, and the results it copies
+  // from z's response name y's bootstrap directly. A later call must not go straight to it
+  // ahead of call 0.
+  RpcFuzzState state;
+  TestContext context;
+  context.network.handoffDisabled = true;
+  auto& ws = context.waitScope;
+
+  test::TestRpcFuzz::Client yObject = kj::heap<RpcFuzzObject>(state);
+  auto& z = context.initVat("z", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto& y = context.initVat("y", yObject);
+  auto& x = context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto yRoot = x.connect<test::TestRpcFuzz>("y");
+  auto zRootFromY = y.connect<test::TestRpcFuzz>("z");
+
+  // Make sure the connections are up, and have y hold its import of z's bootstrap so that x can
+  // fetch it.
+  fuzzSeq(yRoot, 100, 0).wait(ws);
+  fuzzSeq(zRootFromY, 101, 0).wait(ws);
+  {
+    auto request = yObject.holdRequest();
+    request.setCap(zRootFromY);
+    request.send().wait(ws);
+  }
+  auto via = yRoot.getHeldRequest().send().wait(ws).getCap();
+
+  // Hold y's messages to z after the forwarded echo, so that z returns before call 0 reaches it,
+  // and call 0 is still on its way when x makes call 1.
+  auto& yToZ = KJ_ASSERT_NONNULL(y.vatNetwork.getConnectionTo(z.vatNetwork));
+  yToZ.blockAfter([](rpc::Message::Reader message) {
+    return message.isCall() &&
+        message.getCall().getInterfaceId() == typeId<test::TestRpcFuzz>() &&
+        message.getCall().getMethodId() == 1;
+  });
+
+  auto request = yRoot.tailEchoRequest();
+  request.setVia(via);
+  request.setCap(yRoot);
+  auto promise = request.send();
+  auto pipelined = promise.getCap();
+
+  auto call0 = fuzzSeq(pipelined, 1, 0);
+  ws.poll();
+  auto call1 = fuzzSeq(pipelined, 1, 1);
+  ws.poll();
+
+  yToZ.unblock();
+  call0.wait(ws);
+  call1.wait(ws);
+  promise.wait(ws);
+
+  KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
+}
+
+class TailCallAliasesImpl final: public test::TestTailCallAliases::Server {
+public:
+  explicit TailCallAliasesImpl(test::TestRpcFuzz::Client object): object(kj::mv(object)) {}
+
+  kj::Maybe<test::TestTailCallAliases::Client> via;
+  // Where `tailEchoTwice()` sends its tail call.
+
+protected:
+  kj::Promise<void> echoTwice(EchoTwiceContext context) override {
+    auto cap = context.getParams().getCap();
+    auto results = context.getResults();
+    results.setA(cap);
+    results.setB(cap);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> tailEchoTwice(TailEchoTwiceContext context) override {
+    auto request = KJ_ASSERT_NONNULL(via).echoTwiceRequest();
+    request.setCap(object);
+    return context.tailCall(kj::mv(request));
+  }
+
+private:
+  test::TestRpcFuzz::Client object;
+};
+
+void testForwardedTailCallFields(bool viaAnotherSystem) {
+  // x calls y.tailEchoTwice(), and y tail-calls z.echoTwice(cap = y's own object), either over its
+  // own connection to z or, if `viaAnotherSystem`, through w, another vat in y's process with an
+  // `RpcSystem` of its own. z returns y's object in fields `a` and `b`. x pipelined calls on each
+  // field, which were forwarded to z, so when z's response arrives, each pipelined capability
+  // stays behind an embargo until z has reflected its calls back. y returns to x right away,
+  // though, and the results it copies from z's response name y's object directly. Later calls on
+  // each field must not go straight to it ahead of the earlier ones.
+  RpcFuzzState state;
+  TestContext context;
+  context.network.handoffDisabled = true;
+  auto& ws = context.waitScope;
+
+  auto yServer = kj::heap<TailCallAliasesImpl>(kj::heap<RpcFuzzObject>(state));
+  auto& yAliases = *yServer;
+  auto& z = context.initVat("z", test::TestTailCallAliases::Client(
+      kj::heap<TailCallAliasesImpl>(kj::heap<RpcFuzzObject>(state))));
+  auto& y = context.initVat("y", test::TestTailCallAliases::Client(kj::mv(yServer)));
+  auto& w = context.initVat("w", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto& x = context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto yRoot = x.connect<test::TestTailCallAliases>("y");
+  auto& forwarder = viaAnotherSystem ? w : y;
+  auto zRoot = forwarder.connect<test::TestTailCallAliases>("z");
+  yRoot.whenResolved().wait(ws);
+  zRoot.whenResolved().wait(ws);
+  yAliases.via = zRoot;
+
+  // Hold the forwarder's messages to z after the forwarded call, so that z returns before the
+  // pipelined calls reach it, and they are still on their way when x makes the later calls.
+  auto& toZ = KJ_ASSERT_NONNULL(forwarder.vatNetwork.getConnectionTo(z.vatNetwork));
+  toZ.blockAfter([](rpc::Message::Reader message) {
+    return message.isCall() &&
+        message.getCall().getInterfaceId() == typeId<test::TestTailCallAliases>() &&
+        message.getCall().getMethodId() == 0;
+  });
+
+  auto promise = yRoot.tailEchoTwiceRequest().send();
+  auto a = promise.getA();
+  auto b = promise.getB();
+  auto a0 = fuzzSeq(a, 1, 0);
+  auto b0 = fuzzSeq(b, 2, 0);
+  auto response = promise.wait(ws);
+
+  // Each field must have its own capability, which stays behind the calls pipelined on that
+  // field. If both fields returned the same one, calls on one of them would follow the other's.
+  auto returnedA = response.getA();
+  auto returnedB = response.getB();
+  KJ_EXPECT(ClientHook::from(returnedA).get() != ClientHook::from(returnedB).get());
+
+  auto a1 = fuzzSeq(returnedA, 1, 1);
+  auto b1 = fuzzSeq(returnedB, 2, 1);
+  ws.poll();
+
+  toZ.unblock();
+  a0.wait(ws);
+  b0.wait(ws);
+  a1.wait(ws);
+  b1.wait(ws);
+
+  KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
+}
+
+KJ_TEST("embargo each field when a forwarded tail call returns one capability in two fields") {
+  testForwardedTailCallFields(false);
+}
+
+KJ_TEST("embargo when a tail call forwarded through another RpcSystem returns early") {
+  testForwardedTailCallFields(true);
+}
+
 // Randomized test of call ordering and completion.
 //
 // Each run sets up a few vats that each serve a `TestRpcFuzz` object, then performs a random
