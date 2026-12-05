@@ -3394,6 +3394,57 @@ kj::Promise<void> RpcFuzzObject::newObject(NewObjectContext context) {
   return request.send().ignoreResult();
 }
 
+KJ_TEST("promise resolves to our answer's pipelined promise that has already resolved") {
+  // y calls x.echo(cap = E, delayed), so x's answer pipelines its `cap` field to x's import of y's
+  // promise E. y resolves E, and x's import resolves. Then y resolves another promise P, which x
+  // holds, to its pipelined capability on that answer, and describes it as `receiverAnswer`. That
+  // names x's import of E, which has already resolved, but it's no `senderPromise`, so it's no
+  // protocol error.
+  RpcFuzzState state;
+  TestContext context;
+  context.network.handoffDisabled = true;
+  auto& ws = context.waitScope;
+
+  test::TestRpcFuzz::Client yLocalRoot = kj::heap<RpcFuzzObject>(state);
+  auto& y = context.initVat("y", yLocalRoot);
+  context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto xRoot = y.connect<test::TestRpcFuzz>("x");
+  fuzzSeq(xRoot, 100, 0).wait(ws);
+
+  auto pPaf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+  {
+    auto request = xRoot.holdRequest();
+    request.setCap(kj::mv(pPaf.promise));
+    request.send().wait(ws);
+  }
+
+  constexpr uint64_t RELEASE_HANDLE = 200;
+  auto ePaf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+  auto request = xRoot.echoRequest();
+  request.setCap(kj::mv(ePaf.promise));
+  request.setDelayed(true);
+  request.setReleaseHandle(RELEASE_HANDLE);
+  auto echo = request.send();
+  auto pipelined = echo.getCap();
+  ws.poll();
+
+  ePaf.fulfiller->fulfill(kj::cp(yLocalRoot));
+  ws.poll();
+  pPaf.fulfiller->fulfill(kj::cp(pipelined));
+  ws.poll();
+
+  // The connection still works, and the echo returns once released.
+  fuzzSeq(xRoot, 100, 1).wait(ws);
+  fuzzSeq(yLocalRoot, RELEASE_HANDLE, 0).wait(ws);
+  echo.wait(ws);
+  KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
+
+  // x holds P, which resolves to x's import of y's bootstrap. Drop it.
+  {
+    auto request = xRoot.holdRequest();
+    request.send().wait(ws);
+  }
+}
 // Randomized test of call ordering and completion.
 //
 // Each run sets up a few vats that each serve a `TestRpcFuzz` object, then performs a random
