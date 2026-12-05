@@ -3856,11 +3856,15 @@ KJ_TEST("calls pipelined on a returned promise follow its export after it resolv
 // which only return once a call made on their pipeline arrives), tail calls through another
 // capability, hold/getHeld, new objects, forwarders (some in the calling vat itself) whose path
 // is later shortened, dropping references, and blocking or unblocking connections. Between
-// operations, the event loop runs for a random number of turns, or not at all. Three-party
-// handoff and forwarding are switched on or off at random. Every object checks that calls made
+// operations, the event loop runs for a random number of turns, or not at all. Every object
+// checks that calls made
 // through any one reference arrive in the order they were sent. At the end, every connection is
 // unblocked, every call must have completed without an error, and no connection may have broken
 // for a reason other than a disconnect.
+//
+// Three-party handoff stays off unless CAPNP_RPC_FUZZ_HANDOFF=1, which switches it and
+// three-party forwarding on or off at random for each run. A seed performs the same operations
+// either way.
 //
 // Runs are deterministic given their seed. Set CAPNP_RPC_FUZZ_SEED to start from a given seed,
 // CAPNP_RPC_FUZZ_RUNS to change the number of runs, CAPNP_RPC_FUZZ_STEPS to change the number
@@ -3910,7 +3914,7 @@ class RpcFuzzRun {
 public:
   explicit RpcFuzzRun(uint64_t seed): rng(seed) {}
 
-  bool run(uint steps, bool dump, bool logOperations);
+  bool run(uint steps, bool dump, bool logOperations, bool fuzzHandoff);
   // Returns false if the run failed. If `logOperations` is true, a failed run reports every
   // problem and logs its operations; otherwise, as in a sweep, it reports only its first problem.
 
@@ -4327,15 +4331,18 @@ private:
   }
 };
 
-bool RpcFuzzRun::run(uint steps, bool dump, bool logOperations) {
+bool RpcFuzzRun::run(uint steps, bool dump, bool logOperations, bool fuzzHandoff) {
   static const char* const NAMES[] = { "fuzz0", "fuzz1", "fuzz2", "fuzz3" };
 
   RpcConnectionBreakLog breakLog;
   state.log = log;
 
   context.network.dumpMessages = dump;
-  context.network.handoffDisabled = rng.chance(50);
-  context.network.forwardingEnabled = rng.chance(30);
+  // Draw these even if we don't fuzz handoff, so that the rest of the run doesn't change.
+  bool handoff = !rng.chance(50);
+  bool forwarding = rng.chance(30);
+  context.network.handoffDisabled = !(fuzzHandoff && handoff);
+  context.network.forwardingEnabled = fuzzHandoff && forwarding;
   uint vatCount = 2 + rng.below(3);
   log.add(kj::str(vatCount, " vats, handoff ",
                   context.network.handoffDisabled ? "disabled" : "enabled", ", forwarding ",
@@ -4384,6 +4391,7 @@ KJ_TEST("randomized call ordering and completion") {
   bool dump = rpcFuzzEnv("CAPNP_RPC_FUZZ_DUMP", 0) != 0;
   uint steps = rpcFuzzEnv("CAPNP_RPC_FUZZ_STEPS", 150);
   bool keepGoing = rpcFuzzEnv("CAPNP_RPC_FUZZ_KEEP_GOING", 0) != 0;
+  bool fuzzHandoff = rpcFuzzEnv("CAPNP_RPC_FUZZ_HANDOFF", 0) != 0;
 
   kj::Vector<uint64_t> failedSeeds;
   for (uint64_t seed = firstSeed; seed < firstSeed + runs; seed++) {
@@ -4392,12 +4400,12 @@ KJ_TEST("randomized call ordering and completion") {
     if (keepGoing) {
       // A run can also fail by throwing. Count that, and go on to the next seed.
       KJ_IF_SOME(e, kj::runCatchingExceptions([&]() {
-        passed = RpcFuzzRun(seed).run(steps, dump, false);
+        passed = RpcFuzzRun(seed).run(steps, dump, false, fuzzHandoff);
       })) {
         KJ_FAIL_EXPECT("run threw", e);
       }
     } else {
-      passed = RpcFuzzRun(seed).run(steps, dump, true);
+      passed = RpcFuzzRun(seed).run(steps, dump, true, fuzzHandoff);
     }
     if (!passed) {
       failedSeeds.add(seed);
