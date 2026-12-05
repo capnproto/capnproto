@@ -637,6 +637,9 @@ public:
     KJ_IF_SOME(s, server) {
       s->thisHook = kj::none;
     }
+    KJ_IF_SOME(link, embargoLink) {
+      link->client = kj::none;
+    }
   }
 
   bool isRevocable() {
@@ -689,7 +692,9 @@ public:
     //
     // Note also that QueuedClient depends on this evalLater() to ensure that pipelined calls don't
     // complete before 'whenMoreResolved()' promises resolve.
-    auto promise = kj::evalLater([this,interfaceId,methodId,contextPtr]() {
+    auto promise = kj::evalLater(
+        [this,interfaceId,methodId,contextPtr,pending=PendingCall(*this)]() mutable {
+      pending.dispatched();
       if (blocked) {
         return kj::newAdaptedPromise<kj::Promise<void>, BlockedCall>(
             *this, interfaceId, methodId, *contextPtr);
@@ -859,12 +864,28 @@ private:
       return promise.then([this](Capability::Client&& cap) {
         auto hook = ClientHook::from(kj::mv(cap));
 
-        if (blocked) {
-          // This is a streaming interface and we have some calls queued up as a result. We cannot
-          // resolve directly to the new shorter path because this may allow new calls to hop
-          // the queue -- we need to embargo new calls until the queue clears out.
-          auto promise = kj::newAdaptedPromise<kj::Promise<void>, BlockedCall>(*this)
-              .then([hook = kj::mv(hook)]() mutable { return kj::mv(hook); });
+        if (blocked || pendingCalls > 0) {
+          // New calls made directly on the shorter path could overtake calls we haven't passed to
+          // the server yet: calls queued behind a streaming call that is still blocking, and calls
+          // still waiting in call()'s evalLater() to be dispatched. Embargo new calls until all of
+          // those have been dispatched. Our own evalLater() runs after the waiting calls', which
+          // then join the stream queue if it's blocked, so we then wait for the queue to clear out.
+          // Checking `blocked` now instead would queue our barrier ahead of them.
+          //
+          // The promise client we resolve to may outlive us, since callers can reach it through
+          // getResolved(), so the embargo reaches us through a link that our destructor clears.
+          // It must not hold a reference to us: we hold the promise client, so once nobody else
+          // held either, the embargo would destroy the promise client while it resolves.
+          auto& link = *embargoLink.emplace(kj::refcounted<EmbargoLink>(*this));
+          auto promise = kj::evalLater([link = kj::addRef(link)]() -> kj::Promise<void> {
+            KJ_IF_SOME(client, link->client) {
+              if (client.blocked) {
+                return kj::newAdaptedPromise<kj::Promise<void>, BlockedCall>(client);
+              }
+            }
+            // If we're gone, so are the calls we waited for, since each held a reference to us.
+            return kj::READY_NOW;
+          }).then([hook = kj::mv(hook)]() mutable { return kj::mv(hook); });
           hook = newLocalPromiseClient(kj::mv(promise));
         }
 
@@ -945,6 +966,36 @@ private:
   private:
     kj::Maybe<LocalClient&> client;
   };
+
+  class PendingCall {
+    // Counts a call made through call() as pending until it is dispatched.
+
+  public:
+    PendingCall(LocalClient& client): client(client) { ++client.pendingCalls; }
+    PendingCall(PendingCall&& other): client(other.client) { other.client = kj::none; }
+    KJ_DISALLOW_COPY(PendingCall);
+    ~PendingCall() noexcept(false) { dispatched(); }
+
+    void dispatched() {
+      KJ_IF_SOME(c, client) {
+        --c.pendingCalls;
+        client = kj::none;
+      }
+    }
+
+  private:
+    kj::Maybe<LocalClient&> client;
+  };
+
+  uint pendingCalls = 0;
+  // Number of calls made through call() that are waiting in its evalLater() to be dispatched.
+
+  struct EmbargoLink: public kj::Refcounted {
+    // Lets the embargo in startResolveTask() reach us until we're destroyed.
+    explicit EmbargoLink(LocalClient& client): client(client) {}
+    kj::Maybe<LocalClient&> client;
+  };
+  kj::Maybe<kj::Own<EmbargoLink>> embargoLink;
 
   bool blocked = false;
   kj::Maybe<kj::Exception> brokenException;
