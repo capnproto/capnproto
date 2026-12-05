@@ -3279,6 +3279,8 @@ public:
   kj::Promise<void> hold(HoldContext context) override;
   kj::Promise<void> getHeld(GetHeldContext context) override;
   kj::Promise<void> newObject(NewObjectContext context) override;
+  kj::Promise<void> streamSeq(StreamSeqContext context) override;
+  kj::Promise<void> forward(ForwardContext context) override;
 
 private:
   RpcFuzzState& state;
@@ -3286,11 +3288,53 @@ private:
   kj::Maybe<test::TestRpcFuzz::Client> held;
   kj::ListLink<RpcFuzzObject> link;
 
+  void checkSeq(uint64_t handle, uint32_t seq);
+
+  friend struct RpcFuzzState;
+};
+
+class RpcFuzzForwarder final: public test::TestRpcFuzz::Server {
+  // Passes every call on to `target`. Its shortenPath() resolves to `target` once the test calls
+  // shorten(), after which a caller may skip it and call `target` directly, as a ByteStream does
+  // once it has found a shorter path. Calls made through one reference must still arrive in
+  // order.
+public:
+  RpcFuzzForwarder(RpcFuzzState& state, test::TestRpcFuzz::Client target);
+  ~RpcFuzzForwarder() noexcept(false);
+
+  uint getId() { return id; }
+  bool isShortened() { return shortened; }
+  void shorten() {
+    shortened = true;
+    shortenFulfiller->fulfill();
+  }
+
+  kj::Maybe<kj::Promise<Capability::Client>> shortenPath() override {
+    return KJ_ASSERT_NONNULL(kj::mv(shortenPromise), "shortenPath() called twice")
+        .then([this]() -> Capability::Client { return target; });
+  }
+
+  DispatchCallResult dispatchCall(uint64_t interfaceId, uint16_t methodId,
+                                  CallContext<AnyPointer, AnyPointer> context) override;
+
+private:
+  RpcFuzzState& state;
+  uint id;
+  test::TestRpcFuzz::Client target;
+  bool shortened = false;
+  kj::Own<kj::PromiseFulfiller<void>> shortenFulfiller;
+  kj::Maybe<kj::Promise<void>> shortenPromise;
+  kj::ListLink<RpcFuzzForwarder> link;
+
   friend struct RpcFuzzState;
 };
 
 struct RpcFuzzState {
   kj::List<RpcFuzzObject, &RpcFuzzObject::link> objects;
+  kj::List<RpcFuzzForwarder, &RpcFuzzForwarder::link> forwarders;
+  uint nextForwarderId = 1;
+  kj::Maybe<kj::Vector<kj::String>&> log;
+  // The run's log of operations, for objects to add to.
   kj::HashMap<uint64_t, kj::Vector<kj::Own<kj::PromiseFulfiller<void>>>> releaseWaiters;
   kj::HashSet<uint64_t> released;
   kj::Vector<kj::String> violations;
@@ -3326,8 +3370,18 @@ RpcFuzzObject::~RpcFuzzObject() noexcept(false) {
 
 kj::Promise<void> RpcFuzzObject::seq(SeqContext context) {
   auto params = context.getParams();
-  uint64_t handle = params.getHandle();
-  uint32_t seq = params.getSeq();
+  checkSeq(params.getHandle(), params.getSeq());
+  return kj::READY_NOW;
+}
+
+kj::Promise<void> RpcFuzzObject::streamSeq(StreamSeqContext context) {
+  auto params = context.getParams();
+  checkSeq(params.getHandle(), params.getSeq());
+  // Stay in flight for a turn, so that a local object queues the calls made after this one.
+  return kj::evalLater([]() {});
+}
+
+void RpcFuzzObject::checkSeq(uint64_t handle, uint32_t seq) {
   auto& expected = nextSeq.findOrCreate(handle, [&]() -> decltype(nextSeq)::Entry {
     return {handle, 0};
   });
@@ -3337,7 +3391,6 @@ kj::Promise<void> RpcFuzzObject::seq(SeqContext context) {
   }
   expected = seq + 1;
   state.signal(handle);
-  return kj::READY_NOW;
 }
 
 kj::Promise<void> RpcFuzzObject::echo(EchoContext context) {
@@ -3383,6 +3436,44 @@ kj::Promise<void> RpcFuzzObject::getHeld(GetHeldContext context) {
 kj::Promise<void> RpcFuzzObject::newObject(NewObjectContext context) {
   context.getResults().setCap(test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
   return kj::READY_NOW;
+}
+
+kj::Promise<void> RpcFuzzObject::forward(ForwardContext context) {
+  context.getResults().setCap(test::TestRpcFuzz::Client(
+      kj::heap<RpcFuzzForwarder>(state, context.getParams().getCap())));
+  return kj::READY_NOW;
+}
+
+RpcFuzzForwarder::RpcFuzzForwarder(RpcFuzzState& state, test::TestRpcFuzz::Client target)
+    : state(state), id(state.nextForwarderId++), target(kj::mv(target)) {
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  shortenFulfiller = kj::mv(paf.fulfiller);
+  shortenPromise = kj::mv(paf.promise);
+  state.forwarders.add(*this);
+  KJ_IF_SOME(log, state.log) {
+    log.add(kj::str("forwarder ", id, " created"));
+  }
+}
+
+RpcFuzzForwarder::~RpcFuzzForwarder() noexcept(false) {
+  state.forwarders.remove(*this);
+}
+
+constexpr uint16_t STREAM_SEQ_METHOD = 6;
+// The ordinal of `TestRpcFuzz.streamSeq` in test.capnp.
+
+Capability::Server::DispatchCallResult RpcFuzzForwarder::dispatchCall(
+    uint64_t interfaceId, uint16_t methodId, CallContext<AnyPointer, AnyPointer> context) {
+  // Passes the call on as it arrives, as a ByteStream that has found a shorter path does.
+  auto params = context.getParams();
+  auto request = target.typelessRequest(interfaceId, methodId, params.targetSize(), {});
+  request.set(params);
+  if (interfaceId == typeId<test::TestRpcFuzz>() && methodId == STREAM_SEQ_METHOD) {
+    // A streaming call stays in flight until the target completes it.
+    context.releaseParams();
+    return { request.send().ignoreResult(), true };
+  }
+  return { context.tailCall(kj::mv(request)), false };
 }
 
 [[maybe_unused]] kj::Promise<void> fuzzSeq(
@@ -3712,18 +3803,22 @@ KJ_TEST("pipelined call after returning results that a tail call back to us hand
 // Randomized test of call ordering and completion.
 //
 // Each run sets up a few vats that each serve a `TestRpcFuzz` object, then performs a random
-// sequence of operations from the vats: ordered calls, echoes (some of which only return once a
-// call made on their pipeline arrives), tail calls through another capability, hold/getHeld,
-// new objects, dropping references, and blocking or unblocking connections. Three-party handoff
-// and forwarding are switched on or off at random. Every object checks that calls made through
-// any one reference arrive in the order they were sent. At the end, every connection is
+// sequence of operations from the vats: ordered calls (some of them streaming), echoes (some of
+// which only return once a call made on their pipeline arrives), tail calls through another
+// capability, hold/getHeld, new objects, forwarders (some in the calling vat itself) whose path
+// is later shortened, dropping references, and blocking or unblocking connections. Between
+// operations, the event loop runs for a random number of turns, or not at all. Three-party
+// handoff and forwarding are switched on or off at random. Every object checks that calls made
+// through any one reference arrive in the order they were sent. At the end, every connection is
 // unblocked, every call must have completed without an error, and no connection may have broken
 // for a reason other than a disconnect.
 //
 // Runs are deterministic given their seed. Set CAPNP_RPC_FUZZ_SEED to start from a given seed,
 // CAPNP_RPC_FUZZ_RUNS to change the number of runs, CAPNP_RPC_FUZZ_STEPS to change the number
 // of operations per run, and CAPNP_RPC_FUZZ_DUMP=1 to dump every message sent. A run's first N
-// operations don't depend on the number of steps, so lowering it shrinks a failing run.
+// operations don't depend on the number of steps, so lowering it shrinks a failing run. The test
+// stops at the first failed run and logs its operations, unless CAPNP_RPC_FUZZ_KEEP_GOING=1,
+// which makes it run them all and list the seeds that failed, to compare sweeps.
 //
 // The test doesn't run by default yet, because it still finds bugs. Set CAPNP_RPC_FUZZ_RUNS to
 // run it, and sweep many seeds after changing anything that affects ordering.
@@ -3766,8 +3861,8 @@ class RpcFuzzRun {
 public:
   explicit RpcFuzzRun(uint64_t seed): rng(seed) {}
 
-  bool run(uint steps, bool dump);
-  // Returns false if the run failed.
+  bool run(uint steps, bool dump, bool logOperations);
+  // Returns false if the run failed. If `logOperations` is true, a failed run logs its operations.
 
 private:
   struct Handle {
@@ -3783,6 +3878,8 @@ private:
     // resolution. A promise cycle like that never resolves, and calls made on it get forwarded
     // around it forever.
     uint32_t nextSeq = 0;
+    kj::Maybe<uint> forwarderId;
+    // Set if this is the vat's own reference to a forwarder in the vat.
   };
 
   struct FuzzVat {
@@ -3861,12 +3958,20 @@ private:
 
   void callSeq(FuzzVat& vat, uint index) {
     auto& handle = vat.handles[index];
-    auto request = handle.cap.seqRequest();
-    request.setHandle(handle.id);
     uint seq = handle.nextSeq++;
-    request.setSeq(seq);
     // Build the description before sending, since sending invalidates the request.
-    track(kj::str(vat.name, ": call ", seq, " on handle ", handle.id), request.send());
+    if (rng.chance(25)) {
+      auto request = handle.cap.streamSeqRequest();
+      request.setHandle(handle.id);
+      request.setSeq(seq);
+      track(kj::str(vat.name, ": streaming call ", seq, " on handle ", handle.id),
+            request.send().then([]() { return true; }));
+    } else {
+      auto request = handle.cap.seqRequest();
+      request.setHandle(handle.id);
+      request.setSeq(seq);
+      track(kj::str(vat.name, ": call ", seq, " on handle ", handle.id), request.send());
+    }
   }
 
   void echo(FuzzVat& vat) {
@@ -3928,6 +4033,89 @@ private:
              target.cap.newObjectRequest().send());
   }
 
+  void forward(FuzzVat& vat) {
+    auto& target = vat.handles[pick(vat)];
+    auto& cap = vat.handles[pick(vat)];
+    uint64_t id = nextHandleId++;
+    auto request = target.cap.forwardRequest();
+    request.setCap(cap.cap);
+    auto description = kj::str(vat.name, ": handle ", id, " = forward(handle ", cap.id,
+                               ") on handle ", target.id);
+    trackCap(vat, id, false, target.dependsOnHeld || cap.dependsOnHeld, kj::mv(description),
+             request.send());
+  }
+
+  void localForward(FuzzVat& vat) {
+    // Makes a forwarder in this vat itself, so that the vat's own calls reach it without going
+    // through RPC: a local client passes each one to the forwarder on a later turn, which leaves
+    // a window in which the forwarder can be shortened while a call is still waiting.
+    auto& cap = vat.handles[pick(vat)];
+    uint64_t id = nextHandleId++;
+    log.add(kj::str(vat.name, ": handle ", id, " = local forwarder to handle ", cap.id));
+    auto forwarder = kj::heap<RpcFuzzForwarder>(state, cap.cap);
+    uint forwarderId = forwarder->getId();
+    bool dependsOnHeld = cap.dependsOnHeld;
+    addHandle(vat, id, kj::mv(forwarder), false, dependsOnHeld);
+    vat.handles.back().forwarderId = forwarderId;
+  }
+
+  kj::Maybe<RpcFuzzForwarder&> findForwarder(uint id) {
+    for (auto& forwarder: state.forwarders) {
+      if (forwarder.getId() == id) return forwarder;
+    }
+    return kj::none;
+  }
+
+  void shorten(FuzzVat& vat) {
+    // Lets callers of a forwarder that hasn't been shortened yet skip it. Half the time, if this
+    // vat has one of its own, it shortens that one between two calls on it, letting the event
+    // loop run a few turns before the second: the first call may still be waiting to reach the
+    // forwarder when the second one takes the shorter path.
+    kj::Vector<uint> local;
+    for (auto i: kj::indices(vat.handles)) {
+      KJ_IF_SOME(id, vat.handles[i].forwarderId) {
+        KJ_IF_SOME(forwarder, findForwarder(id)) {
+          if (!forwarder.isShortened()) local.add(i);
+        }
+      }
+    }
+    if (!local.empty() && rng.chance(50)) {
+      uint index = local[rng.below(local.size())];
+      auto& forwarder = KJ_ASSERT_NONNULL(
+          findForwarder(KJ_ASSERT_NONNULL(vat.handles[index].forwarderId)));
+      callSeq(vat, index);
+      log.add(kj::str("shorten forwarder ", forwarder.getId()));
+      forwarder.shorten();
+      uint turns = rng.below(4);
+      log.add(kj::str("run ", turns, " turns"));
+      if (turns > 0) context.waitScope.poll(turns);
+      callSeq(vat, index);
+      return;
+    }
+
+    kj::Vector<RpcFuzzForwarder*> candidates;
+    for (auto& forwarder: state.forwarders) {
+      if (!forwarder.isShortened()) candidates.add(&forwarder);
+    }
+    if (candidates.empty()) return;
+    auto& forwarder = *candidates[rng.below(candidates.size())];
+    log.add(kj::str("shorten forwarder ", forwarder.getId()));
+    forwarder.shorten();
+  }
+
+  void pause() {
+    // Lets the event loop run between operations: not at all, a few turns, or until a yield.
+    // Running only a few turns lets an operation land between the events of one resolution.
+    uint choice = rng.below(4);
+    if (choice == 3) {
+      context.waitScope.poll(1 + rng.below(3));
+    } else {
+      for (uint yields = choice; yields > 0; yields--) {
+        kj::yield().wait(context.waitScope);
+      }
+    }
+  }
+
   void drop(FuzzVat& vat) {
     if (vat.handles.size() <= 2) return;
     uint index = pick(vat);
@@ -3966,21 +4154,27 @@ private:
     }
 
     uint op = rng.below(100);
-    if (op < 35) {
+    if (op < 33) {
       callSeq(vat, pick(vat));
-    } else if (op < 47) {
+    } else if (op < 44) {
       echo(vat);
-    } else if (op < 55) {
+    } else if (op < 51) {
       tailEcho(vat);
-    } else if (op < 61) {
+    } else if (op < 56) {
       hold(vat);
-    } else if (op < 67) {
+    } else if (op < 61) {
       getHeld(vat);
-    } else if (op < 72) {
+    } else if (op < 65) {
       newObject(vat);
-    } else if (op < 80) {
+    } else if (op < 69) {
+      forward(vat);
+    } else if (op < 73) {
+      localForward(vat);
+    } else if (op < 78) {
+      shorten(vat);
+    } else if (op < 86) {
       drop(vat);
-    } else if (op < 94) {
+    } else if (op < 96) {
       toggleBlock();
     } else {
       poll();
@@ -4047,10 +4241,11 @@ private:
   }
 };
 
-bool RpcFuzzRun::run(uint steps, bool dump) {
+bool RpcFuzzRun::run(uint steps, bool dump, bool logOperations) {
   static const char* const NAMES[] = { "fuzz0", "fuzz1", "fuzz2", "fuzz3" };
 
   RpcConnectionBreakLog breakLog;
+  state.log = log;
 
   context.network.dumpMessages = dump;
   context.network.handoffDisabled = rng.chance(50);
@@ -4078,18 +4273,18 @@ bool RpcFuzzRun::run(uint steps, bool dump) {
 
   for (uint i = 0; i < steps && !livelocked; i++) {
     step();
-    for (uint yields = rng.below(3); yields > 0; yields--) {
-      kj::yield().wait(context.waitScope);
-    }
+    pause();
   }
 
   settle();
   bool ok = check();
-  for (auto& message: breakLog.breaks) {
+  // Take the messages first: reporting one logs its text, which the break log would record again.
+  auto breaks = kj::mv(breakLog.breaks);
+  for (auto& message: breaks) {
     KJ_FAIL_EXPECT("a connection broke", message);
     ok = false;
   }
-  if (!ok) {
+  if (!ok && logOperations) {
     KJ_LOG(WARNING, "operations in the failed run", kj::strArray(log, "\n"));
   }
   cleanUp();
@@ -4106,11 +4301,29 @@ KJ_TEST("randomized call ordering and completion") {
   uint64_t runs = rpcFuzzEnv("CAPNP_RPC_FUZZ_RUNS", 0);
   bool dump = rpcFuzzEnv("CAPNP_RPC_FUZZ_DUMP", 0) != 0;
   uint steps = rpcFuzzEnv("CAPNP_RPC_FUZZ_STEPS", 150);
+  bool keepGoing = rpcFuzzEnv("CAPNP_RPC_FUZZ_KEEP_GOING", 0) != 0;
 
+  kj::Vector<uint64_t> failedSeeds;
   for (uint64_t seed = firstSeed; seed < firstSeed + runs; seed++) {
     KJ_CONTEXT(seed);
-    RpcFuzzRun run(seed);
-    if (!run.run(steps, dump)) break;
+    bool passed = false;
+    if (keepGoing) {
+      // A run can also fail by throwing. Count that, and go on to the next seed.
+      KJ_IF_SOME(e, kj::runCatchingExceptions([&]() {
+        passed = RpcFuzzRun(seed).run(steps, dump, false);
+      })) {
+        KJ_FAIL_EXPECT("run threw", e);
+      }
+    } else {
+      passed = RpcFuzzRun(seed).run(steps, dump, true);
+    }
+    if (!passed) {
+      failedSeeds.add(seed);
+      if (!keepGoing) break;
+    }
+  }
+  if (keepGoing && !failedSeeds.empty()) {
+    KJ_FAIL_EXPECT("failed runs", failedSeeds.size(), runs, kj::strArray(failedSeeds, " "));
   }
 }
 

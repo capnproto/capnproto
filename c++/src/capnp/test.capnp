@@ -866,6 +866,14 @@ interface TestRpcFuzz {
   # Returns the capability last passed to `hold()`, or a new object if there is none.
 
   newObject @5 () -> CapResult;
+
+  streamSeq @6 (handle :UInt64, seq :UInt32) -> stream;
+  # Like `seq`, in the same sequence, but a streaming call that completes a turn after it
+  # arrives. A local object queues the calls made after it until then.
+
+  forward @7 (cap :TestRpcFuzz) -> CapResult;
+  # Returns a new object that passes every call on to `cap`, and whose `shortenPath()`
+  # resolves to `cap` when the test chooses, so that calls can then go to `cap` directly.
 }
 
 interface TestStreaming $Cxx.allowCancellation {
