@@ -1232,6 +1232,226 @@ KJ_TEST("promise client doesn't forward a queued call whose promise was dropped"
   KJ_EXPECT(keptCall.wait(waitScope).getN() == 0);
 }
 
+class ForwardingCallOrder final: public test::TestCallOrder::Server {
+  // Forwards calls to `target`, and lets callers call `target` directly once `whenShortened`
+  // resolves.
+
+public:
+  ForwardingCallOrder(test::TestCallOrder::Client target, kj::Promise<void> whenShortened)
+      : target(kj::mv(target)), whenShortened(kj::mv(whenShortened)) {}
+
+  kj::Maybe<kj::Promise<Capability::Client>> shortenPath() override {
+    return whenShortened.then([this]() -> Capability::Client {
+      return target;
+    });
+  }
+
+  kj::Promise<void> getCallSequence(GetCallSequenceContext context) override {
+    ++forwardedCount;
+    auto req = target.getCallSequenceRequest();
+    req.setExpected(context.getParams().getExpected());
+    return req.send().then([context](auto&& response) mutable {
+      context.getResults().setN(response.getN());
+    });
+  }
+
+  uint getForwardedCount() { return forwardedCount; }
+
+private:
+  test::TestCallOrder::Client target;
+  kj::Promise<void> whenShortened;
+  uint forwardedCount = 0;
+};
+
+KJ_TEST("local client keeps calls not yet dispatched ahead of calls made on its shorter path") {
+  // A local client passes a call to its server on a later turn of the event loop. A call made
+  // before the client resolves to a shorter path, but not yet passed to the server, reaches the
+  // shorter path through the server. Calls made after the client resolves, directly or through
+  // the client, must not overtake it.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  test::TestCallOrder::Client target = kj::heap<TestCallOrderImpl>();
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  auto ownServer = kj::heap<ForwardingCallOrder>(target, kj::mv(paf.promise));
+  auto& server = *ownServer;
+  test::TestCallOrder::Client client = kj::mv(ownServer);
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto earlyCall = client.getCallSequenceRequest().send();
+  paf.fulfiller->fulfill();
+
+  // Make the later calls on the first turn on which the resolution is visible, before the server
+  // has received the early call.
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+  KJ_ASSERT(server.getForwardedCount() == 0);
+
+  auto directCall = test::TestCallOrder::Client(KJ_ASSERT_NONNULL(hook->getResolved()).addRef())
+      .getCallSequenceRequest().send();
+  auto laterCall = client.getCallSequenceRequest().send();
+
+  KJ_EXPECT(earlyCall.wait(waitScope).getN() == 0);
+  KJ_EXPECT(directCall.wait(waitScope).getN() == 1);
+  KJ_EXPECT(laterCall.wait(waitScope).getN() == 2);
+  KJ_EXPECT(server.getForwardedCount() == 1);
+}
+
+class RecordingStreaming final: public test::TestStreaming::Server {
+  // Records the values streamed to doStreamI(), in the order they arrive.
+
+public:
+  kj::Vector<uint> received;
+
+  kj::Promise<void> doStreamI(DoStreamIContext context) override {
+    received.add(context.getParams().getI());
+    return kj::READY_NOW;
+  }
+};
+
+class GatedForwardingStreaming final: public test::TestStreaming::Server {
+  // Forwards each doStreamI() to `target` once the test releases it, and lets callers call
+  // `target` directly once `whenShortened` resolves.
+
+public:
+  GatedForwardingStreaming(test::TestStreaming::Client target, kj::Promise<void> whenShortened)
+      : target(kj::mv(target)), whenShortened(kj::mv(whenShortened)) {}
+
+  kj::Maybe<kj::Promise<Capability::Client>> shortenPath() override {
+    return whenShortened.then([this]() -> Capability::Client {
+      return target;
+    });
+  }
+
+  kj::Promise<void> doStreamI(DoStreamIContext context) override {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    gates.add(kj::mv(paf.fulfiller));
+    return paf.promise.then([this, i = context.getParams().getI()]() {
+      auto req = target.doStreamIRequest();
+      req.setI(i);
+      return req.send();
+    });
+  }
+
+  kj::Vector<kj::Own<kj::PromiseFulfiller<void>>> gates;
+
+private:
+  test::TestStreaming::Client target;
+  kj::Promise<void> whenShortened;
+};
+
+KJ_TEST("local client keeps calls not yet dispatched behind a blocked stream ahead of its shorter "
+        "path") {
+  // Like the above, but a streaming call is blocking when the client resolves, so the early calls
+  // will join the stream queue once they're dispatched. Calls made on the shorter path must wait
+  // for all of them, not just for the calls that were already queued.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto ownTarget = kj::heap<RecordingStreaming>();
+  auto& target = *ownTarget;
+  test::TestStreaming::Client targetClient = kj::mv(ownTarget);
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  auto ownServer = kj::heap<GatedForwardingStreaming>(targetClient, kj::mv(paf.promise));
+  auto& server = *ownServer;
+  test::TestStreaming::Client client = kj::mv(ownServer);
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto send = [](test::TestStreaming::Client& cap, uint i) {
+    auto req = cap.doStreamIRequest();
+    req.setI(i);
+    return req.send();
+  };
+
+  // The first call blocks the stream.
+  auto call1 = send(client, 1);
+  waitScope.poll();
+  KJ_ASSERT(server.gates.size() == 1);
+
+  // The next two aren't dispatched yet when the client resolves.
+  auto call2 = send(client, 2);
+  auto call3 = send(client, 3);
+  paf.fulfiller->fulfill();
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+  KJ_ASSERT(server.gates.size() == 1);
+
+  auto shorter = test::TestStreaming::Client(KJ_ASSERT_NONNULL(hook->getResolved()).addRef());
+  auto call4 = send(shorter, 4);
+
+  for (uint i = 0; i < 3; i++) {
+    waitScope.poll();
+    KJ_ASSERT(server.gates.size() == i + 1);
+    server.gates[i]->fulfill();
+  }
+  call1.wait(waitScope);
+  call2.wait(waitScope);
+  call3.wait(waitScope);
+  call4.wait(waitScope);
+
+  KJ_EXPECT(target.received.asPtr() == kj::arr(1u, 2u, 3u, 4u).asPtr());
+}
+
+KJ_TEST("local client and its embargoed resolution can be dropped before the embargo lifts") {
+  // When a local client resolves while a call waits to be dispatched, it resolves to a promise
+  // client that embargoes calls. If the call is canceled and every reference to the client is
+  // dropped, the embargo must not be what destroys them.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  test::TestCallOrder::Client target = kj::heap<TestCallOrderImpl>();
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test::TestCallOrder::Client client =
+      kj::heap<ForwardingCallOrder>(target, kj::mv(paf.promise));
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto earlyCall = client.getCallSequenceRequest().send();
+  paf.fulfiller->fulfill();
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+
+  { auto drop = kj::mv(earlyCall); }
+  client = nullptr;
+  hook = nullptr;
+  waitScope.poll();
+
+  KJ_EXPECT(target.getCallSequenceRequest().send().wait(waitScope).getN() == 0);
+}
+
+KJ_TEST("local client's embargoed resolution works after the local client is destroyed") {
+  // Like the above, but a caller keeps the promise client the local client resolved to. The
+  // local client is destroyed before the embargo lifts, so the embargo must not reach it, and
+  // calls through the promise client must still reach the shorter path.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  test::TestCallOrder::Client target = kj::heap<TestCallOrderImpl>();
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test::TestCallOrder::Client client =
+      kj::heap<ForwardingCallOrder>(target, kj::mv(paf.promise));
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto earlyCall = client.getCallSequenceRequest().send();
+  paf.fulfiller->fulfill();
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+
+  test::TestCallOrder::Client resolved(KJ_ASSERT_NONNULL(hook->getResolved()).addRef());
+  { auto drop = kj::mv(earlyCall); }
+  client = nullptr;
+  hook = nullptr;
+
+  KJ_EXPECT(resolved.getCallSequenceRequest().send().wait(waitScope).getN() == 0);
+}
+
 KJ_TEST("Promise<RemotePromise<T>> automatically reduces to RemotePromise<T>") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
