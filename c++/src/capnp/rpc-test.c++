@@ -3641,6 +3641,53 @@ KJ_TEST("embargo when a tail call back to the caller is forwarded to a third vat
   KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
 }
 
+KJ_TEST("promise resolves to a peer's promise that we've just learned has resolved") {
+  // y returns a promise it exports, then resolves it. x resolves its pipelined capability to the
+  // import a few turns after it handles the `Return`, and in the meantime it may handle the
+  // `Resolve` and resolve the import. The peer named the promise before it resolved it, as it must,
+  // so this is no protocol error, and x must resolve the pipelined capability to what the import
+  // resolved to. Release the `Resolve` after every number of turns that could fall in that window.
+  for (uint turns: kj::zeroTo(30)) {
+    KJ_CONTEXT(turns);
+    RpcFuzzState state;
+    TestContext context;
+    context.network.handoffDisabled = true;
+    auto& ws = context.waitScope;
+
+    test::TestRpcFuzz::Client yLocalRoot = kj::heap<RpcFuzzObject>(state);
+    auto& y = context.initVat("y", yLocalRoot);
+    auto& x = context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+    auto yRoot = x.connect<test::TestRpcFuzz>("y");
+    fuzzSeq(yRoot, 100, 0).wait(ws);
+
+    auto paf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+    {
+      auto request = yLocalRoot.holdRequest();
+      request.setCap(kj::mv(paf.promise));
+      request.send().wait(ws);
+    }
+
+    auto& yToX = KJ_ASSERT_NONNULL(y.vatNetwork.getConnectionTo(x.vatNetwork));
+    yToX.block();
+    auto promise = yRoot.getHeldRequest().send();
+    auto pipelined = promise.getCap();
+    ws.poll();
+
+    // Let the `Return` through, but hold the `Resolve` until `turns` turns later.
+    yToX.unblock();
+    yToX.block();
+    paf.fulfiller->fulfill(kj::cp(yLocalRoot));
+    ws.poll(turns);
+    yToX.unblock();
+
+    promise.wait(ws);
+    fuzzSeq(pipelined, 1, 0).wait(ws);
+
+    // y's bootstrap holds a promise that resolves to y's bootstrap. Break the cycle.
+    yLocalRoot.holdRequest().send().wait(ws);
+  }
+}
+
 // Randomized test of call ordering and completion.
 //
 // Each run sets up a few vats that each serve a `TestRpcFuzz` object, then performs a random

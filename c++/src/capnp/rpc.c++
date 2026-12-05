@@ -1357,10 +1357,15 @@ private:
 
     bool promiseResolvedToThis(bool receivedCall) override {
       // Some other promise resolved to *this* promise.
-      KJ_REQUIRE(!isResolved,
-          "peer committed RPC protocol error: a promise cannot resolve to another promise "
-          "where the latter promise is itself already resolved; see "
-          "`CapDescriptor.senderPromise`.");
+      if (isResolved) {
+        // The peer named this promise before it resolved it, as it must (see
+        // `CapDescriptor.senderPromise`), but the other promise resolves to what a message names
+        // a few turns after we handle the message, and we may have handled the `Resolve` in
+        // between. Had the other promise resolved to us first, it would have passed us its
+        // `receivedCall` flag, and our resolution would have applied an embargo if needed. So it
+        // needs an embargo if resolving to what we resolved to would need one.
+        return needsEmbargoToResolveTo(*cap, receivedCall);
+      }
       this->receivedCall = this->receivedCall || receivedCall;
       return false;
     }
@@ -1464,25 +1469,20 @@ private:
     bool receivedCall = false;
     bool isResolved = false;
 
-    kj::Promise<kj::Own<ClientHook>> resolve(kj::Own<ClientHook> replacement) {
-      KJ_ASSERT(!isResolved, "peer committed RPC protocol error: resolved a promise that was "
-          "already resolved");
-      KJ_ASSERT(replacement.get() != this, "can't resolve promise to itself");
+    bool needsEmbargoToResolveTo(ClientHook& replacement, bool receivedCall) {
+      // Whether a promise on this connection that has received calls if `receivedCall` needs an
+      // embargo when it resolves to `replacement`.
 
-      bool isSameConnection = false;
-      bool needsEmbargo = false;
-      KJ_IF_SOME(rpcReplacement, connectionState->unwrapIfSameNetwork(*replacement)) {
+      KJ_IF_SOME(rpcReplacement, connectionState->unwrapIfSameNetwork(replacement)) {
         if (rpcReplacement.isOnConnection(*connectionState)) {
-          isSameConnection = true;
-
           // We resolved to some other RPC capability hosted by the same peer.
           //
           // It's possible we resolved to a remote promise. If *that* promise eventually resolves
-          // back to us, we'll need a disembargo. Luckily, we know that the other promise cannot have
-          // resolved yet, due to the requirement that a `CapDescriptor` cannot reference an
-          // already-resolved promise. So, we don't need to start a disembargo now; we can simply
-          // rely on the other promise applying a disembargo later. To make sure that happens,
-          // we need to propagate our `receivedCall` flag to it.
+          // back to us, we'll need a disembargo. If it hasn't resolved yet, we don't need to start
+          // a disembargo now; we can simply rely on the other promise applying a disembargo
+          // later. To make sure that happens, we need to propagate our `receivedCall` flag to it.
+          // (If it has already resolved, it works out whether we need an embargo from what it
+          // resolved to.)
           //
           // (And if `rpcReplacement` is *not* a promise then no embargo is needed because the
           // capability cannot resolve back to point to us later. It's remote over the same
@@ -1494,7 +1494,7 @@ private:
           // to another on the same connection, an embargo is still needed, because the remote end
           // didn't know that it was resolving back to itself and will be forwarding pipelined
           // calls our way in the meantime.
-          needsEmbargo = rpcReplacement.promiseResolvedToThis(receivedCall);
+          return rpcReplacement.promiseResolvedToThis(receivedCall);
         } else {
           // We resolved to a capability on a different connection. The peer can only have
           // described it as `receiverHosted` or `receiverAnswer`, meaning one of our own exports
@@ -1506,20 +1506,33 @@ private:
           // made on it earlier are on their way back to us to be forwarded to the other
           // connection. That's the same situation as resolving to a local capability: if we
           // made any calls, new calls must wait behind an embargo so they don't overtake those.
-          needsEmbargo = receivedCall;
+          return receivedCall;
         }
       } else {
-        if (replacement->isNull() || replacement->isError()) {
+        if (replacement.isNull() || replacement.isError()) {
           // Null or broken capabilities appear to be local capabilities, but they aren't really.
           // Rather, they are capabilities that are "passed by value". Sending a disembargo to them
           // wouldn't work since the other end doesn't see these capabilities as pointing back to
           // us so wouldn't reflect the disembargo. Luckily, there's no need: call ordering is
           // irrelevant for these since they are just going to reject all calls anyway, so we
           // do not need to worry about embargoing them.
+          return false;
         } else {
-          needsEmbargo = receivedCall;
+          return receivedCall;
         }
       }
+    }
+
+    kj::Promise<kj::Own<ClientHook>> resolve(kj::Own<ClientHook> replacement) {
+      KJ_ASSERT(!isResolved, "peer committed RPC protocol error: resolved a promise that was "
+          "already resolved");
+      KJ_ASSERT(replacement.get() != this, "can't resolve promise to itself");
+
+      bool isSameConnection = false;
+      KJ_IF_SOME(rpcReplacement, connectionState->unwrapIfSameNetwork(*replacement)) {
+        isSameConnection = rpcReplacement.isOnConnection(*connectionState);
+      }
+      bool needsEmbargo = needsEmbargoToResolveTo(*replacement, receivedCall);
 
       // If the promise was used for streaming calls, it will have a `flowController` that might
       // still be shepherding those calls. We'll need make sure that it doesn't get thrown away.
@@ -2190,15 +2203,7 @@ private:
     }
 
     bool promiseResolvedToThis(bool receivedCall) override {
-      if (inner->getResolved() == kj::none) {
-        inner->promiseResolvedToThis(receivedCall);
-      } else {
-        // `inner` is one of our own promises, named by the peer through `receiverHosted` or
-        // `receiverAnswer`, and it has already resolved: the export or answer pointing at it
-        // simply hasn't been updated yet. That's fine (the rule that a promise must not resolve
-        // to an already-resolved promise only applies to `senderPromise`), and there's nothing
-        // to propagate, since `receivedCall` only matters to a promise that has yet to resolve.
-      }
+      inner->promiseResolvedToThis(receivedCall);
 
       // This is the one thing we don't pass through. The reason for RequireEmbargoWrapper's
       // existence: to force the embargo that otherwise would be skipped, by returning true here.
