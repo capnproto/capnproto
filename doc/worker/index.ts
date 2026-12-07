@@ -28,7 +28,7 @@ function releaseFile(url: URL): string | null {
 //
 // Whatever this returns may be cached and served to anyone, so it must not depend on the
 // request's headers: it ignores preconditions, and always returns the whole file. The cache
-// answers Range requests from its copy.
+// answers Range requests from its copy, as long as the response has Accept-Ranges: bytes.
 export class ReleaseFiles extends WorkerEntrypoint<Env> {
   async fetch(request: Request): Promise<Response> {
     const name = releaseFile(new URL(request.url));
@@ -46,6 +46,8 @@ export class ReleaseFiles extends WorkerEntrypoint<Env> {
     headers.set('Last-Modified', object.uploaded.toUTCString());
     headers.set('Cache-Control', 'public, max-age=31536000, immutable');
     headers.set('Content-Length', String(object.size));
+    // The cache only answers Range requests for responses that advertise byte ranges.
+    headers.set('Accept-Ranges', 'bytes');
 
     return new Response('body' in object ? (object as R2ObjectBody).body : null, { headers });
   }
