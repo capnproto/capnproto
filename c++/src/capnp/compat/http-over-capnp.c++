@@ -873,20 +873,13 @@ public:
         headers, Orphanage::getForMessageContaining(
             capnp::HttpService::ClientRequestContext::StartWebSocketParams::Builder(req))));
 
-    auto pipe = kj::newWebSocketPipe();
-    auto shorteningPaf = kj::newPromiseAndFulfiller<kj::Promise<Capability::Client>>();
-
-    // Note that since CapnpToKjWebSocketAdapter takes ownership of the pipe end, we don't need
-    // to cancel it later. Dropping the other end of the pipe will have the same effect.
-    req.setUpSocket(kj::heap<CapnpToKjWebSocketAdapter>(
-        kj::mv(pipe.ends[0]), kj::mv(shorteningPaf.promise)));
-
-    auto pipeline = req.send();
-    auto result = kj::heap<KjToCapnpWebSocketAdapter>(
-        kj::mv(pipe.ends[1]), pipeline.getDownSocket(), kj::mv(shorteningPaf.fulfiller));
-    dontWaitForRpc(kj::mv(pipeline));
-
-    return result;
+    return connectWebSocket([&](capnp::WebSocket::Client upSocket) {
+      req.setUpSocket(kj::mv(upSocket));
+      auto pipeline = req.send();
+      auto downSocket = pipeline.getDownSocket();
+      dontWaitForRpc(kj::mv(pipeline));
+      return downSocket;
+    });
   }
 
   HttpOverCapnpFactory& factory;
@@ -1099,6 +1092,25 @@ private:
 
 capnp::HttpService::Client HttpOverCapnpFactory::kjToCapnp(kj::Own<kj::HttpService> service) {
   return kj::heap<CapnpToKjHttpServiceAdapter>(*this, kj::mv(service));
+}
+
+// =======================================================================================
+
+kj::Own<kj::WebSocket> HttpOverCapnpFactory::connectWebSocket(
+    kj::FunctionParam<capnp::WebSocket::Client(capnp::WebSocket::Client)> exchange) {
+  auto pipe = kj::newWebSocketPipe();
+  auto shorteningPaf = kj::newPromiseAndFulfiller<kj::Promise<Capability::Client>>();
+  // If `exchange` throws, its capability may live on, as ~KjToCapnpWebSocketAdapter() would
+  // leave it.
+  KJ_ON_SCOPE_FAILURE(shorteningPaf.fulfiller->fulfill(kj::NEVER_DONE));
+
+  // The capability owns its end of the pipe, so it doesn't need to be canceled later: dropping
+  // the returned WebSocket, which owns the other end, has the same effect.
+  auto peer = exchange(kj::heap<CapnpToKjWebSocketAdapter>(
+      kj::mv(pipe.ends[0]), kj::mv(shorteningPaf.promise)));
+
+  return kj::heap<KjToCapnpWebSocketAdapter>(
+      kj::mv(pipe.ends[1]), kj::mv(peer), kj::mv(shorteningPaf.fulfiller));
 }
 
 // =======================================================================================
