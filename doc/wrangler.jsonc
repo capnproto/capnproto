@@ -14,8 +14,9 @@
   },
   // Cloudflare's cache sits in front of the ReleaseFiles entrypoint (worker/index.ts) and
   // follows its Cache-Control, so a release file is read from R2 once and then served from
-  // cache. The cache also answers Range requests itself, from the full file. Entries are kept
-  // across deploys, since release files never change.
+  // cache. The cache also answers Range requests itself, from the full file, because the
+  // responses carry Accept-Ranges: bytes. Entries are kept across deploys, since release files
+  // never change.
   //
   // The default entrypoint, which serves the site, is not cached: the cache would make every
   // request for a static asset billable, and the pages are revalidated on every request anyway.

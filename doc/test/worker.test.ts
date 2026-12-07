@@ -29,6 +29,7 @@ describe('release files', () => {
     expect(res.headers.get('Content-Type')).toBe('application/x-test');
     expect(res.headers.get('Content-Length')).toBe(String(CONTENT.length));
     expect(res.headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable');
+    expect(res.headers.get('Accept-Ranges')).toBe('bytes');
     expect(res.headers.get('ETag')).toMatch(/^"[0-9a-f]+"$/);
     expect(res.headers.get('Last-Modified')).toMatch(/ GMT$/);
   });
