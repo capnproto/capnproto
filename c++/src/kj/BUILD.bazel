@@ -261,7 +261,7 @@ cc_test(
     srcs = ["async-coroutine-alloc-test.c++"],
     deps = [
         ":kj-test",
-        "//src/kj/compat:kj-http",
+        ":kj-async-core",
     ],
 )
 
@@ -326,6 +326,10 @@ cc_test(
 cc_library(
     name = "async-os-xthread-test-base",
     hdrs = ["async-xthread-test.c++"],
+    deps = [
+        ":kj-async",
+        ":kj-test",
+    ],
 )
 
 cc_test(
@@ -363,6 +367,17 @@ cc_test(
     tags = ["google_benchmark"],
     deps = [
         ":kj-async",
+        "@google_benchmark//:benchmark",
+    ],
+)
+
+cc_test(
+    name = "debug-bench",
+    size = "large",
+    srcs = ["debug-bench.c++"],
+    tags = ["google_benchmark"],
+    deps = [
+        ":kj",
         "@google_benchmark//:benchmark",
     ],
 )

@@ -5554,6 +5554,10 @@ KJ_TEST("HttpServer threw exception") {
   KJ_EXPECT(text.startsWith("HTTP/1.1 500 Internal Server Error"), text);
 }
 
+static constexpr size_t MAX_CHUNK_HEADER_SIZE = 32;
+// Mirrors MAX_CHUNK_HEADER_SIZE in http.c++: the room a request head must leave in the header
+// buffer for reading chunked body sizes after it.
+
 KJ_TEST("HttpServer bad requests") {
   struct TestCase {
     kj::StringPtr request;
@@ -5564,6 +5568,17 @@ KJ_TEST("HttpServer bad requests") {
   static auto hugeHeaderRequest = kj::str(
     "GET /foo/bar HTTP/1.1\r\n",
     "Host: ", kj::strArray(kj::repeat("0", 1024 * 1024), ""), "\r\n",
+    "\r\n");
+
+  // A head must end at least MAX_CHUNK_HEADER_SIZE bytes before the 150 KiB limit. The request
+  // line, "Host: ", and the two line breaks take 26 bytes.
+  static auto maxHeaderRequest = kj::str(
+    "GET / HTTP/1.1\r\n",
+    "Host: ", kj::strArray(kj::repeat("0", 150 * 1024 - MAX_CHUNK_HEADER_SIZE - 26), ""), "\r\n",
+    "\r\n");
+  static auto overMaxHeaderRequest = kj::str(
+    "GET / HTTP/1.1\r\n",
+    "Host: ", kj::strArray(kj::repeat("0", 150 * 1024 - MAX_CHUNK_HEADER_SIZE - 25), ""), "\r\n",
     "\r\n");
 
   static TestCase testCases[] {
@@ -5615,6 +5630,29 @@ KJ_TEST("HttpServer bad requests") {
           "ERROR: header too large."_kj,
       .expectWriteError = true,
     },
+    {
+      // a head ending MAX_CHUNK_HEADER_SIZE bytes before the limit is accepted
+      .request = maxHeaderRequest,
+      .expectedResponse =
+          "HTTP/1.1 500 Internal Server Error\r\n"
+          "Connection: close\r\n"
+          "Content-Length: 51\r\n"
+          "Content-Type: text/plain\r\n"
+          "\r\n"
+          "ERROR: The HttpService did not generate a response."_kj,
+    },
+    {
+      // a head ending less than MAX_CHUNK_HEADER_SIZE bytes before the limit is rejected
+      .request = overMaxHeaderRequest,
+      .expectedResponse =
+          "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+          "Connection: close\r\n"
+          "Content-Length: 24\r\n"
+          "Content-Type: text/plain\r\n"
+          "\r\n"
+          "ERROR: header too large."_kj,
+      .expectWriteError = true,
+    },
   };
 
   KJ_HTTP_TEST_SETUP_IO;
@@ -5628,6 +5666,8 @@ KJ_TEST("HttpServer bad requests") {
     BrokenHttpService service;
     HttpServer server(timer, table, service, {
       .canceledUploadGraceBytes = 1024 * 1024,
+      // A limit that isn't a power of two, to check that it is enforced exactly.
+      .maxHeaderSize = 150 * 1024,
     });
 
     auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
@@ -5649,6 +5689,71 @@ KJ_TEST("HttpServer bad requests") {
     } catch (...) {
       KJ_EXPECT(testCase.expectWriteError, "write error wasn't expected");
     }
+  }
+}
+
+KJ_TEST("HttpServer reads a chunked body after a head near the size limit") {
+  static constexpr size_t MAX_HEADER_SIZE = 150 * 1024;
+
+  class BodySizeService final: public HttpService {
+  public:
+    explicit BodySizeService(HttpHeaderTable& table): table(table) {}
+
+    kj::Promise<void> request(
+        HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+        kj::AsyncInputStream& requestBody, Response& response) override {
+      auto body = co_await requestBody.readAllText();
+      auto text = kj::str(body.size());
+      auto stream = response.send(200, "OK", HttpHeaders(table), text.size());
+      co_await stream->write(text.asBytes());
+    }
+
+  private:
+    HttpHeaderTable& table;
+  };
+
+  auto makeRequest = [](size_t headSize, size_t chunkSize) {
+    auto prefix = "POST / HTTP/1.1\r\nHost: "_kj;
+    auto suffix = "\r\nTransfer-Encoding: chunked\r\n\r\n"_kj;
+    return kj::str(
+        prefix, kj::strArray(kj::repeat("0", headSize - prefix.size() - suffix.size()), ""),
+        suffix, kj::hex(chunkSize), "\r\n", kj::strArray(kj::repeat("x", chunkSize), ""),
+        "\r\n0\r\n\r\n");
+  };
+
+  struct TestCase {
+    size_t headSize;
+    size_t chunkSize;
+  };
+
+  static TestCase testCases[] {
+    // The head ends as close to the limit as it may, leaving exactly enough room for chunk sizes.
+    { MAX_HEADER_SIZE - MAX_CHUNK_HEADER_SIZE, 5 },
+    // The head is well under the limit, but body bytes sent with it fill the buffer up to the
+    // limit.
+    { 140 * 1024, 20000 },
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  auto& timer = io.provider->getTimer();
+
+  for (auto testCase : testCases) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+    HttpHeaderTable table;
+    BodySizeService service(table);
+    HttpServer server(timer, table, service, {
+      .maxHeaderSize = MAX_HEADER_SIZE,
+    });
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    auto request = makeRequest(testCase.headSize, testCase.chunkSize);
+    pipe.ends[1]->write(request.asBytes()).wait(waitScope);
+    pipe.ends[1]->shutdownWrite();
+    auto response = pipe.ends[1]->readAllText().wait(waitScope);
+    KJ_EXPECT(response.startsWith("HTTP/1.1 200 OK\r\n"), testCase.headSize, response);
+    KJ_EXPECT(response.endsWith(kj::str("\r\n\r\n", testCase.chunkSize)), testCase.headSize,
+        response);
   }
 }
 

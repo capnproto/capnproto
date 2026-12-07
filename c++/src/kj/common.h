@@ -350,25 +350,40 @@ typedef unsigned char byte;
 
 namespace _ {  // private
 
-KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message = nullptr));
+struct PackedSite {
+  // Where a check is, packed into one string literal by KJ_PACKED_SITE_: the file, line, condition
+  // (empty if none) and the names of the macro's arguments, each followed by a NUL. The failure
+  // path passes one pointer rather than four arguments, and since the literal contains no
+  // pointers, it doesn't need to be relocated when the program is loaded, unlike a struct of
+  // pointers in static storage. All checks but the _AT macros of kj/debug.h use one.
+  //
+  // KJ_LOG, KJ_EXCEPTION and KJ_CONTEXT pass the file and line separately instead: they have no
+  // static struct to replace, and the literal would have its own copy of the file name (as it
+  // contains NULs, it isn't merged with `__FILE__`), costing more .rodata than it saves .text.
+  const char* text;
+};
 
+KJ_NORETURN(void inlineRequireFailure(PackedSite site, const char* message = nullptr));
+KJ_NORETURN(void inlineRequireFailure(PackedSite site, const char* message, size_t arg1));
 KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message, size_t arg1));
-
+    PackedSite site, const char* message, size_t arg1, size_t arg2));
 KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message, size_t arg1, size_t arg2));
-
-KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message, size_t arg1, size_t arg2, size_t arg3));
+    PackedSite site, const char* message, size_t arg1, size_t arg2, size_t arg3));
 
 KJ_NORETURN(void unreachable());
 
 }  // namespace _ (private)
+
+#define KJ_PACKED_SITE_(condition, macroArgs) \
+  (::kj::_::PackedSite { \
+    __FILE__ "\0" KJ_STRINGIZE_(__LINE__) "\0" condition "\0" macroArgs })
+// The location of a check as a kj::_::PackedSite. `condition` must be a string literal, empty if
+// there is none.
+
+#define KJ_STRINGIZE_(...) KJ_STRINGIZE_IMPL_(__VA_ARGS__)
+#define KJ_STRINGIZE_IMPL_(...) #__VA_ARGS__
+// The text of the arguments after macro expansion, as a string literal, e.g. the line number in
+// KJ_PACKED_SITE_. Variadic, so that the arguments may contain commas.
 
 #if _MSC_VER && !defined(__clang__) && (!defined(_MSVC_TRADITIONAL) || _MSVC_TRADITIONAL)
 #define KJ_MSVC_TRADITIONAL_CPP 1
@@ -388,11 +403,11 @@ KJ_NORETURN(void unreachable());
 #if KJ_MSVC_TRADITIONAL_CPP
 #define KJ_IREQUIRE(condition, ...) \
     if (KJ_LIKELY(condition)); else ::kj::_::inlineRequireFailure( \
-        __FILE__, __LINE__, #condition, "" #__VA_ARGS__, __VA_ARGS__)
+        KJ_PACKED_SITE_(#condition, "" #__VA_ARGS__), __VA_ARGS__)
 #else
 #define KJ_IREQUIRE(condition, ...) \
     if (KJ_LIKELY(condition)); else ::kj::_::inlineRequireFailure( \
-        __FILE__, __LINE__, #condition, #__VA_ARGS__, ##__VA_ARGS__)
+        KJ_PACKED_SITE_(#condition, #__VA_ARGS__), ##__VA_ARGS__)
 #endif
 // Version of KJ_REQUIRE() which is safe to use in headers that are #included by users.  Used to
 // check preconditions inside inline methods.  Unlike KJ_REQUIRE(), it does not require including
@@ -1543,22 +1558,6 @@ public:
     ctor(value, t);
   }
   template <typename U>
-  inline NullableValue(NullableValue<U>&& other)
-      : isSet(other != nullptr) {
-    // Written in terms of public API, in case U is niche-optimized.
-    if (isSet) {
-      ctor(value, kj::mv(*other));
-    }
-  }
-  template <typename U>
-  inline NullableValue(const NullableValue<U>& other)
-      : isSet(other != nullptr) {
-    // Written in terms of public API, in case U is niche-optimized.
-    if (isSet) {
-      ctor(value, *other);
-    }
-  }
-  template <typename U>
     requires _::ConstructibleFrom<T, U>
   inline NullableValue(U&& other): isSet(true) {
     ctor(value, kj::fwd<U>(other));
@@ -1749,24 +1748,6 @@ public:
     return value;
   }
 
-  template <typename U>
-  inline NullableValue(NullableValue<U>&& other) {
-    // Written in terms of public API, in case U is non-niche-optimized.
-    if (other != nullptr) {
-      ctor(value, kj::mv(*other));
-    } else {
-      initNone(&value);
-    }
-  }
-  template <typename U>
-  inline NullableValue(const NullableValue<U>& other) {
-    // Written in terms of public API, in case U is non-niche-optimized.
-    if (other != nullptr) {
-      ctor(value, *other);
-    } else {
-      initNone(&value);
-    }
-  }
   template <typename U>
     requires _::ConstructibleFrom<T, U>
   inline NullableValue(U&& other): value(kj::fwd<U>(other)) {}
@@ -2012,7 +1993,8 @@ class Maybe {
   // may build it from a temporary; see ProjectsToPointer. Lvalue sources convert
   // from U& (or const U& for const sources); moving converts from U&& and clears the source.
   // Constructing from a moved Maybe<U&> copies from the referent instead of moving it, then clears
-  // the reference. Assignment differs; see the assignment operator notes below.
+  // the reference. Assignment from a moved Maybe<U&> also clears the reference; see the assignment
+  // operator notes below.
   // Empty sources produce empty results without invoking the conversion.
   //
   // These conversions do not extend the lifetime of borrowed data. For example, converting a
@@ -2141,8 +2123,9 @@ public:
   // operator=(Maybe&&/const Maybe&/Maybe<U>&&/Maybe<U>&/const Maybe<U>&) uses KJ_IF_SOME to extract
   // the source value, then delegates to NullableValue::operator=(U&&). For the move variants,
   // KJ_IF_SOME goes through NullableValue's move constructor, which clears the source to a
-  // well-defined empty state. Exception: assigning from a moved Maybe<U&> moves from the referent
-  // and leaves the source reference set, unlike construction from a moved Maybe<U&>.
+  // well-defined empty state. Assigning from a moved Maybe<U&> moves from the referent when T is
+  // implicitly constructible from it (otherwise it copies from the referent), and clears the source
+  // reference before assigning, so the source is cleared even if it lives inside *this's value.
   //
   // Converting assignments from Maybe<U> require U → T to be implicit, matching the implicit
   // converting constructors. For explicit conversions, construct first: `m = Maybe<T>(other)`.
@@ -2185,11 +2168,29 @@ public:
   }
 
   template <typename U>
-    requires _::ImplicitlyConstructibleFrom<T, decltype(kj::mv(kj::instance<U&>()))>
-    // A moved Maybe<X&> moves from the referent, preserving its constness (see above).
+    requires (!isReference<U>()) && _::ImplicitlyConstructibleFrom<T, U&&>
   Maybe& operator=(Maybe<U>&& other) {
     KJ_IF_SOME(val, kj::mv(other)) {
       ptr = kj::mv(val);
+    } else {
+      ptr = nullptr;
+    }
+    return *this;
+  }
+  template <typename U>
+    requires _::ImplicitlyConstructibleFrom<T, U&&> || _::ImplicitlyConstructibleFrom<T, U&>
+  Maybe& operator=(Maybe<U&>&& other) {
+    // A moved Maybe<U&> moves from the referent, preserving its constness, or copies from it if
+    // T can't be constructed from an rvalue. Either way, the source reference is cleared.
+    KJ_IF_SOME(val, other) {
+      // Clear the source first: it may live inside *this's value, which assignment may destroy.
+      // `val` refers to the referent, not to `other`, so it remains valid.
+      other = kj::none;
+      if constexpr (_::ImplicitlyConstructibleFrom<T, U&&>) {
+        ptr = kj::mv(val);
+      } else {
+        ptr = val;
+      }
     } else {
       ptr = nullptr;
     }

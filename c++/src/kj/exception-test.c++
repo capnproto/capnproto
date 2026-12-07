@@ -29,6 +29,14 @@
 #include <stdint.h>
 #include <signal.h>
 
+#if KJ_HAS_LIBDL
+#include "io.h"
+#include "vector.h"
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace kj {
 namespace _ {  // private
 namespace {
@@ -92,6 +100,24 @@ TEST(Exception, TrimSourceFilename) {
 #else
   EXPECT_EQ(trimSourceFilename(__FILE__), "kj/exception-test.c++");
 #endif
+
+  // Everything up to the last root at the start of a directory name is removed.
+  KJ_EXPECT(trimSourceFilename("src/kj/foo.c++") == "kj/foo.c++");
+  KJ_EXPECT(trimSourceFilename("/home/me/src/capnp/src/kj/foo.c++") == "kj/foo.c++");
+  KJ_EXPECT(trimSourceFilename("bazel-out/k8-opt/bin/src/kj/foo.h") == "kj/foo.h");
+  KJ_EXPECT(trimSourceFilename("ekam-provider/canonical/kj/foo.c++") == "kj/foo.c++");
+  KJ_EXPECT(trimSourceFilename("x/ekam-provider/c++header/kj/foo.h") == "kj/foo.h");
+  KJ_EXPECT(trimSourceFilename("tmp/src/foo.c++") == "foo.c++");
+  KJ_EXPECT(trimSourceFilename("src/tmp") == "tmp");
+  KJ_EXPECT(trimSourceFilename("src/") == "");
+  KJ_EXPECT(trimSourceFilename("src//kj/foo.c++") == "/kj/foo.c++");
+
+  // Roots that aren't at the start of a directory name, or are incomplete, are kept.
+  KJ_EXPECT(trimSourceFilename("foo/mysrc/bar.c++") == "foo/mysrc/bar.c++");
+  KJ_EXPECT(trimSourceFilename("foo/src") == "foo/src");
+  KJ_EXPECT(trimSourceFilename("foo/") == "foo/");
+  KJ_EXPECT(trimSourceFilename("foo.c++") == "foo.c++");
+  KJ_EXPECT(trimSourceFilename("") == "");
 }
 
 TEST(Exception, RunCatchingExceptions) {
@@ -1004,6 +1030,95 @@ KJ_TEST("Exception with out-of-range type stringifies safely") {
   KJ_ASSERT(strstr(s.cStr(), "failed") != nullptr, s);
   KJ_ASSERT(strstr(s.cStr(), "bogus type test") != nullptr, s);
 }
+
+#if KJ_HAS_LIBDL
+// A stand-in for llvm-symbolizer, so these tests don't depend on it being installed. If it
+// inherited its pipes under any descriptor numbers other than stdin and stdout, it says so right
+// away without reading its input. (It doesn't exit with an error, which would make KJ log one,
+// and logging would symbolize again.) Otherwise, like llvm-symbolizer, it reads all of its input
+// before writing anything, so a subprocess that inherited another one's pipe would make that one
+// wait forever. (The glob is `[0-9]*` because MSVC reads a slash followed by a star as the start
+// of a comment even inside a raw string, and even where `#if` leaves this code out.)
+constexpr StringPtr FAKE_SYMBOLIZER = R"(#!/bin/sh
+for f in /dev/fd/[0-9]*; do
+  case $f in /dev/fd/0|/dev/fd/1|/dev/fd/2) continue;; esac
+  if [ "$f" -ef /dev/fd/0 ] || [ "$f" -ef /dev/fd/1 ]; then echo inherited; exit 0; fi
+done
+cat >/dev/null
+echo symbolized
+)"_kj;
+
+class FakeSymbolizer {
+  // Points $LLVM_SYMBOLIZER at FAKE_SYMBOLIZER for the lifetime of the object.
+
+public:
+  FakeSymbolizer() {
+    const char* tmpDir = getenv("TEST_TMPDIR");
+    path = str(tmpDir != nullptr ? tmpDir : "/tmp", "/kj-fake-symbolizer.XXXXXX");
+    {
+      auto fd = KJ_SYSCALL_FD(mkstemp(path.begin()));
+      FdOutputStream(kj::mv(fd)).write(FAKE_SYMBOLIZER.asBytes());
+    }
+    KJ_SYSCALL(chmod(path.cStr(), 0700));
+
+    const char* old = getenv("LLVM_SYMBOLIZER");
+    if (old != nullptr) oldValue = heapString(old);
+    KJ_SYSCALL(setenv("LLVM_SYMBOLIZER", path.cStr(), true));
+  }
+
+  ~FakeSymbolizer() noexcept(false) {
+    KJ_IF_SOME(old, oldValue) {
+      KJ_SYSCALL(setenv("LLVM_SYMBOLIZER", old.cStr(), true));
+    } else {
+      KJ_SYSCALL(unsetenv("LLVM_SYMBOLIZER"));
+    }
+    KJ_SYSCALL(unlink(path.cStr()));
+  }
+
+private:
+  String path;
+  Maybe<String> oldValue;
+};
+
+class FullStackTraceCallback final: public ExceptionCallback {
+public:
+  StackTraceMode stackTraceMode() override { return StackTraceMode::FULL; }
+};
+
+String symbolizeOwnStackTrace() {
+  void* space[8]{};
+  return stringifyStackTrace(getStackTrace(space, 0));
+}
+
+KJ_TEST("stack trace symbolizer inherits its pipes only as stdin and stdout") {
+  FakeSymbolizer symbolizer;
+  FullStackTraceCallback callback;
+  auto result = symbolizeOwnStackTrace();
+  KJ_EXPECT(result.contains("symbolized"), result);
+}
+
+KJ_TEST("stack traces can be symbolized on several threads at once") {
+  // A symbolizer subprocess that inherits the pipes of another thread's subprocess holds that
+  // subprocess's stdin open, so it never sees EOF. If two subprocesses do this to each other,
+  // both threads hang.
+  constexpr uint THREADS = 4;
+  constexpr uint ROUNDS = 8;
+  FakeSymbolizer symbolizer;
+  std::atomic<uint> symbolized = 0;
+  {
+    Vector<Own<Thread>> threads;
+    for (auto i KJ_UNUSED: zeroTo(THREADS)) {
+      threads.add(heap<Thread>([&symbolized]() {
+        FullStackTraceCallback callback;
+        for (auto j KJ_UNUSED: zeroTo(ROUNDS)) {
+          if (symbolizeOwnStackTrace().contains("symbolized")) ++symbolized;
+        }
+      }));
+    }
+  }
+  KJ_EXPECT(symbolized == THREADS * ROUNDS, symbolized.load());
+}
+#endif  // KJ_HAS_LIBDL
 
 }  // namespace
 }  // namespace _ (private)

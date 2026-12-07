@@ -1903,6 +1903,12 @@ EventLoop::Id EventLoop::id() const { return Id(loopId); }
 
 EventLoop::Id EventLoop::Id::current() { return currentEventLoop().id(); }
 
+Maybe<EventLoop::Id> EventLoop::Id::tryCurrent() {
+  EventLoop* loop = threadLocalEventLoop;
+  if (loop == nullptr) return kj::none;
+  return loop->id();
+}
+
 void EventLoop::Id::assertCurrentEventLoop() const {
   EventLoop* loop = threadLocalEventLoop;
   KJ_ASSERT(loop != nullptr && loop->loopId == id);
@@ -2227,7 +2233,12 @@ void detach(kj::Promise<void>&& promise) {
 Event::Event(SourceLocation location)
     : next(nullptr), prev(nullptr), location(location) {}
 
-kj::EventLoop& Event::requireEventLoop() {
+// Not inlined, so that it reads the thread-local on the thread it runs on. Its callers can run on
+// a fiber whose event loop moved to another thread while the fiber was suspended, as an event loop
+// may be entered on one thread at a time (each WaitScope sets the thread's event loop); inlined,
+// the compiler could reuse the thread-local's address that the caller computed on the thread it
+// started on.
+KJ_NOINLINE kj::EventLoop& Event::requireEventLoop() {
   return KJ_REQUIRE_NONNULL(threadLocalEventLoop, "No event loop is running on this thread.");
 }
 

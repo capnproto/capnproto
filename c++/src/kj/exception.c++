@@ -41,11 +41,13 @@
 #include "function.h"
 #include "main.h"
 #include <stdlib.h>
+#include <string.h>
 #include <exception>
 #include <new>
 #include <signal.h>
 #include <stdint.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #endif
 #include "io.h"
@@ -267,9 +269,25 @@ struct PipePair {
 };
 
 PipePair raiiPipe() {
+  // The pipes are close-on-exec so that a subprocess started concurrently by another thread does
+  // not inherit them. If it did, it would hold the write end of this subprocess's stdin open, so
+  // this subprocess would never see EOF. Two threads symbolizing at once could then each wait
+  // forever for a subprocess that is waiting on the other thread's.
   int fds[2]{};
-  KJ_SYSCALL(pipe(fds));
+#if __linux__ && !__BIONIC__
+  KJ_SYSCALL(pipe2(fds, O_CLOEXEC));
   return PipePair { OwnFd(fds[0]), OwnFd(fds[1]) };
+#else
+  // A subprocess that another thread forks between pipe() and fcntl() still inherits the pipe,
+  // and this subprocess won't see EOF until that one exits. If the other thread is symbolizing
+  // too, it made its own pipes close-on-exec before forking, so this thread's subprocess doesn't
+  // inherit them in turn, and the two threads can't deadlock.
+  KJ_SYSCALL(pipe(fds));
+  PipePair result { OwnFd(fds[0]), OwnFd(fds[1]) };
+  KJ_SYSCALL(fcntl(result.readEnd, F_SETFD, FD_CLOEXEC));
+  KJ_SYSCALL(fcntl(result.writeEnd, F_SETFD, FD_CLOEXEC));
+  return result;
+#endif
 }
 
 // A simple subprocess wrapper with in/out pipes.
@@ -295,6 +313,9 @@ struct Subprocess {
       // redirect stdin & stdout
       KJ_SYSCALL(dup2(in.readEnd, 0));
       KJ_SYSCALL(dup2(out.writeEnd, 1));
+      // If a pipe end already had the target number, dup2() leaves it as is, i.e. close-on-exec.
+      KJ_SYSCALL(fcntl(0, F_SETFD, 0));
+      KJ_SYSCALL(fcntl(1, F_SETFD, 0));
 
       KJ_SYSCALL_HANDLE_ERRORS(execvp(argv[0], const_cast<char**>(argv))) {
         case ENOENT:
@@ -1083,38 +1104,48 @@ kj::StringPtr trimSourceFilename(kj::StringPtr filename) {
   // a new string here, we can't do much about this, so our returned "canonical" name will
   // unfortunately end up with backslashes.
 
-  static constexpr const char* ROOTS[] = {
-    "ekam-provider/canonical/",  // Ekam source file.
-    "ekam-provider/c++header/",  // Ekam include file.
-    "src/",                      // Non-Ekam source root.
-    "tmp/",                      // Non-Ekam generated code.
+  static constexpr kj::StringPtr ROOTS[] = {
+    "ekam-provider/canonical/"_kj,  // Ekam source file.
+    "ekam-provider/c++header/"_kj,  // Ekam include file.
+    "src/"_kj,                      // Non-Ekam source root.
+    "tmp/"_kj,                      // Non-Ekam generated code.
 #if _WIN32
-    "src\\",                     // Win32 source root.
-    "tmp\\",                     // Win32 generated code.
+    "src\\"_kj,                     // Win32 source root.
+    "tmp\\"_kj,                     // Win32 generated code.
 #endif
   };
 
-retry:
-  for (size_t i: kj::indices(filename)) {
-    if (i == 0 || filename[i-1] == '/'
-#if _WIN32
-               || filename[i-1] == '\\'
-#endif
-        ) {
-      // We're at the start of a directory name. Check for valid prefixes.
-      for (kj::StringPtr root: ROOTS) {
-        if (filename.slice(i).startsWith(root)) {
-          filename = filename.slice(i + root.size());
-
-          // We should keep searching to find the last instance of a root name. `i` is no longer
-          // a valid index for `filename` so start the loop over.
-          goto retry;
-        }
+  kj::StringPtr result = filename;
+  kj::StringPtr rest = filename;
+  while (rest.size() > 0) {
+    // `rest` starts with a directory name. Check for valid prefixes.
+    bool matched = false;
+    for (kj::StringPtr root: ROOTS) {
+      if (rest.startsWith(root)) {
+        // We should keep searching to find the last instance of a root name. Every root ends with
+        // a separator, so the rest of the name starts with a directory name too.
+        rest = rest.slice(root.size());
+        result = rest;
+        matched = true;
+        break;
       }
+    }
+
+    if (!matched) {
+      // Skip to the next directory name.
+#if _WIN32
+      size_t i = 0;
+      while (i < rest.size() && rest[i] != '/' && rest[i] != '\\') ++i;
+#else
+      auto separator = static_cast<const char*>(memchr(rest.begin(), '/', rest.size()));
+      size_t i = separator == nullptr ? rest.size() : separator - rest.begin();
+#endif
+      if (i == rest.size()) break;
+      rest = rest.slice(i + 1);
     }
   }
 
-  return filename;
+  return result;
 }
 
 void resetCrashHandlers() {

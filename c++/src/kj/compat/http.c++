@@ -1784,8 +1784,10 @@ static constexpr size_t MAX_CHUNK_HEADER_SIZE = 32;
 class HttpInputStreamImpl final: public HttpInputStream,
                                  public WrappableStreamMixin<HttpInputStreamImpl> {
 public:
-  explicit HttpInputStreamImpl(AsyncInputStream& inner, const HttpHeaderTable& table)
-      : inner(inner), headerBuffer(kj::heapArray<char>(MIN_BUFFER)), headers(table) {
+  explicit HttpInputStreamImpl(AsyncInputStream& inner, const HttpHeaderTable& table,
+      size_t maxBuffer = MAX_BUFFER)
+      : inner(inner), headerBuffer(kj::heapArray<char>(MIN_BUFFER)), maxBuffer(maxBuffer),
+        headers(table) {
   }
 
   explicit HttpInputStreamImpl(AsyncInputStream& inner,
@@ -1793,9 +1795,11 @@ public:
       kj::ArrayPtr<char> leftoverParam,
       HttpMethod method,
       kj::StringPtr url,
-      HttpHeaders headers)
+      HttpHeaders headers,
+      size_t maxBuffer)
       : inner(inner),
         headerBuffer(kj::mv(headerBufferParam)),
+        maxBuffer(maxBuffer),
         // Initialize `messageHeaderEnd` to a safe value, we'll adjust it below.
         messageHeaderEnd(leftoverParam.begin() - headerBuffer.begin()),
         leftover(leftoverParam),
@@ -2141,6 +2145,7 @@ public:
 private:
   AsyncInputStream& inner;
   kj::Array<char> headerBuffer;
+  size_t maxBuffer;
 
   size_t messageHeaderEnd = 0;
   // Position in headerBuffer where the message headers end -- further buffer space can
@@ -2190,7 +2195,8 @@ private:
   };
 
   void growHeaderBuffer() {
-    auto newBuffer = kj::heapArray<char>(headerBuffer.size() * 2);
+    // Double the buffer, but stop at maxBuffer.
+    auto newBuffer = kj::heapArray<char>(kj::min(headerBuffer.size() * 2, maxBuffer));
     memcpy(newBuffer.begin(), headerBuffer.begin(), headerBuffer.size());
 
     // A non-empty leftover is consumed and cleared before we get here. An empty leftover may still
@@ -2198,6 +2204,14 @@ private:
     // reading the next header.
     leftover = nullptr;
     headerBuffer = kj::mv(newBuffer);
+  }
+
+  static HttpHeaders::ProtocolError headerTooLargeError() {
+    return HttpHeaders::ProtocolError {
+        .statusCode = 431,
+        .statusMessage = "Request Header Fields Too Large",
+        .description = "header too large.",
+        .rawContent = nullptr };
   }
 
   kj::Promise<kj::OneOf<kj::ArrayPtr<char>, HttpHeaders::ProtocolError>> readHeader(
@@ -2246,12 +2260,8 @@ private:
               // Can't grow because we'd invalidate the HTTP headers.
               kj::throwException(KJ_EXCEPTION(FAILED, "invalid HTTP chunk size"));
             }
-            if (headerBuffer.size() >= MAX_BUFFER) {
-              co_return HttpHeaders::ProtocolError {
-                  .statusCode = 431,
-                  .statusMessage = "Request Header Fields Too Large",
-                  .description = "header too large.",
-                  .rawContent = nullptr };
+            if (headerBuffer.size() >= maxBuffer) {
+              co_return headerTooLargeError();
             }
             growHeaderBuffer();
           }
@@ -2323,9 +2333,14 @@ private:
           endIndex -= 1 + (nl[-1] == '\r');
 
           if (type == HeaderType::MESSAGE) {
-            if (headerBuffer.size() - newEnd < MAX_CHUNK_HEADER_SIZE) {
-              // Ugh, there's not enough space for the secondary await buffer. Grow once more.
-              growHeaderBuffer();
+            if (headerBuffer.size() - leftoverStart < MAX_CHUNK_HEADER_SIZE) {
+              // Make room after the head for reading chunk sizes, but don't grow past the limit.
+              if (headerBuffer.size() < maxBuffer) {
+                growHeaderBuffer();
+              }
+              if (headerBuffer.size() - leftoverStart < MAX_CHUNK_HEADER_SIZE) {
+                co_return headerTooLargeError();
+              }
             }
             messageHeaderEnd = endIndex;
           } else {
@@ -8231,7 +8246,8 @@ public:
       : server(server),
         stream(stream),
         factory(kj::mv(factory)),
-        httpInput(makeHttpInput(stream, server.requestHeaderTable, kj::mv(suspendedRequest))),
+        httpInput(makeHttpInput(stream, server.requestHeaderTable, kj::mv(suspendedRequest),
+            server.settings.maxHeaderSize)),
         httpOutput(stream),
         wantCleanDrain(wantCleanDrain) {
     httpInput.setAllowOtherMethods(server.settings.allowOtherMethods);
@@ -8322,7 +8338,8 @@ private:
   static HttpInputStreamImpl makeHttpInput(
       kj::AsyncIoStream& stream,
       const kj::HttpHeaderTable& table,
-      kj::Maybe<SuspendedRequest> suspendedRequest) {
+      kj::Maybe<SuspendedRequest> suspendedRequest,
+      size_t maxHeaderSize) {
     // Constructor helper function to create our HttpInputStreamImpl.
 
     KJ_IF_SOME(sr, suspendedRequest) {
@@ -8331,9 +8348,10 @@ private:
           sr.leftover.asChars(),
           sr.method,
           sr.url,
-          kj::mv(sr.headers));
+          kj::mv(sr.headers),
+          maxHeaderSize);
     }
-    return HttpInputStreamImpl(stream, table);
+    return HttpInputStreamImpl(stream, table, maxHeaderSize);
   }
 
   kj::Promise<LoopResult> loop() {
