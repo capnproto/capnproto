@@ -1198,7 +1198,11 @@ template <>
 inline void ListBuilder::setDataElement<Void>(ElementCount index, Void value) {}
 
 inline PointerBuilder ListBuilder::getPointerElement(ElementCount index) {
-  return PointerBuilder(segment, capTable, reinterpret_cast<WirePointer*>(ptr +
+  // If the list elements have data sections we need to skip those. This must match
+  // ListReader::getPointerElement(), since asReader() passes `ptr` and `structDataSize` through
+  // unchanged.
+  auto offset = structDataSize / BITS_PER_BYTE;
+  return PointerBuilder(segment, capTable, reinterpret_cast<WirePointer*>(ptr + offset +
       upgradeBound<uint64_t>(index) * step / BITS_PER_BYTE));
 }
 
