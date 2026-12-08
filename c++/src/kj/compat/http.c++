@@ -2773,7 +2773,7 @@ protected:
     KJ_IF_SOME(i, weakInner) {
       return i;
     } else KJ_IF_SOME(e, abortReason) {
-      kj::throwFatalException(e.clone());
+      kj::throwException(e.clone());
     } else if (finished) {
       // This is a bug in the implementations in this file, not the app.
       KJ_FAIL_ASSERT("bug in KJ HTTP: tried to access inner stream after it had been released");
@@ -2797,7 +2797,7 @@ protected:
     // For checks that must come before any other error, so that an aborted body reports the
     // abort reason.
     KJ_IF_SOME(e, abortReason) {
-      kj::throwFatalException(e.clone());
+      kj::throwException(e.clone());
     }
   }
 
@@ -2926,6 +2926,7 @@ public:
 
     if (amount != 0) {
       actual = co_await getInner().pumpBodyFrom(input, amount);
+      throwIfAborted();
       length += amount - actual;
       if (length == 0) doneWriting();
     }
@@ -3032,6 +3033,9 @@ public:
   }
 
   Maybe<Promise<uint64_t>> tryPumpFrom(AsyncInputStream& input, uint64_t amount) override {
+    // Without this, an input of unknown length would fall back to a read loop that waits for
+    // input, or succeeds at EOF, before anything reports the abort.
+    KJ_IF_SOME(e, getAbortReason()) return Promise<uint64_t>(e.clone());
     KJ_IF_SOME(l, input.tryGetLength()) {
       return pumpImpl(input, kj::min(amount, l));
     } else {
@@ -3044,12 +3048,13 @@ public:
     // Hey, we know exactly how large the input is, so we can write just one chunk.
     getInner().writeBodyData(kj::str(kj::hex(length), "\r\n"));
     auto actual = co_await getInner().pumpBodyFrom(input, length);
+    throwIfAborted();
 
     if (actual < length) {
       auto exception = KJ_EXCEPTION(FAILED,
           "value returned by input.tryGetLength() was greater than actual bytes transferred");
       abortWrite(exception.clone());
-      kj::throwFatalException(kj::mv(exception));
+      kj::throwException(kj::mv(exception));
     }
 
     getInner().writeBodyData(kj::str("\r\n"));

@@ -5502,7 +5502,7 @@ KJ_TEST("HttpServer aborted chunked response must not send a terminating chunk")
       body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
       body->abortWrite(KJ_EXCEPTION(FAILED, "repeated abort"));
       body = nullptr;
-      kj::throwFatalException(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+      kj::throwException(KJ_EXCEPTION(FAILED, "synthetic body failure"));
     }
     kj::Promise<void> handleApplicationError(
         kj::Exception exception, kj::Maybe<HttpService::Response&> response) override {
@@ -5566,40 +5566,93 @@ KJ_TEST("HTTP entity body operations after abortWrite() fail with the abort reas
   }
 }
 
+class ReadOnlyInput final: public kj::AsyncInputStream {
+  // Forwards reads but not pumpTo(), so that a pump from it goes through the output's
+  // tryPumpFrom(). A pipe's read end instead drives a pump with write() calls.
+public:
+  explicit ReadOnlyInput(kj::AsyncInputStream& inner): inner(inner) {}
+
+  Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner.tryRead(buffer, minBytes, maxBytes);
+  }
+  Maybe<uint64_t> tryGetLength() override { return inner.tryGetLength(); }
+
+private:
+  kj::AsyncInputStream& inner;
+};
+
 KJ_TEST("HTTP entity body abortWrite() during a pump fails the pump with the abort reason") {
   KJ_HTTP_TEST_SETUP_IO;
   HttpHeaderTable table;
 
-  // Both lengths are known, so the pump takes the writers' tryPumpFrom() paths.
   kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(6)};
   for (auto length: lengths) {
-    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
-    auto client = newHttpClient(table, *pipe.ends[0]);
-    auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), length);
-    auto raw = pipe.ends[1]->readAllText();
+    for (bool readOnly: {false, true}) {
+      auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+      auto client = newHttpClient(table, *pipe.ends[0]);
+      auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), length);
+      auto raw = pipe.ends[1]->readAllText();
 
-    auto source = kj::newOneWayPipe(uint64_t(6));
-    auto pump = source.in->pumpTo(*req.body);
-    source.out->write("foo"_kjb).wait(waitScope);
+      auto source = kj::newOneWayPipe(uint64_t(6));
+      ReadOnlyInput readOnlyInput(*source.in);
+      kj::AsyncInputStream& input = readOnlyInput;
+      auto pump = (readOnly ? input : *source.in).pumpTo(*req.body);
+      source.out->write("foo"_kjb).wait(waitScope);
 
-    req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+      req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
 
-    // Offer the pump everything it expected, so that only the abort can fail it. Depending on how
-    // the pipe drives the pump, the abort reason reaches this write too, possibly synchronously.
-    kj::evalNow([&]() { return source.out->write("bar"_kjb); })
-        .then([]() {}, [](kj::Exception&& e) {
-      KJ_EXPECT(e.getDescription().contains("synthetic body failure"), e);
-    }).wait(waitScope);
-    KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+      // Offer the pump everything it expected, so that only the abort can fail it. Depending on
+      // how the pipe drives the pump, the abort reason reaches this write too, possibly
+      // synchronously.
+      kj::evalNow([&]() { return source.out->write("bar"_kjb); })
+          .then([]() {}, [](kj::Exception&& e) {
+        KJ_EXPECT(e.getDescription().contains("synthetic body failure"), e);
+      }).wait(waitScope);
+      KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
 
-    req.body = nullptr;
-    { auto drop = kj::mv(req.response); }
-    client = nullptr;
-    pipe.ends[0] = nullptr;
+      req.body = nullptr;
+      { auto drop = kj::mv(req.response); }
+      client = nullptr;
+      pipe.ends[0] = nullptr;
 
-    auto text = raw.wait(waitScope);
-    KJ_EXPECT(!text.endsWith("0\r\n\r\n"), text);
+      auto text = raw.wait(waitScope);
+      KJ_EXPECT(!text.endsWith("0\r\n\r\n"), text);
+    }
   }
+}
+
+KJ_TEST("HTTP entity body abortWrite() during a pump fails it even if the input ends early") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+  auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), uint64_t(6));
+  auto raw = pipe.ends[1]->readAllText();
+
+  auto source = kj::newOneWayPipe();
+  ReadOnlyInput input(*source.in);
+  auto pump = input.pumpTo(*req.body);
+  source.out->write("foo"_kjb).wait(waitScope);
+
+  req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+  source.out = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+}
+
+KJ_TEST("HTTP chunked body pump after abortWrite() fails at once from an unknown-length input") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+  auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), kj::none);
+  req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+
+  // The input never produces data, so the pump fails only if it checks the abort first.
+  auto source = kj::newOneWayPipe();
+  ReadOnlyInput input(*source.in);
+  KJ_EXPECT_THROW_MESSAGE("synthetic body failure", input.pumpTo(*req.body).wait(waitScope));
 }
 
 KJ_TEST("HttpClient chunked body pump from a stream shorter than its length aborts the body") {
