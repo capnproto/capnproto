@@ -2738,8 +2738,8 @@ public:
   }
   void abortWrite(kj::Exception&& exception) override {
     // Marks the message broken, so the connection is closed rather than the body ended. Later
-    // operations on this stream fail with `exception`. A write or pump already in progress is not
-    // interrupted; it fails with `exception` the next time it touches this stream.
+    // operations on this stream fail with `exception`. So does a pump in progress: at once if
+    // this stream drives it, or the next time it writes to this stream.
     if (finished || weakInner == kj::none) return;
     auto& inner = getInner();
     inner.unsetCurrentWrapper(weakInner);
@@ -2747,6 +2747,9 @@ public:
     abortReason = kj::mv(exception);
     // Do not let a chunked writer's destructor finish an aborted body successfully.
     inner.abortBody();
+    // Stop the pumps this stream drives, which may write to the connection directly. Last, as
+    // destroying one might use this stream.
+    pumpCanceler.cancel(KJ_ASSERT_NONNULL(abortReason));
   }
 
   Promise<void> whenWriteDisconnected() override {
@@ -2801,10 +2804,17 @@ protected:
     }
   }
 
+  template <typename T>
+  Promise<T> cancelOnAbort(Promise<T> promise) {
+    // For pumps this stream drives, which would otherwise outlive an abort.
+    return pumpCanceler.wrap(kj::mv(promise));
+  }
+
 private:
   kj::Maybe<HttpOutputStream&> weakInner;
   bool finished = false;
   kj::Maybe<kj::Exception> abortReason;
+  kj::Canceler pumpCanceler;
 };
 
 class HttpNullEntityWriter final: public kj::AsyncOutputStream {
@@ -2925,7 +2935,7 @@ public:
     uint64_t actual = amount;
 
     if (amount != 0) {
-      actual = co_await getInner().pumpBodyFrom(input, amount);
+      actual = co_await cancelOnAbort(getInner().pumpBodyFrom(input, amount));
       throwIfAborted();
       length += amount - actual;
       if (length == 0) doneWriting();
@@ -3040,14 +3050,14 @@ public:
       return pumpImpl(input, kj::min(amount, l));
     } else {
       // Need to use naive read/write loop.
-      return kj::none;
+      return cancelOnAbort(kj::unoptimizedPumpTo(input, *this, amount));
     }
   }
 
   Promise<uint64_t> pumpImpl(AsyncInputStream& input, uint64_t length) {
     // Hey, we know exactly how large the input is, so we can write just one chunk.
     getInner().writeBodyData(kj::str(kj::hex(length), "\r\n"));
-    auto actual = co_await getInner().pumpBodyFrom(input, length);
+    auto actual = co_await cancelOnAbort(getInner().pumpBodyFrom(input, length));
     throwIfAborted();
 
     if (actual < length) {

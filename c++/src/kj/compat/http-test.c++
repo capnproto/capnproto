@@ -5587,36 +5587,46 @@ KJ_TEST("HTTP entity body abortWrite() during a pump fails the pump with the abo
 
   kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(6)};
   for (auto length: lengths) {
-    for (bool readOnly: {false, true}) {
-      auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
-      auto client = newHttpClient(table, *pipe.ends[0]);
-      auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), length);
-      auto raw = pipe.ends[1]->readAllText();
+    for (auto sourceLength: lengths) {
+      for (bool readOnly: {false, true}) {
+        auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+        auto client = newHttpClient(table, *pipe.ends[0]);
+        auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), length);
+        auto raw = pipe.ends[1]->readAllText();
 
-      auto source = kj::newOneWayPipe(uint64_t(6));
-      ReadOnlyInput readOnlyInput(*source.in);
-      kj::AsyncInputStream& input = readOnlyInput;
-      auto pump = (readOnly ? input : *source.in).pumpTo(*req.body);
-      source.out->write("foo"_kjb).wait(waitScope);
+        auto source =
+            sourceLength == kj::none ? kj::newOneWayPipe() : kj::newOneWayPipe(uint64_t(6));
+        ReadOnlyInput readOnlyInput(*source.in);
+        kj::AsyncInputStream& input = readOnlyInput;
+        auto pump = (readOnly ? input : *source.in).pumpTo(*req.body);
+        source.out->write("foo"_kjb).wait(waitScope);
 
-      req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+        req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
 
-      // Offer the pump everything it expected, so that only the abort can fail it. Depending on
-      // how the pipe drives the pump, the abort reason reaches this write too, possibly
-      // synchronously.
-      kj::evalNow([&]() { return source.out->write("bar"_kjb); })
-          .then([]() {}, [](kj::Exception&& e) {
-        KJ_EXPECT(e.getDescription().contains("synthetic body failure"), e);
-      }).wait(waitScope);
-      KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+        if (readOnly) {
+          // The body drives this pump, so the abort stops it without waiting for input.
+          KJ_ASSERT(pump.poll(waitScope));
+          KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+          auto write = source.out->write("bar"_kjb);
+          KJ_EXPECT(!write.poll(waitScope));
+        } else {
+          // The pipe drives this pump with write() calls, so it fails at the next one, possibly
+          // synchronously.
+          kj::evalNow([&]() { return source.out->write("bar"_kjb); })
+              .then([]() {}, [](kj::Exception&& e) {
+            KJ_EXPECT(e.getDescription().contains("synthetic body failure"), e);
+          }).wait(waitScope);
+          KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+        }
 
-      req.body = nullptr;
-      { auto drop = kj::mv(req.response); }
-      client = nullptr;
-      pipe.ends[0] = nullptr;
+        req.body = nullptr;
+        { auto drop = kj::mv(req.response); }
+        client = nullptr;
+        pipe.ends[0] = nullptr;
 
-      auto text = raw.wait(waitScope);
-      KJ_EXPECT(!text.endsWith("0\r\n\r\n"), text);
+        auto text = raw.wait(waitScope);
+        KJ_EXPECT(!text.contains("bar") && !text.endsWith("0\r\n\r\n"), text);
+      }
     }
   }
 }
