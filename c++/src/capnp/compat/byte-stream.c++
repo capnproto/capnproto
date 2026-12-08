@@ -1033,8 +1033,11 @@ public:
 
   void abortWrite(kj::Exception&& exception) override {
     // Never sends end(), so when `inner` is dropped the receiver knows the stream was canceled.
-    // Later operations fail with `exception`.
-    if (abortReason == kj::none) abortReason = kj::mv(exception);
+    // Later operations fail with `exception`, and so does a pump in progress.
+    if (abortReason != kj::none) return;
+    abortReason = kj::mv(exception);
+    // Stop the pump, which writes to the target directly when the path is shortened.
+    pumpCanceler.cancel(KJ_ASSERT_NONNULL(abortReason));
   }
 
   kj::Promise<void> end() override {
@@ -1159,8 +1162,9 @@ public:
       // path from one to the other.
       return rpc.pumpToShorterPath(inner, amount);
     } else {
-      return pumpLoop(input, 0, amount).then([this](uint64_t n) -> kj::Promise<uint64_t> {
-        // An abort during the pump fails it, even if the input then ended.
+      return pumpCanceler.wrap(pumpLoop(input, 0, amount))
+          .then([this](uint64_t n) -> kj::Promise<uint64_t> {
+        // An abort after the pump finished but before this ran fails it too.
         KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
         return n;
       });
@@ -1189,6 +1193,9 @@ private:
 
   kj::Maybe<kj::Exception> abortReason;
   // Set by abortWrite().
+
+  kj::Canceler pumpCanceler;
+  // Cancels pumpLoop() on abortWrite().
 
   kj::Promise<void> findShorterPath(capnp::ByteStream::Client& capnpClient) {
     // If the capnp stream turns out to resolve back to this process, shorten the path.

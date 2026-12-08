@@ -171,17 +171,20 @@ void testAbortWriteDuringPump(ByteStreamFactory& factory1, ByteStreamFactory& fa
   expectRead(*pipe.in, "foo").wait(waitScope);
   promise.wait(waitScope);
 
+  auto rest = pipe.in->readAllText();
   wrapped->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
   wrapped->whenWriteDisconnected().wait(waitScope);
 
-  // The pump fails, even though its input then ends cleanly.
-  auto rest = pipe.in->readAllText();
-  source.out->write("bar"_kjb).wait(waitScope);
-  source.out = nullptr;
+  // The pump fails at once, without waiting for its input, and reads nothing more from it.
+  KJ_ASSERT(pump.poll(waitScope));
   KJ_EXPECT_THROW_MESSAGE("body was cut short", pump.wait(waitScope));
+  auto write = source.out->write("bar"_kjb);
+  KJ_EXPECT(!write.poll(waitScope));
 
+  // The reader sees an error rather than EOF. With shortening, the canceled pump into the pipe
+  // fails the read before the ByteStream is dropped.
   wrapped = nullptr;
-  KJ_EXPECT_THROW_MESSAGE("dropped without calling end()", rest.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, rest.wait(waitScope));
 }
 
 KJ_TEST("KJ -> ByteStream -> KJ abortWrite() during a pump fails it, without shortening") {
@@ -404,6 +407,36 @@ KJ_TEST("KJ pipe -> ByteStream shortening to a broken ByteStream") {
 
   KJ_EXPECT_THROW(DISCONNECTED, pumpPromise.wait(waitScope));
   KJ_EXPECT_THROW(DISCONNECTED, wrapped->write("foo"_kjb).wait(waitScope));
+}
+
+KJ_TEST("KJ -> ByteStream -> KJ pipe -> ByteStream -> KJ abortWrite() with shortening") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory;
+
+  auto backPipe = kj::newOneWayPipe();
+  auto middlePipe = kj::newOneWayPipe();
+
+  auto backWrapped = factory.capnpToKj(factory.kjToCapnp(kj::mv(backPipe.out)));
+  auto midPumpPromise = middlePipe.in->pumpTo(*backWrapped, 6);
+
+  auto wrapped = factory.capnpToKj(factory.kjToCapnp(kj::mv(middlePipe.out)));
+
+  // Let the path-shortening settle, so that writes to `wrapped` skip the middle pipe.
+  auto disconnectPromise = wrapped->whenWriteDisconnected();
+  KJ_EXPECT(!disconnectPromise.poll(waitScope));
+
+  auto writePromise = wrapped->write("foo"_kjb);
+  expectRead(*backPipe.in, "foo").wait(waitScope);
+  writePromise.wait(waitScope);
+
+  // Dropping the aborted stream drops the shortened path without ending it, which must reach the
+  // middle pipe as an error rather than EOF.
+  wrapped->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  wrapped = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("never called back", midPumpPromise.wait(waitScope));
+  KJ_EXPECT_THROW_MESSAGE("never called back", middlePipe.in->readAllText().wait(waitScope));
 }
 
 KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ with shortening") {
