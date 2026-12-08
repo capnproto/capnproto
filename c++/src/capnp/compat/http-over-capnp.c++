@@ -1047,6 +1047,8 @@ public:
     auto pipe = kj::newTwoWayPipe();
 
     class EofDetector final: public kj::AsyncOutputStream {
+      // Deliberately doesn't forward abortWrite(): a tunnel's `up` stream is often closed by
+      // dropping it, which should still read as EOF.
     public:
       EofDetector(kj::Rc<kj::AsyncIoStream> inner)
           : inner(kj::mv(inner)) {}

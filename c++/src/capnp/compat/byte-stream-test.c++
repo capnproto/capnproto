@@ -145,6 +145,73 @@ KJ_TEST("KJ -> ByteStream -> KJ abortWrite() is not EOF, with shortening") {
   testAbortWriteIsNotEof(factory, factory, waitScope);
 }
 
+class ReadOnlyInput final: public kj::AsyncInputStream {
+  // Forwards reads but not pumpTo(), so that a pump from it goes through the output's
+  // tryPumpFrom(). A pipe's read end instead drives a pump with write() calls.
+public:
+  explicit ReadOnlyInput(kj::AsyncInputStream& inner): inner(inner) {}
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner.tryRead(buffer, minBytes, maxBytes);
+  }
+
+private:
+  kj::AsyncInputStream& inner;
+};
+
+void testAbortWriteDuringPump(ByteStreamFactory& factory1, ByteStreamFactory& factory2,
+                              kj::WaitScope& waitScope) {
+  auto pipe = kj::newOneWayPipe();
+  auto wrapped = factory1.capnpToKj(factory2.kjToCapnp(kj::mv(pipe.out)));
+
+  auto source = kj::newOneWayPipe();
+  ReadOnlyInput input(*source.in);
+  auto pump = input.pumpTo(*wrapped);
+  auto promise = source.out->write("foo"_kjb);
+  expectRead(*pipe.in, "foo").wait(waitScope);
+  promise.wait(waitScope);
+
+  wrapped->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  wrapped->whenWriteDisconnected().wait(waitScope);
+
+  // The pump fails, even though its input then ends cleanly.
+  auto rest = pipe.in->readAllText();
+  source.out->write("bar"_kjb).wait(waitScope);
+  source.out = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pump.wait(waitScope));
+
+  wrapped = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("dropped without calling end()", rest.wait(waitScope));
+}
+
+KJ_TEST("KJ -> ByteStream -> KJ abortWrite() during a pump fails it, without shortening") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory1;
+  ByteStreamFactory factory2;
+  testAbortWriteDuringPump(factory1, factory2, waitScope);
+}
+
+KJ_TEST("KJ -> ByteStream -> KJ abortWrite() during a pump fails it, with shortening") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory;
+  testAbortWriteDuringPump(factory, factory, waitScope);
+}
+
+KJ_TEST("ExplicitEndOutputStream::wrap() forwards abortWrite()") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  auto pipe = kj::newOneWayPipe();
+  auto wrapped = ExplicitEndOutputStream::wrap(kj::mv(pipe.out), []() {});
+  auto readPromise = pipe.in->readAllText();
+  wrapped->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", readPromise.wait(waitScope));
+}
+
 class ExactPointerWriter: public kj::AsyncOutputStream {
 public:
   kj::ArrayPtr<const kj::byte> receivedBuffer;

@@ -58,6 +58,10 @@ class Wrapper final: public capnp::ExplicitEndOutputStream {
     return getInner().whenWriteDisconnected();
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    KJ_IF_SOME(s, state) s.inner->abortWrite(kj::mv(exception));
+  }
+
   private:
   struct State {
     kj::Own<kj::AsyncOutputStream> inner;
@@ -495,16 +499,18 @@ public:
   ~CapnpToKjStreamAdapter() noexcept(false) {
     // A ByteStream dropped without end() was canceled (see byte-stream.capnp). Tell the KJ stream,
     // so that it does not treat the bytes it received as the complete stream.
-    auto exception = KJ_EXCEPTION(DISCONNECTED, "ByteStream was dropped without calling end()");
+    auto canceled = []() {
+      return KJ_EXCEPTION(DISCONNECTED, "ByteStream was dropped without calling end()");
+    };
     KJ_SWITCH_ONEOF(state) {
       KJ_CASE_ONEOF(prober, kj::Own<PathProber>) {
-        prober->abortInner(kj::mv(exception));
+        prober->abortInner(canceled());
       }
       KJ_CASE_ONEOF(kjStream, kj::Own<kj::AsyncOutputStream>) {
-        kjStream->abortWrite(kj::mv(exception));
+        kjStream->abortWrite(canceled());
       }
       KJ_CASE_ONEOF(b, Borrowed) {
-        b.stream->abortWrite(kj::mv(exception));
+        b.stream->abortWrite(canceled());
       }
       KJ_CASE_ONEOF(capnpStream, capnp::ByteStream::Client) {
         // Dropping `capnpStream` without end() passes the cancellation along.
@@ -1153,11 +1159,17 @@ public:
       // path from one to the other.
       return rpc.pumpToShorterPath(inner, amount);
     } else {
-      return pumpLoop(input, 0, amount);
+      return pumpLoop(input, 0, amount).then([this](uint64_t n) -> kj::Promise<uint64_t> {
+        // An abort during the pump fails it, even if the input then ended.
+        KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
+        return n;
+      });
     }
   }
 
   kj::Promise<void> whenWriteDisconnected() override {
+    // Once aborted, writes can no longer succeed.
+    if (abortReason != kj::none) return kj::READY_NOW;
     return findShorterPathTask.addBranch();
   }
 
@@ -1251,6 +1263,7 @@ private:
 
   kj::Promise<uint64_t> pumpLoop(kj::AsyncInputStream& input,
                                  uint64_t completed, uint64_t remaining) {
+    KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
     if (remaining == 0) return completed;
 
     KJ_SWITCH_ONEOF(getShortestPath()) {
@@ -1307,6 +1320,7 @@ private:
         return input.tryRead(wrab.buffer.get().begin(), 1, size)
             .then([this, &input, completed, remaining, size, wrab = kj::mv(wrab)]
                   (size_t actual) mutable -> kj::Promise<uint64_t> {
+          KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
           if (actual == 0) {
             return completed;
           } if (actual < size) {
