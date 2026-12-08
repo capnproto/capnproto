@@ -3091,6 +3091,56 @@ KJ_TEST("newPromisedStream tryReadSync/tryWriteSync") {
   }
 }
 
+KJ_TEST("newPromisedStream abortWrite()") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  {
+    // Aborted before the stream arrives: the stream is aborted on arrival, before a write queued
+    // earlier can reach it.
+    auto paf = kj::newPromiseAndFulfiller<Own<AsyncOutputStream>>();
+    auto promised = newPromisedStream(kj::mv(paf.promise));
+    auto queuedWrite = promised->write("foo"_kjb);
+    promised->abortWrite(KJ_EXCEPTION(FAILED, "test abort"));
+    KJ_EXPECT_THROW_MESSAGE("test abort", promised->write("bar"_kjb).wait(ws));
+    promised->whenWriteDisconnected().wait(ws);
+
+    auto pipe = newOneWayPipe();
+    paf.fulfiller->fulfill(kj::mv(pipe.out));
+    KJ_EXPECT_THROW_MESSAGE("test abort", queuedWrite.wait(ws));
+    byte buf[3]{};
+    KJ_EXPECT_THROW_MESSAGE("test abort", pipe.in->tryRead(buf, 1, 3).wait(ws));
+  }
+
+  {
+    // Aborted after the stream arrives: the abort is forwarded.
+    auto paf = kj::newPromiseAndFulfiller<Own<AsyncOutputStream>>();
+    auto promised = newPromisedStream(kj::mv(paf.promise));
+    auto pipe = newOneWayPipe();
+    paf.fulfiller->fulfill(kj::mv(pipe.out));
+
+    byte buf[3]{};
+    auto readPromise = pipe.in->tryRead(buf, 3, 3);
+    promised->write("foo"_kjb).wait(ws);
+    KJ_EXPECT(readPromise.wait(ws) == 3);
+
+    promised->abortWrite(KJ_EXCEPTION(FAILED, "test abort"));
+    KJ_EXPECT_THROW_MESSAGE("test abort", pipe.in->tryRead(buf, 1, 3).wait(ws));
+  }
+
+  {
+    auto paf = kj::newPromiseAndFulfiller<Own<AsyncIoStream>>();
+    auto promised = newPromisedStream(kj::mv(paf.promise));
+    promised->abortWrite(KJ_EXCEPTION(FAILED, "test abort"));
+    KJ_EXPECT_THROW_MESSAGE("test abort", promised->write("bar"_kjb).wait(ws));
+
+    auto pipe = newTwoWayPipe();
+    paf.fulfiller->fulfill(kj::mv(pipe.ends[0]));
+    byte buf[3]{};
+    KJ_EXPECT_THROW_MESSAGE("test abort", pipe.ends[1]->tryRead(buf, 1, 3).wait(ws));
+  }
+}
+
 constexpr static auto TEE_MAX_CHUNK_SIZE = 1 << 14;
 // AsyncTee::MAX_CHUNK_SIZE, 16k as of this writing
 

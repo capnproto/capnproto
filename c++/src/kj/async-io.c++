@@ -2801,6 +2801,7 @@ class PromisedAsyncIoStream final: public kj::AsyncIoStream, private kj::TaskSet
 public:
   PromisedAsyncIoStream(kj::Promise<kj::Own<AsyncIoStream>> promise)
       : promise(promise.then([this](kj::Own<AsyncIoStream> result) {
+          KJ_IF_SOME(e, abortReason) result->abortWrite(e.clone());
           stream = kj::mv(result);
         }).fork()),
         tasks(*this) {}
@@ -2846,6 +2847,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(buffer);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,buffer]() {
         return KJ_ASSERT_NONNULL(stream)->write(buffer);
       });
@@ -2855,6 +2857,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(pieces);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,pieces]() {
         return KJ_ASSERT_NONNULL(stream)->write(pieces);
       });
@@ -2886,6 +2889,7 @@ public:
       // or whatnot to detect stream types it can retry those on the inner stream.
       return input.pumpTo(*s, amount);
     } else {
+      KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
       return promise.addBranch().then([this,&input,amount]() {
         // Here we actually have no choice but to call input.pumpTo() because if we called
         // tryPumpFrom(input, amount) and it returned kj::none, what would we do? It's too late for
@@ -2899,6 +2903,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->whenWriteDisconnected();
     } else {
+      if (abortReason != kj::none) return kj::READY_NOW;
       return promise.addBranch().then([this]() {
         return KJ_ASSERT_NONNULL(stream)->whenWriteDisconnected();
       }, [](kj::Exception&& e) -> kj::Promise<void> {
@@ -2939,9 +2944,19 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    KJ_IF_SOME(s, stream) {
+      s->abortWrite(kj::mv(exception));
+    } else if (abortReason == kj::none) {
+      // The stream is aborted as soon as it arrives, before anything else can use it.
+      abortReason = kj::mv(exception);
+    }
+  }
+
 private:
   kj::ForkedPromise<void> promise;
   kj::Maybe<kj::Own<AsyncIoStream>> stream;
+  kj::Maybe<kj::Exception> abortReason;
   kj::TaskSet tasks;
 
   void taskFailed(kj::Exception&& exception) override {
@@ -2958,6 +2973,7 @@ class PromisedAsyncOutputStream final: public kj::AsyncOutputStream {
 public:
   PromisedAsyncOutputStream(kj::Promise<kj::Own<AsyncOutputStream>> promise)
       : promise(promise.then([this](kj::Own<AsyncOutputStream> result) {
+          KJ_IF_SOME(e, abortReason) result->abortWrite(e.clone());
           stream = kj::mv(result);
         }).fork()) {}
 
@@ -2965,6 +2981,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(buffer);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,buffer]() {
         return KJ_ASSERT_NONNULL(stream)->write(buffer);
       });
@@ -2974,6 +2991,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(pieces);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,pieces]() {
         return KJ_ASSERT_NONNULL(stream)->write(pieces);
       });
@@ -3003,6 +3021,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->tryPumpFrom(input, amount);
     } else {
+      KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
       return promise.addBranch().then([this,&input,amount]() {
         // Call input.pumpTo() on the resolved stream instead.
         return input.pumpTo(*KJ_ASSERT_NONNULL(stream), amount);
@@ -3014,6 +3033,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->whenWriteDisconnected();
     } else {
+      if (abortReason != kj::none) return kj::READY_NOW;
       return promise.addBranch().then([this]() {
         return KJ_ASSERT_NONNULL(stream)->whenWriteDisconnected();
       }, [](kj::Exception&& e) -> kj::Promise<void> {
@@ -3026,9 +3046,19 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    KJ_IF_SOME(s, stream) {
+      s->abortWrite(kj::mv(exception));
+    } else if (abortReason == kj::none) {
+      // The stream is aborted as soon as it arrives, before anything else can use it.
+      abortReason = kj::mv(exception);
+    }
+  }
+
 private:
   kj::ForkedPromise<void> promise;
   kj::Maybe<kj::Own<AsyncOutputStream>> stream;
+  kj::Maybe<kj::Exception> abortReason;
 };
 
 class PromisedAsyncInputStream final: public kj::AsyncInputStream {
