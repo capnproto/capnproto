@@ -2597,6 +2597,111 @@ KJ_TEST("WebSocket unexpected RSV bits") {
   assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV bits"_kjc);
 }
 
+KJ_TEST("WebSocket RSV1 on control frame") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none, kj::none, errorCatcher);
+
+  byte DATA[] = {
+    // Ping frame with FIN and RSV1 (per-message-compressed) set. RSV1 is only valid on the first
+    // frame of a data message. On a control frame it caused the payload buffer to be allocated
+    // four bytes larger than the payload actually written into it, and the whole buffer -- trailing
+    // uninitialized bytes included -- was echoed back to the peer in the Pong reply.
+    0xC9, 0x05, 'h', 'e', 'l', 'l', 'o'
+  };
+
+  auto rawCloseMessage = kj::heapArray<kj::byte>(256);
+  auto clientTask = client->write(DATA).then([&]() {
+    return client->tryRead(rawCloseMessage.begin(), 2, rawCloseMessage.size());
+  });
+
+  auto serverTask = server->receive()
+      .then([](auto&& m) { KJ_FAIL_EXPECT("expected the frame to be rejected"); },
+            [](kj::Exception&& ex) {})
+      .eagerlyEvaluate(nullptr);
+
+  // Check the reply first: on unfixed builds the server replies with a Pong whose payload is
+  // longer than the Ping we sent, rather than closing the connection.
+  auto nread = clientTask.wait(waitScope);
+  assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV1"_kjc);
+
+  serverTask.wait(waitScope);
+  KJ_ASSERT(errorCatcher.errors.size() == 1);
+  KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+}
+
+KJ_TEST("WebSocket RSV1 on continuation frame") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none, kj::none, errorCatcher);
+
+  byte DATA[] = {
+    0x01, 0x03, 'a', 'b', 'c',  // Text frame, not FIN
+    0xC0, 0x03, 'd', 'e', 'f',  // Continuation frame with FIN and RSV1 set
+  };
+
+  auto rawCloseMessage = kj::heapArray<kj::byte>(256);
+  auto clientTask = client->write(DATA).then([&]() {
+    return client->tryRead(rawCloseMessage.begin(), 2, rawCloseMessage.size());
+  });
+
+  {
+    bool gotException = false;
+    auto serverTask = server->receive().then([](auto&& m) {},
+        [&gotException](kj::Exception&& ex) { gotException = true; });
+    serverTask.wait(waitScope);
+    KJ_ASSERT(gotException);
+    KJ_ASSERT(errorCatcher.errors.size() == 1);
+    KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+  }
+
+  auto nread = clientTask.wait(waitScope);
+  assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV1"_kjc);
+}
+
+#if KJ_HAS_ZLIB
+KJ_TEST("WebSocket RSV1 on close frame with compression enabled") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none,
+      CompressionParameters {}, errorCatcher);
+
+  byte DATA[] = {
+    // Close frame with FIN and RSV1 set, status code 1000 and reason "bye". Unfixed builds
+    // over-allocate by four bytes, so the reason string handed to the application is four bytes
+    // of uninitialized heap longer than what the peer actually sent.
+    0xC8, 0x05, 0x03, 0xE8, 'b', 'y', 'e'
+  };
+
+  auto rawCloseMessage = kj::heapArray<kj::byte>(256);
+  auto clientTask = client->write(DATA).then([&]() {
+    return client->tryRead(rawCloseMessage.begin(), 2, rawCloseMessage.size());
+  });
+
+  {
+    bool gotException = false;
+    auto serverTask = server->receive().then([](auto&& m) {},
+        [&gotException](kj::Exception&& ex) { gotException = true; });
+    serverTask.wait(waitScope);
+    KJ_ASSERT(gotException);
+    KJ_ASSERT(errorCatcher.errors.size() == 1);
+    KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+  }
+
+  auto nread = clientTask.wait(waitScope);
+  assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV1"_kjc);
+}
+#endif // KJ_HAS_ZLIB
+
 KJ_TEST("WebSocket unexpected continuation frame") {
   KJ_HTTP_TEST_SETUP_IO;
   auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
