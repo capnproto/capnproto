@@ -1124,6 +1124,10 @@ public:
     //
     // `acceptWebSocket()` may only be called a single time. Calling it a second time will cause an
     // exception to be thrown.
+    //
+    // Once the handler shuts down the returned WebSocket's write side via `disconnect()` or
+    // `abort()`, HttpServer stops canceling `request()` on connection write disconnects so the
+    // handler can finish unwinding cleanly even if both halves of the socket are now closed.
 
     kj::Promise<void> sendError(uint statusCode, kj::StringPtr statusText,
                                 const HttpHeaders& headers);
