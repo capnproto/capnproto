@@ -7974,6 +7974,79 @@ kj::Promise<void> HttpService::connect(
   KJ_UNIMPLEMENTED("CONNECT is not implemented by this HttpService");
 }
 
+namespace {
+
+class WebSocketStreamWrapper final: public kj::AsyncIoStream {
+  // Wraps an HttpServer connection's underlying AsyncIoStream for an upgraded WebSocket so that
+  // when the server shuts down its own write half (e.g. after optimizedPumpTo() reaches EOF),
+  // HttpServer::listenHttpImpl() stops watching stream.whenWriteDisconnected(). On Linux, once
+  // both peers have half-closed, the OS immediately raises EPOLLHUP, which would otherwise cancel
+  // the in-flight request handler before it finishes unwinding.
+public:
+  WebSocketStreamWrapper(kj::Canceler& writeDisconnectCanceler, kj::AsyncIoStream& inner)
+      : writeDisconnectCanceler(writeDisconnectCanceler), inner(inner) {}
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner.tryRead(buffer, minBytes, maxBytes);
+  }
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    return inner.tryReadSync(buffer, minBytes);
+  }
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return inner.tryGetLength();
+  }
+  kj::Promise<uint64_t> pumpTo(kj::AsyncOutputStream& output, uint64_t amount) override {
+    return inner.pumpTo(output, amount);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    return inner.write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner.write(pieces);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const byte> buffer) override {
+    return inner.tryWriteSync(buffer);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner.tryWriteSync(pieces);
+  }
+  kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(
+      kj::AsyncInputStream& input, uint64_t amount) override {
+    return inner.tryPumpFrom(input, amount);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return inner.whenWriteDisconnected();
+  }
+  void shutdownWrite() override {
+    writeDisconnectCanceler.cancel("server shut down write side of upgraded stream");
+    inner.shutdownWrite();
+  }
+  void abortRead() override {
+    inner.abortRead();
+  }
+  void getsockopt(int level, int option, void* value, kj::uint* length) override {
+    inner.getsockopt(level, option, value, length);
+  }
+  void setsockopt(int level, int option, const void* value, kj::uint length) override {
+    inner.setsockopt(level, option, value, length);
+  }
+  void getsockname(struct sockaddr* addr, kj::uint* length) override {
+    inner.getsockname(addr, length);
+  }
+  void getpeername(struct sockaddr* addr, kj::uint* length) override {
+    inner.getpeername(addr, length);
+  }
+  kj::Maybe<int> getFd() const override {
+    return inner.getFd();
+  }
+
+private:
+  kj::Canceler& writeDisconnectCanceler;
+  kj::AsyncIoStream& inner;
+};
+
+}  // namespace
+
 class HttpServer::Connection final: private HttpService::Response,
                                     private HttpService::ConnectResponse,
                                     private HttpServerErrorHandler {
@@ -8052,9 +8125,17 @@ public:
     };
   }
 
+  kj::Promise<void> whenWriteDisconnected() {
+    return writeDisconnectCanceler.wrap(stream.whenWriteDisconnected())
+        .catch_([](kj::Exception&&) -> kj::Promise<void> {
+      return kj::NEVER_DONE;
+    });
+  }
+
 private:
   HttpServer& server;
   kj::AsyncIoStream& stream;
+  kj::Canceler writeDisconnectCanceler;
 
   SuspendableHttpServiceFactory factory;
   // Creates a new kj::Own<HttpService> for each request we handle on this connection.
@@ -8617,7 +8698,8 @@ private:
     // from the request handler. For some extra safety, we check that webSocketOrConnectClosed has
     // been set true when the handler returns.
     auto deferNoteClosed = kj::defer([this]() { webSocketOrConnectClosed = true; });
-    kj::Own<kj::AsyncIoStream> ownStream(&stream, kj::NullDisposer::instance);
+    kj::Own<kj::AsyncIoStream> ownStream =
+        kj::heap<WebSocketStreamWrapper>(writeDisconnectCanceler, stream);
     return upgradeToWebSocket(ownStream.attach(kj::mv(deferNoteClosed)),
                               httpInput, httpOutput, kj::none, kj::mv(acceptedParameters),
                              server.settings.webSocketErrorHandler);
@@ -8834,7 +8916,7 @@ kj::Promise<bool> HttpServer::listenHttpImpl(kj::AsyncIoStream& connection,
   // disconnects.
   co_return co_await obj
       .startLoop()
-      .exclusiveJoin(connection.whenWriteDisconnected().then([]() {return false;}))
+      .exclusiveJoin(obj.whenWriteDisconnected().then([]() {return false;}))
       // Eagerly evaluate so that we drop the connection when the promise resolves, even if the caller
       // doesn't eagerly evaluate.
       .eagerlyEvaluate(nullptr);
