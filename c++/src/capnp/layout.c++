@@ -1335,8 +1335,8 @@ struct WireHelpers {
                      "Schema mismatch: Existing list value is incompatible with expected type.") {
             goto useDefault;
           }
-          // Adjust the pointer to point at the reference segment.
-          ptr += dataSize;
+          // Note that we leave `ptr` pointing at the start of the first element, as
+          // readListPointer() does. ListBuilder::getPointerElement() skips over the data section.
           break;
 
         case ElementSize::INLINE_COMPOSITE:

@@ -2071,6 +2071,112 @@ KJ_TEST("WebSocket unexpected RSV bits") {
   clientTask.wait(waitScope);
 }
 
+#if KJ_HAS_ZLIB
+KJ_TEST("WebSocket RSV1 on control frame") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), nullptr,
+      CompressionParameters {}, errorCatcher);
+
+  byte DATA[] = {
+    // Ping frame with FIN and RSV1 (per-message-compressed) set. RSV1 is only valid on the first
+    // frame of a data message. On a control frame it caused the payload buffer to be allocated
+    // four bytes larger than the payload actually written into it, and the whole buffer --
+    // trailing uninitialized bytes included -- was echoed back to the peer in the Pong reply.
+    0xC9, 0x05, 'h', 'e', 'l', 'l', 'o',
+
+    // An ordinary text frame. Unfixed builds accept the Ping above and go on to deliver this
+    // message, rather than reporting a protocol error.
+    0x81, 0x02, 'h', 'i',
+  };
+
+  auto clientTask = client->write(DATA, sizeof(DATA));
+
+  {
+    bool gotException = false;
+    auto serverTask = server->receive().then([](auto&& m) {},
+        [&gotException](kj::Exception&& ex) { gotException = true; });
+    serverTask.wait(waitScope);
+    KJ_ASSERT(gotException);
+    KJ_ASSERT(errorCatcher.errors.size() == 1);
+    KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+    KJ_ASSERT(errorCatcher.errors[0].description ==
+        "Received frame had RSV1 set on a control or continuation frame",
+        errorCatcher.errors[0].description);
+  }
+
+  clientTask.wait(waitScope);
+}
+
+KJ_TEST("WebSocket RSV1 on close frame") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), nullptr,
+      CompressionParameters {}, errorCatcher);
+
+  byte DATA[] = {
+    // Close frame with FIN and RSV1 set, status code 1000 and reason "bye". Unfixed builds
+    // over-allocate by four bytes, so the reason string handed to the application is four bytes
+    // of uninitialized heap longer than what the peer actually sent.
+    0xC8, 0x05, 0x03, 0xE8, 'b', 'y', 'e'
+  };
+
+  auto clientTask = client->write(DATA, sizeof(DATA));
+
+  {
+    bool gotException = false;
+    auto serverTask = server->receive().then([](auto&& m) {},
+        [&gotException](kj::Exception&& ex) { gotException = true; });
+    serverTask.wait(waitScope);
+    KJ_ASSERT(gotException);
+    KJ_ASSERT(errorCatcher.errors.size() == 1);
+    KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+    KJ_ASSERT(errorCatcher.errors[0].description ==
+        "Received frame had RSV1 set on a control or continuation frame",
+        errorCatcher.errors[0].description);
+  }
+
+  clientTask.wait(waitScope);
+}
+#endif // KJ_HAS_ZLIB
+
+KJ_TEST("WebSocket RSV1 on continuation frame") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), nullptr, nullptr, errorCatcher);
+
+  byte DATA[] = {
+    0x01, 0x03, 'a', 'b', 'c',  // Text frame, not FIN
+    0xC0, 0x03, 'd', 'e', 'f',  // Continuation frame with FIN and RSV1 set
+  };
+
+  auto clientTask = client->write(DATA, sizeof(DATA));
+
+  {
+    bool gotException = false;
+    auto serverTask = server->receive().then([](auto&& m) {},
+        [&gotException](kj::Exception&& ex) { gotException = true; });
+    serverTask.wait(waitScope);
+    KJ_ASSERT(gotException);
+    KJ_ASSERT(errorCatcher.errors.size() == 1);
+    KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+    KJ_ASSERT(errorCatcher.errors[0].description ==
+        "Received frame had RSV1 set on a control or continuation frame",
+        errorCatcher.errors[0].description);
+  }
+
+  clientTask.wait(waitScope);
+}
+
 KJ_TEST("WebSocket unexpected continuation frame") {
   KJ_HTTP_TEST_SETUP_IO;
   auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;

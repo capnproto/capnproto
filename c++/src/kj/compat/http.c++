@@ -2616,6 +2616,16 @@ public:
         1002, "Received frame had RSV bits 2 or 3 set",
       });
     }
+    // RFC 7692 section 6: RSV1 (Per-Message Compressed bit) MUST only appear on the first
+    // frame of a data message. Reject it on control frames and continuation frames to prevent
+    // over-allocating the payload buffer without initializing the trailing bytes.
+    if (recvHeader.isCompressed() &&
+        (recvHeader.getOpcode() >= OPCODE_FIRST_CONTROL ||
+         recvHeader.getOpcode() == OPCODE_CONTINUATION)) {
+      return errorHandler.handleWebSocketProtocolError({
+        1002, "Received frame had RSV1 set on a control or continuation frame",
+      });
+    }
 
     recvData = recvData.slice(headerSize, recvData.size());
 

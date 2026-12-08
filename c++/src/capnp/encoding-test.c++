@@ -2102,6 +2102,79 @@ KJ_TEST("Copying ListList downgraded from ListStruct does not get corrupted") {
   // out-of-bounds 0xbb bytes from `data` above, which should be impossible.
 }
 
+KJ_TEST("Downgrade pointer-list builder from struct-list") {
+  // Verify that a ListBuilder for a pointer list downgraded from an INLINE_COMPOSITE struct list
+  // with a non-empty data section handles pointer element offsets consistently across direct
+  // builder access, asReader() conversion, copying, and AnyList::Builder::as<List<Text>>().
+  MallocMessageBuilder builder;
+  auto root = builder.initRoot<test::TestAnyPointer>();
+
+  {
+    auto list = root.getAnyPointerField().initAs<List<test::TestLists::StructPc>>(2);
+    list[0].setF("foo");
+    list[0].setPad(0x1234567890abcdefULL);
+    list[1].setF("bar");
+    list[1].setPad(0x234567890abcdef1ULL);
+  }
+
+  // Access as List<Text>::Builder (via getWritableListPointer) and convert to Reader.
+  {
+    auto list = root.getAnyPointerField().getAs<List<Text>>();
+    KJ_ASSERT(list.size() == 2);
+    KJ_EXPECT(list[0].asString() == "foo");
+    KJ_EXPECT(list[1].asString() == "bar");
+
+    auto reader = list.asReader();
+    KJ_ASSERT(reader.size() == 2);
+    KJ_EXPECT(reader[0] == "foo");
+    KJ_EXPECT(reader[1] == "bar");
+
+    // Copying the downgraded builder's reader into another message must preserve the structs
+    // without shifting or reading past the end of the list.
+    MallocMessageBuilder copyBuilder;
+    auto copyRoot = copyBuilder.initRoot<test::TestAnyPointer>();
+    copyRoot.getAnyPointerField().setAs<List<Text>>(reader);
+
+    auto copiedStructs =
+        copyRoot.asReader().getAnyPointerField().getAs<List<test::TestLists::StructPc>>();
+    KJ_ASSERT(copiedStructs.size() == 2);
+    KJ_EXPECT(copiedStructs[0].getF() == "foo");
+    KJ_EXPECT(copiedStructs[0].getPad() == 0x1234567890abcdefULL);
+    KJ_EXPECT(copiedStructs[1].getF() == "bar");
+    KJ_EXPECT(copiedStructs[1].getPad() == 0x234567890abcdef1ULL);
+
+    // Mutating through the downgraded pointer-list builder must update the pointer slot without
+    // clobbering the struct's data section.
+    list.set(1, "baz");
+    KJ_EXPECT(list[1].asString() == "baz");
+    KJ_EXPECT(list.asReader()[1] == "baz");
+  }
+
+  // Access via AnyList::Builder (getWritableListPointerAnySize) cast to List<Text>::Builder.
+  {
+    auto anyList = root.getAnyPointerField().getAs<AnyList>();
+    auto list = anyList.as<List<Text>>();
+    KJ_ASSERT(list.size() == 2);
+    KJ_EXPECT(list[0].asString() == "foo");
+    KJ_EXPECT(list[1].asString() == "baz");
+
+    list.set(0, "qux");
+    KJ_EXPECT(list[0].asString() == "qux");
+    KJ_EXPECT(list.asReader()[0] == "qux");
+    KJ_EXPECT(list.asReader()[1] == "baz");
+  }
+
+  // Verify the underlying structs have the updated text fields and intact data sections.
+  {
+    auto structs = root.asReader().getAnyPointerField().getAs<List<test::TestLists::StructPc>>();
+    KJ_ASSERT(structs.size() == 2);
+    KJ_EXPECT(structs[0].getF() == "qux");
+    KJ_EXPECT(structs[0].getPad() == 0x1234567890abcdefULL);
+    KJ_EXPECT(structs[1].getF() == "baz");
+    KJ_EXPECT(structs[1].getPad() == 0x234567890abcdef1ULL);
+  }
+}
+
 }  // namespace
 }  // namespace _ (private)
 }  // namespace capnp
