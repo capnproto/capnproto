@@ -2521,6 +2521,46 @@ KJ_TEST("Two-way pipe abortWrite() fails reads at the other end") {
   KJ_EXPECT_THROW_MESSAGE("body was cut short", readPromise.wait(ws));
 }
 
+KJ_TEST("Userland pipe abortWrite() makes the write end report itself disconnected") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newOneWayPipe();
+  auto disconnected = pipe.out->whenWriteDisconnected();
+  KJ_EXPECT(!disconnected.poll(ws));
+
+  pipe.out->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  disconnected.wait(ws);
+}
+
+KJ_TEST("Userland pipe abortWrite() is still an abort if canceling a pump drops the write end") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newOneWayPipe();
+  char buffer[4]{};
+  auto readPromise = pipe.in->tryRead(buffer, 1, sizeof(buffer));
+
+  class DroppingInput final: public AsyncInputStream {
+    // Its pending read, when canceled, drops the pipe's write end.
+  public:
+    explicit DroppingInput(Own<AsyncOutputStream>& out): out(out) {}
+    Promise<size_t> tryRead(void*, size_t, size_t) override {
+      return Promise<size_t>(NEVER_DONE).attach(kj::defer([this]() { out = nullptr; }));
+    }
+
+  private:
+    Own<AsyncOutputStream>& out;
+  };
+  DroppingInput input(pipe.out);
+  auto pump = input.pumpTo(*pipe.out);
+
+  pipe.out->abortWrite(KJ_EXCEPTION(FAILED, "body was cut short"));
+  KJ_EXPECT(pipe.out.get() == nullptr);
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", readPromise.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("body was cut short", pump.wait(ws));
+}
+
 KJ_TEST("Userland pipe tryPumpFrom to pumpTo for same amount fulfills simultaneously") {
   kj::EventLoop loop;
   WaitScope ws(loop);
