@@ -550,6 +550,15 @@ schema::Node::Reader leafGroup(
 uint dataWordCount(const SchemaLoader& loader, uint64_t id) {
   return loader.get(id).getProto().getStruct().getDataWordCount();
 }
+
+void expectRejected(const SchemaLoader& loader, uint64_t id) {
+  // Checks that the node loaded under `id` was rejected. With exceptions, the rejected load threw,
+  // so nothing was loaded. Without them, the loader recovered by loading an empty struct in its
+  // place, which has no fields that could reach past anyone's allocation.
+  KJ_IF_MAYBE(schema, loader.tryGet(id)) {
+    EXPECT_EQ(0u, schema->getProto().getStruct().getFields().size());
+  }
+}
 }  // namespace
 
 TEST(SchemaLoader, GroupScopeMismatchRejectedGroupFirst) {
@@ -564,7 +573,7 @@ TEST(SchemaLoader, GroupScopeMismatchRejectedGroupFirst) {
   loader.load(leafGroup(group, kGroupId, "Root.g", kDecoyId));
   EXPECT_NONFATAL_FAILURE(loader.load(structWithGroup(root, kRootId, "Root", kGroupId)));
 
-  EXPECT_TRUE(loader.tryGet(kRootId) == nullptr);
+  expectRejected(loader, kRootId);
 }
 
 TEST(SchemaLoader, GroupScopeMismatchRejectedOuterFirst) {
@@ -632,7 +641,7 @@ TEST(SchemaLoader, NestedGroupMisscopedInnerRejected) {
   loader.load(groupWithGroup(group, kGroupId, "Root.g", kRootId, kInnerId));
   EXPECT_NONFATAL_FAILURE(loader.load(leafGroup(inner, kInnerId, "Root.g.inner", kDecoyId)));
 
-  EXPECT_TRUE(loader.tryGet(kInnerId) == nullptr);
+  expectRejected(loader, kInnerId);
   EXPECT_EQ(1u, dataWordCount(loader, kRootId));
   EXPECT_EQ(1u, dataWordCount(loader, kGroupId));
 }
@@ -706,7 +715,8 @@ TEST(SchemaLoader, GroupScopeMismatchWithNativeGroupLoadedSecond) {
 
   SchemaLoader loader;
   loader.load(parent);
-  EXPECT_ANY_THROW(loader.loadCompiledTypeAndDependencies<test::TestLateUnion::TheUnion>());
+  EXPECT_NONFATAL_FAILURE(
+      loader.loadCompiledTypeAndDependencies<test::TestLateUnion::TheUnion>());
 }
 
 // Same, recovering: the group stays a placeholder scoped to the binary parent that claimed it.
