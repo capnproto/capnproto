@@ -5665,6 +5665,31 @@ KJ_TEST("HTTP chunked body pump after abortWrite() fails at once from an unknown
   KJ_EXPECT_THROW_MESSAGE("synthetic body failure", input.pumpTo(*req.body).wait(waitScope));
 }
 
+KJ_TEST("HTTP chunked body pump from an empty input of known length leaves the body open") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+  auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), kj::none);
+
+  auto expected =
+      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n0\r\n\r\n"_kj;
+  auto buffer = kj::heapArray<char>(expected.size());
+  auto read = pipe.ends[1]->tryRead(buffer.begin(), buffer.size(), buffer.size());
+
+  // An empty chunk would be the terminating chunk, ending the body before "foo".
+  auto empty = kj::newOneWayPipe(uint64_t(0));
+  ReadOnlyInput input(*empty.in);
+  KJ_EXPECT(input.pumpTo(*req.body).wait(waitScope) == 0);
+  req.body->write("foo"_kjb).wait(waitScope);
+  req.body = nullptr;
+
+  KJ_EXPECT(read.wait(waitScope) == buffer.size());
+  auto text = kj::heapString(buffer.begin(), buffer.size());
+  KJ_EXPECT(text == expected, text);
+}
+
 KJ_TEST("HttpClient chunked body pump from a stream shorter than its length aborts the body") {
   class ShortStream final: public kj::AsyncInputStream {
     // Claims six bytes but provides three.

@@ -3047,7 +3047,10 @@ public:
     // input, or succeeds at EOF, before anything reports the abort.
     KJ_IF_SOME(e, getAbortReason()) return Promise<uint64_t>(e.clone());
     KJ_IF_SOME(l, input.tryGetLength()) {
-      return pumpImpl(input, kj::min(amount, l));
+      auto length = kj::min(amount, l);
+      // An empty chunk would end the body.
+      if (length == 0) return constPromise<uint64_t, 0>();
+      return pumpImpl(input, length);
     } else {
       // Need to use naive read/write loop.
       return cancelOnAbort(kj::unoptimizedPumpTo(input, *this, amount));
