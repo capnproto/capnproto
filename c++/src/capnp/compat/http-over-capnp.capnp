@@ -84,6 +84,17 @@ interface HttpService {
     #
     # Client -> Server WebSocket frames will be sent via method calls on `upSocket`, while
     # Server -> Client will be sent as calls to `downSocket`.
+
+    startRawWebSocket @2 (headers :List(HttpHeader), up :ByteStream)
+                      -> (down :ByteStream);
+    # Like `startWebSocket`, but carries raw RFC 6455 WebSocket bytes over a pair of `ByteStream`s
+    # instead of per-message RPCs. This lets pass-through proxies pump raw bytes without parsing
+    # frames, buffering whole messages, imposing a message-size cap, or decompressing/recompressing
+    # `permessage-deflate` frames.
+    #
+    # `up` carries masked client -> server frames; `down` carries unmasked server -> client frames.
+    # Both sides negotiate compression parameters identically from the request and response
+    # `Sec-WebSocket-Extensions` headers using `MANUAL_COMPRESSION` rules.
   }
 
   interface ConnectClientRequestContext {
