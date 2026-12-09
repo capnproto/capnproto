@@ -90,7 +90,10 @@ private:
   OutputStream& inner;
   _::GzipOutputContext ctx;
 
+  void writeInChunks(ArrayPtr<const byte> input, size_t maxChunkSize);
   void pump(int flush);
+
+  friend struct GzipChunkedWriteTest;
 };
 
 class GzipAsyncInputStream final: public AsyncInputStream {
@@ -140,7 +143,10 @@ private:
   AsyncOutputStream& inner;
   _::GzipOutputContext ctx;
 
+  kj::Promise<void> writeInChunks(ArrayPtr<const byte> input, size_t maxChunkSize);
   kj::Promise<void> pump(int flush);
+
+  friend struct GzipChunkedWriteTest;
 };
 
 }  // namespace kj

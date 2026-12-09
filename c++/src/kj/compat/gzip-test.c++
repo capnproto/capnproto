@@ -134,6 +134,39 @@ public:
   Promise<void> whenWriteDisconnected() override { KJ_UNIMPLEMENTED("not used"); }
 };
 
+}  // namespace
+
+// Friend of GzipOutputStream / GzipAsyncOutputStream so we can test multi-chunk writes
+// (including a trailing partial chunk) without compressing more than 4 GiB.
+struct GzipChunkedWriteTest {
+  static void run() {
+    kj::StringPtr message = "first-middle-last";
+    constexpr size_t CHUNK_SIZE = 5;
+    {
+      MockOutputStream output;
+      {
+        GzipOutputStream gzip(output);
+        gzip.writeInChunks(message.asBytes(), CHUNK_SIZE);
+      }
+      KJ_EXPECT(output.decompress() == message);
+    }
+    {
+      auto io = setupAsyncIo();
+      MockAsyncOutputStream output;
+      GzipAsyncOutputStream gzip(output);
+      gzip.writeInChunks(message.asBytes(), CHUNK_SIZE).wait(io.waitScope);
+      gzip.end().wait(io.waitScope);
+      KJ_EXPECT(output.decompress(io.waitScope) == message);
+    }
+  }
+};
+
+namespace {
+
+KJ_TEST("gzip writers process every input chunk") {
+  GzipChunkedWriteTest::run();
+}
+
 KJ_TEST("gzip decompression") {
   // Normal read.
   {
