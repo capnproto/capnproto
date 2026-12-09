@@ -191,7 +191,7 @@ KJ_TEST("gzip large output buffers report actual decompressed counts") {
         MockInputStream rawInput(input, kj::maxValue);
         GzipInputStream gzip(rawInput);
         // zlib may overwrite unused capacity, but must not write outside the supplied span.
-        memset(output.begin(), 0xa5, expected);
+        output.first(expected).fill(0xa5);
         output[size] = 0xa5;
         KJ_EXPECT(gzip.tryRead(output.first(size), minimum) == expected);
         KJ_EXPECT(output.first(expected) == "foobarfoobar"_kjb.first(expected));
@@ -201,7 +201,7 @@ KJ_TEST("gzip large output buffers report actual decompressed counts") {
       {
         MockAsyncInputStream rawInput(input, kj::maxValue);
         GzipAsyncInputStream gzip(rawInput);
-        memset(output.begin(), 0xa5, expected);
+        output.first(expected).fill(0xa5);
         output[size] = 0xa5;
         KJ_EXPECT(gzip.tryRead(output.begin(), minimum, size).wait(io.waitScope) == expected);
         KJ_EXPECT(output.first(expected) == "foobarfoobar"_kjb.first(expected));
@@ -215,12 +215,12 @@ KJ_TEST("gzip large output buffers report actual decompressed counts") {
       byte first;
       KJ_EXPECT(gzip.tryRead(&first, 1, 1).wait(io.waitScope) == 1);
       KJ_EXPECT(first == 'f');
-      memset(output.begin(), 0xa5, 5);
+      output.first(5).fill(0xa5);
       output[size] = 0xa5;
       KJ_EXPECT(KJ_ASSERT_NONNULL(gzip.tryReadSync(output.first(size), 1)) == 5);
       KJ_EXPECT(output.first(5) == "oobar"_kjb);
       KJ_EXPECT(output[size] == 0xa5);
-      memset(output.begin(), 0xa5, 6);
+      output.first(6).fill(0xa5);
       output[size] = 0xa5;
       KJ_EXPECT(KJ_ASSERT_NONNULL(gzip.tryReadSync(output.first(size), 1)) == 6);
       KJ_EXPECT(output.first(6) == "foobar"_kjb);
