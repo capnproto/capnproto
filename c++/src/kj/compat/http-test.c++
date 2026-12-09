@@ -5690,6 +5690,29 @@ KJ_TEST("HTTP chunked body pump from an empty input of known length leaves the b
   KJ_EXPECT(text == expected, text);
 }
 
+KJ_TEST("HttpClient request body abortWrite() fails that request's response") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(6)};
+  for (auto length: lengths) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newHttpClient(table, *pipe.ends[0]);
+    auto raw = pipe.ends[1]->readAllText();
+
+    // An earlier request whose body is complete still waits for its response.
+    auto earlier = client->request(HttpMethod::GET, "/1", HttpHeaders(table));
+    auto req = client->request(HttpMethod::POST, "/2", HttpHeaders(table), length);
+    req.body->write("foo"_kjb).wait(waitScope);
+    req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+
+    // The server never answers, so only the abort can settle the response.
+    KJ_ASSERT(req.response.poll(waitScope));
+    KJ_EXPECT_THROW_MESSAGE("synthetic body failure", req.response.wait(waitScope));
+    KJ_EXPECT(!earlier.response.poll(waitScope));
+  }
+}
+
 KJ_TEST("HttpClient chunked body pump from a stream shorter than its length aborts the body") {
   class ShortStream final: public kj::AsyncInputStream {
     // Claims six bytes but provides three.

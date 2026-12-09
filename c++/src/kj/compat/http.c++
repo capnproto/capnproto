@@ -2571,8 +2571,17 @@ public:
     KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed");
     KJ_REQUIRE(!inBody, "previous HTTP message body incomplete; can't write more messages");
     inBody = true;
+    // Aborting this message's body must not fail the responses to earlier messages.
+    bodyAbortCanceler.release();
 
     queueWrite(kj::mv(content));
+  }
+
+  template <typename T>
+  kj::Promise<T> failIfBodyAborted(kj::Promise<T> promise) {
+    // For the response to the message being written, which can't be answered properly once its
+    // body is aborted. abortBody() fails it with the abort reason.
+    return bodyAbortCanceler.wrap(kj::mv(promise));
   }
 
   void writeBodyData(kj::String content) {
@@ -2670,9 +2679,11 @@ public:
     }
   }
 
-  void abortBody() {
+  void abortBody(kj::Maybe<const kj::Exception&> reason = kj::none) {
     // Called if the application failed to write all expected body bytes. Called from
-    // ~HttpEntityBodyWriter(), so don't throw during unwind.
+    // ~HttpEntityBodyWriter(), so don't throw during unwind. `reason` is given when the body was
+    // aborted explicitly, rather than dropped before it was complete; a server may still answer a
+    // request whose body it didn't read.
     if (!inBody) {
       KJ_DTOR_FAIL_REQUIRE("abortBody() called outside of a message body");
       return;
@@ -2684,6 +2695,8 @@ public:
     writeQueue = KJ_EXCEPTION(FAILED,
         "previous HTTP message body incomplete; can't write more messages");
     writeQueueDrained = false;
+
+    KJ_IF_SOME(e, reason) bodyAbortCanceler.cancel(e);
   }
 
   kj::Promise<void> flush() {
@@ -2703,6 +2716,7 @@ private:
   kj::Promise<void> writeQueue = kj::READY_NOW;
   bool inBody = false;
   bool broken = false;
+  kj::Canceler bodyAbortCanceler;
 
   bool writeInProgress = false;
   // True if a write method has been called and has not completed successfully. In the case that
@@ -2746,7 +2760,7 @@ public:
     finished = true;
     abortReason = kj::mv(exception);
     // Do not let a chunked writer's destructor finish an aborted body successfully.
-    inner.abortBody();
+    inner.abortBody(KJ_ASSERT_NONNULL(abortReason));
     // Stop the pumps this stream drives, which may write to the connection directly. Last, as
     // destroying one might use this stream.
     pumpCanceler.cancel(KJ_ASSERT_NONNULL(abortReason));
@@ -5996,7 +6010,7 @@ public:
 
     auto id = ++counter;
 
-    auto responsePromise = httpInput.readResponseHeaders().then(
+    auto responsePromise = httpOutput.failIfBodyAborted(httpInput.readResponseHeaders().then(
         [this,method,id](HttpHeaders::ResponseOrProtocolError&& responseOrProtocolError)
             -> HttpClient::Response {
       KJ_SWITCH_ONEOF(responseOrProtocolError) {
@@ -6029,7 +6043,7 @@ public:
       }
 
       KJ_UNREACHABLE;
-    });
+    }));
 
     return { kj::mv(bodyStream), kj::mv(responsePromise) };
   }
