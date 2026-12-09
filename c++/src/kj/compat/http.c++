@@ -3819,10 +3819,9 @@ private:
       // function to process the input buffer. It is assumed that the caller has already set up
       // Zlib's input buffer.
       //
-      // Since calls to deflate/inflate will process data until the input is empty, or until the
-      // output is full, multiple calls to `pumpOnce()` may be required to process the entire
-      // message. We're done processing once either `result` is `Z_STREAM_END`, or we get
-      // `Z_BUF_ERROR` and did not write any more output.
+      // A call can stop when the input is empty, the output buffer is full, or inflate reaches
+      // a final block. The caller uses the result and ctx.avail_in / ctx.avail_out to decide
+      // whether to pump again.
       size_t bufSize = 4096;
       Array<kj::byte> buffer = kj::heapArray<kj::byte>(bufSize);
       ctx.next_out = buffer.begin();
@@ -3833,6 +3832,8 @@ private:
       switch (mode) {
         case Mode::COMPRESS:
           result = deflate(&ctx, Z_SYNC_FLUSH);
+          // TODO(cleanup): deflate() only returns Z_STREAM_END when called with Z_FINISH, which
+          //   we never pass, so accepting it here is probably dead code.
           KJ_REQUIRE(result == Z_OK || result == Z_BUF_ERROR || result == Z_STREAM_END,
                       "Compression failed", result);
           break;
@@ -3883,13 +3884,13 @@ private:
               }
             }
 
-            if ((ctx.avail_in == 0 && ctx.avail_out != 0) || status == Z_STREAM_END) {
-              // If we're out of input to consume, and we have space in the output buffer, then we must
-              // have flushed the remaining message, so we're done pumping. Alternatively, if we found a
-              // BFINAL deflate block, then we know the stream is completely finished.
-              if (status == Z_STREAM_END) {
-                reset();
-              }
+            if (status == Z_STREAM_END) {
+              // RFC 7692 allows more blocks after BFINAL. Restart the inflater while preserving
+              // the sliding window for back-references in later blocks.
+              KJ_ASSERT(mode == Mode::DECOMPRESS);
+              KJ_ASSERT(inflateResetKeep(&ctx) == Z_OK, "inflateResetKeep() failed.");
+            }
+            if (ctx.avail_in == 0 && (ctx.avail_out != 0 || status == Z_STREAM_END)) {
               return kj::mv(output);
             }
           }
