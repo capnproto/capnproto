@@ -6813,6 +6813,61 @@ private:
   kj::Own<kj::PausableReadAsyncIoStream> inner;
 };
 
+struct DeferredAbort: public kj::Refcounted {
+  kj::Maybe<kj::Exception> reason;
+};
+
+class AbortRecordingOutputStream final: public kj::AsyncOutputStream {
+  // Forwards to `inner`, and also records an abort in `abort`, which outlives this stream.
+public:
+  AbortRecordingOutputStream(kj::Own<kj::AsyncOutputStream> inner, kj::Rc<DeferredAbort> abort)
+      : inner(kj::mv(inner)), abort(kj::mv(abort)) {}
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    return inner->write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner->write(pieces);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const byte> buffer) override {
+    return inner->tryWriteSync(buffer);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner->tryWriteSync(pieces);
+  }
+  kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(
+      kj::AsyncInputStream& input, uint64_t amount) override {
+    return inner->tryPumpFrom(input, amount);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return inner->whenWriteDisconnected();
+  }
+  void abortWrite(kj::Exception&& exception) override {
+    if (abort->reason == kj::none) abort->reason = exception.clone();
+    inner->abortWrite(kj::mv(exception));
+  }
+
+private:
+  kj::Own<kj::AsyncOutputStream> inner;
+  kj::Rc<DeferredAbort> abort;
+};
+
+HttpClient::Request newDeferredRequest(kj::Promise<HttpClient::Request> promise) {
+  // Returns a request that stands in for the one `promise` produces. If the caller aborts the body
+  // and drops it before then, the real body is aborted as soon as it exists; dropping it would
+  // instead end it, sending what was written as the complete body.
+  auto abort = kj::rc<DeferredAbort>();
+  auto split = promise.then([abort = abort.addRef()](HttpClient::Request&& req) {
+    KJ_IF_SOME(e, abort->reason) req.body->abortWrite(e.clone());
+    return kj::tuple(kj::mv(req.body), kj::mv(req.response));
+  }).split();
+  return {
+    kj::heap<AbortRecordingOutputStream>(
+        newPromisedStream(kj::mv(kj::get<0>(split))), kj::mv(abort)),
+    kj::mv(kj::get<1>(split))
+  };
+}
+
 class PromiseNetworkAddressHttpClient final: public HttpClient {
   // An HttpClient which waits for a promise to resolve then forwards all calls to the promised
   // client.
@@ -6853,18 +6908,10 @@ public:
       // This gets complicated since request() returns a pair of a stream and a promise.
       auto urlCopy = kj::str(url);
       auto headersCopy = headers.clone();
-      auto combined = promise.addBranch().then(
-          [this,method,expectedBodySize,url=kj::mv(urlCopy), headers=kj::mv(headersCopy)]()
-          -> kj::Tuple<kj::Own<kj::AsyncOutputStream>, kj::Promise<Response>> {
-        auto req = KJ_ASSERT_NONNULL(client)->request(method, url, headers, expectedBodySize);
-        return kj::tuple(kj::mv(req.body), kj::mv(req.response));
-      });
-
-      auto split = combined.split();
-      return {
-        newPromisedStream(kj::mv(kj::get<0>(split))),
-        kj::mv(kj::get<1>(split))
-      };
+      return newDeferredRequest(promise.addBranch().then(
+          [this,method,expectedBodySize,url=kj::mv(urlCopy), headers=kj::mv(headersCopy)]() {
+        return KJ_ASSERT_NONNULL(client)->request(method, url, headers, expectedBodySize);
+      }));
     }
   }
 
@@ -7148,22 +7195,21 @@ public:
     auto urlCopy = kj::str(url);
     auto headersCopy = headers.clone();
 
-    auto combined = paf.promise
+    auto request = paf.promise
         .then([this,
                method,
                urlCopy = kj::mv(urlCopy),
                headersCopy = kj::mv(headersCopy),
-               expectedBodySize](ConnectionCounter&& counter) mutable {
+               expectedBodySize](ConnectionCounter&& counter) mutable -> Request {
       auto req = inner.request(method, urlCopy, headersCopy, expectedBodySize);
       auto promise = releaseSlotOnHeadersReceived
           ? releaseCounterOnHeaders(kj::mv(req.response), kj::mv(counter))
           : attachCounter(kj::mv(req.response), kj::mv(counter));
-      return kj::tuple(kj::mv(req.body), kj::mv(promise));
+      return { kj::mv(req.body), kj::mv(promise) };
     });
-    auto split = combined.split();
     pendingRequests.push(kj::mv(paf.fulfiller));
     fireCountChanged();
-    return { newPromisedStream(kj::mv(kj::get<0>(split))), kj::mv(kj::get<1>(split)) };
+    return newDeferredRequest(kj::mv(request));
   }
 
   kj::Promise<WebSocketResponse> openWebSocket(

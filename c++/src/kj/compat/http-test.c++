@@ -5713,6 +5713,34 @@ KJ_TEST("HttpClient request body abortWrite() fails that request's response") {
   }
 }
 
+KJ_TEST("HttpClient queued request body aborted and dropped is not sent as complete") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto inner = newHttpClient(table, *pipe.ends[0]);
+  auto client = newConcurrencyLimitingHttpClient(*inner, 1, [](uint, uint) {});
+  auto raw = pipe.ends[1]->readAllText();
+
+  // The second request waits for the first, so its body doesn't exist yet when it is aborted.
+  auto first = client->request(HttpMethod::GET, "/1", HttpHeaders(table));
+  auto second = client->request(HttpMethod::POST, "/2", HttpHeaders(table), kj::none);
+  second.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+  second.body = nullptr;
+
+  pipe.ends[1]->write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"_kjb).wait(waitScope);
+  { auto response = first.response.wait(waitScope); }
+  KJ_ASSERT(second.response.poll(waitScope));
+  KJ_EXPECT_THROW_MESSAGE("synthetic body failure", second.response.wait(waitScope));
+
+  client = nullptr;
+  inner = nullptr;
+  pipe.ends[0] = nullptr;
+  auto text = raw.wait(waitScope);
+  // The aborted request may not be sent at all, but must not end with a terminating chunk.
+  KJ_EXPECT(!text.contains("\r\n0\r\n\r\n"), text);
+}
+
 KJ_TEST("HttpClient chunked body pump from a stream shorter than its length aborts the body") {
   class ShortStream final: public kj::AsyncInputStream {
     // Claims six bytes but provides three.
