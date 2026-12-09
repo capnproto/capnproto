@@ -65,13 +65,9 @@ void Refcounted::disposeImpl(void* pointer) const {
     // freed out from under such an operation whenever the last remaining WeakRc<T> was dropped,
     // leading to a use-after-free. Keeping the strong-side reference alive until the destructor
     // completes guarantees the cell stays valid throughout destruction.
+    // Release the strong-side reference even if the referent's destructor throws.
+    KJ_DEFER(if (cell != nullptr) { cell->decRef(); });
     delete this;
-
-    if (cell != nullptr) {
-      // Now that the object is fully destroyed, release the strong-side reference to the cell. The
-      // cell itself is freed once the last WeakRc<T> is gone.
-      cell->decRef();
-    }
   }
 }
 
