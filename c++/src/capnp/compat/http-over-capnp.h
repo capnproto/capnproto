@@ -64,9 +64,15 @@ public:
     // LEVEL_2, then your clients will have to stick to Cap'n Proto 1.x until those servers are all
     // updated.
 
-    LEVEL_2
+    LEVEL_2,
     // Use request(). This is more efficient than startRequest() but won't work with old peers that
     // only implement startRequest().
+
+    LEVEL_3
+    // Use ClientRequestContext.startRawWebSocket() for WebSocket upgrades, carrying raw RFC 6455
+    // frames over a pair of ByteStreams instead of per-message WebSocket RPCs. This enables
+    // zero-parse pass-through pumping, arbitrary message sizes, and extension pass-through, but
+    // requires the remote peer's ClientRequestContext to implement startRawWebSocket().
   };
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
@@ -106,6 +112,7 @@ private:
 
   class CapnpToKjWebSocketAdapter;
   class KjToCapnpWebSocketAdapter;
+  class RawWebSocketDownStream;
 
   class ClientRequestContextImpl;
   class ConnectClientRequestContextImpl;
