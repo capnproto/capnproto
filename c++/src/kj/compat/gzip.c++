@@ -28,6 +28,8 @@ namespace kj {
 
 namespace _ {  // private
 
+constexpr size_t MAX_ZLIB_CHUNK = uInt(kj::maxValue);
+
 GzipOutputContext::GzipOutputContext(kj::Maybe<int> compressionLevel) {
   int initResult;
 
@@ -53,8 +55,9 @@ GzipOutputContext::~GzipOutputContext() noexcept(false) {
 }
 
 void GzipOutputContext::setInput(const void* in, size_t size) {
+  KJ_REQUIRE(size <= MAX_ZLIB_CHUNK, "gzip write size exceeds zlib's input limit", size);
   ctx.next_in = const_cast<byte*>(reinterpret_cast<const byte*>(in));
-  ctx.avail_in = size;
+  ctx.avail_in = static_cast<uInt>(size);
 }
 
 kj::Tuple<bool, kj::ArrayPtr<const byte>> GzipOutputContext::pumpOnce(int flush) {
@@ -120,8 +123,9 @@ size_t GzipInputStream::readImpl(
     }
   }
 
+  size_t zlibMaxBytes = kj::min(maxBytes, _::MAX_ZLIB_CHUNK);
   ctx.next_out = out;
-  ctx.avail_out = maxBytes;
+  ctx.avail_out = static_cast<uInt>(zlibMaxBytes);
 
   auto inflateResult = inflate(&ctx, Z_NO_FLUSH);
   atValidEndpoint = inflateResult == Z_STREAM_END;
@@ -131,7 +135,7 @@ size_t GzipInputStream::readImpl(
       KJ_ASSERT(inflateReset(&ctx) == Z_OK);
     }
 
-    size_t n = maxBytes - ctx.avail_out;
+    size_t n = zlibMaxBytes - ctx.avail_out;
     if (n >= minBytes) {
       return n + alreadyRead;
     } else {
@@ -159,8 +163,13 @@ GzipOutputStream::~GzipOutputStream() noexcept(false) {
 }
 
 void GzipOutputStream::write(const void* in, size_t size) {
-  ctx.setInput(in, size);
-  pump(Z_NO_FLUSH);
+  auto data = arrayPtr(reinterpret_cast<const byte*>(in), size);
+  do {
+    size_t chunkSize = kj::min(data.size(), _::MAX_ZLIB_CHUNK);
+    ctx.setInput(data.begin(), chunkSize);
+    pump(Z_NO_FLUSH);
+    data = data.slice(chunkSize, data.size());
+  } while (data.size() > 0);
 }
 
 void GzipOutputStream::pump(int flush) {
@@ -211,8 +220,9 @@ Promise<size_t> GzipAsyncInputStream::readImpl(
     });
   }
 
+  size_t zlibMaxBytes = kj::min(maxBytes, _::MAX_ZLIB_CHUNK);
   ctx.next_out = out;
-  ctx.avail_out = maxBytes;
+  ctx.avail_out = static_cast<uInt>(zlibMaxBytes);
 
   auto inflateResult = inflate(&ctx, Z_NO_FLUSH);
   atValidEndpoint = inflateResult == Z_STREAM_END;
@@ -222,7 +232,7 @@ Promise<size_t> GzipAsyncInputStream::readImpl(
       KJ_ASSERT(inflateReset(&ctx) == Z_OK);
     }
 
-    size_t n = maxBytes - ctx.avail_out;
+    size_t n = zlibMaxBytes - ctx.avail_out;
     if (n >= minBytes) {
       return n + alreadyRead;
     } else {
@@ -246,8 +256,15 @@ GzipAsyncOutputStream::GzipAsyncOutputStream(AsyncOutputStream& inner, decltype(
     : inner(inner), ctx(nullptr) {}
 
 Promise<void> GzipAsyncOutputStream::write(const void* in, size_t size) {
-  ctx.setInput(in, size);
-  return pump(Z_NO_FLUSH);
+  size_t chunkSize = kj::min(size, _::MAX_ZLIB_CHUNK);
+  ctx.setInput(in, chunkSize);
+  auto promise = pump(Z_NO_FLUSH);
+  if (chunkSize == size) return promise;
+  auto remaining = reinterpret_cast<const byte*>(in) + chunkSize;
+  size_t remainingSize = size - chunkSize;
+  return promise.then([this, remaining, remainingSize]() {
+    return write(remaining, remainingSize);
+  });
 }
 
 Promise<void> GzipAsyncOutputStream::write(ArrayPtr<const ArrayPtr<const byte>> pieces) {

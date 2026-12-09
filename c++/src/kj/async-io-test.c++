@@ -2008,6 +2008,47 @@ KJ_TEST("Userland pipe pumpTo less than write amount") {
   writePromise.wait(ws);
 }
 
+KJ_TEST("Userland pipe write promise outlives both endpoints") {
+  auto pipe = newOneWayPipe();
+  auto write = pipe.out->write("a", 1);
+
+  pipe.in = nullptr;
+  pipe.out = nullptr;
+  write = nullptr;
+}
+
+KJ_TEST("Userland pipe read promise outlives both endpoints") {
+  auto pipe = newOneWayPipe();
+  byte buffer;
+  auto read = pipe.in->tryRead(&buffer, 1, 1);
+
+  pipe.in = nullptr;
+  pipe.out = nullptr;
+  read = nullptr;
+}
+
+KJ_TEST("Userland pipe pumpTo promise outlives both source endpoints") {
+  auto source = newOneWayPipe();
+  auto destination = newOneWayPipe();
+  auto pump = source.in->pumpTo(*destination.out, 1);
+
+  source.in = nullptr;
+  source.out = nullptr;
+  pump = nullptr;
+}
+
+KJ_TEST("Userland pipe pumpFrom promise outlives both destination endpoints") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+  auto source = newOneWayPipe();
+  auto destination = newOneWayPipe();
+  auto pump = KJ_REQUIRE_NONNULL(destination.out->tryPumpFrom(*source.in, 1));
+
+  destination.in = nullptr;
+  destination.out = nullptr;
+  pump = nullptr;
+}
+
 KJ_TEST("Userland pipe pumpFrom EOF on abortRead()") {
   kj::EventLoop loop;
   WaitScope ws(loop);
@@ -2791,6 +2832,59 @@ KJ_TEST("Userland tee pump cancellation implies write cancellation") {
   })) {
     KJ_FAIL_EXPECT("write promises were not canceled", *exception);
   }
+}
+
+KJ_TEST("Userland tee destroy branch with read in flight") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  auto pipe = newOneWayPipe();
+  auto tee = newTee(kj::mv(pipe.in));
+  auto left = kj::mv(tee.branches[0]);
+  auto right = kj::mv(tee.branches[1]);
+
+  uint8_t buf[6] = { 0 };
+  auto readPromise = left->tryRead(buf, 6, 6);
+  KJ_EXPECT(!readPromise.poll(ws));
+
+  // Destroy the branch while its read promise is still alive. The read must fail rather than
+  // complete into the destroyed branch.
+  left = nullptr;
+  KJ_EXPECT_THROW_RECOVERABLE_MESSAGE("tee branch destroyed while an operation was in progress",
+      readPromise.ignoreResult().wait(ws));
+
+  // The other branch is unaffected.
+  auto writePromise = pipe.out->write("foobar", 6);
+  expectRead(*right, "foobar").wait(ws);
+  writePromise.wait(ws);
+}
+
+KJ_TEST("Userland tee destroy branch with pump in flight") {
+  kj::EventLoop loop;
+  WaitScope ws(loop);
+
+  kj::StringPtr text = "foo bar baz";
+
+  auto tee = newTee(heap<MockAsyncInputStream>(text.asBytes(), text.size()));
+  auto left = kj::mv(tee.branches[0]);
+  auto right = kj::mv(tee.branches[1]);
+
+  auto leftPipe = newOneWayPipe();
+  auto leftPumpPromise = left->pumpTo(*leftPipe.out);
+
+  // Arrange to block the left pump on its write operation.
+  expectRead(*right, "foo ").wait(ws);
+  KJ_EXPECT(!leftPumpPromise.poll(ws));
+
+  // Destroy the branch while the pump promise is still alive and its write is blocked.
+  left = nullptr;
+  KJ_EXPECT_THROW_RECOVERABLE_MESSAGE("tee branch destroyed while an operation was in progress",
+      leftPumpPromise.ignoreResult().wait(ws));
+
+  // Settling the pump canceled its write, so the output can go away, and the other branch still
+  // sees the rest of the data.
+  leftPipe.out = nullptr;
+  expectRead(*right, "bar baz").wait(ws);
 }
 
 KJ_TEST("Userland tee buffer size limit") {

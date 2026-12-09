@@ -2630,14 +2630,21 @@ public:
     recvData = recvData.slice(headerSize, recvData.size());
 
     size_t payloadLen = recvHeader.getPayloadLen();
+    auto opcode = recvHeader.getOpcode();
+    bool isData = opcode < OPCODE_FIRST_CONTROL;
+    if (!isData) {
+      if (payloadLen > 125) {
+        return errorHandler.handleWebSocketProtocolError({
+          1002, "Received control frame with payload larger than 125 bytes"
+        });
+      }
+    }
     if (payloadLen > maxSize) {
       return errorHandler.handleWebSocketProtocolError({
         1009, kj::str("Message is too large: ", payloadLen, " > ", maxSize)
       });
     }
 
-    auto opcode = recvHeader.getOpcode();
-    bool isData = opcode < OPCODE_FIRST_CONTROL;
     if (opcode == OPCODE_CONTINUATION) {
       if (fragments.empty()) {
         return errorHandler.handleWebSocketProtocolError({
@@ -2662,7 +2669,7 @@ public:
     kj::Maybe<size_t> originalMaxSize; // maxSize from first `receive()` call
     if (isFin) {
       size_t amountToAllocate;
-      if (recvHeader.isCompressed() || fragmentCompressed) {
+      if (isData && (recvHeader.isCompressed() || fragmentCompressed)) {
         // Add 4 since we append 0x00 0x00 0xFF 0xFF to the tail of the payload.
         // See: https://datatracker.ietf.org/doc/html/rfc7692#section-7.2.2
         amountToAllocate = payloadLen + 4;
@@ -3179,10 +3186,26 @@ private:
       // If (de)compression is successful, the result is returned as a Vector, otherwise,
       // an Exception is thrown.
 
-      ctx.next_in = const_cast<byte*>(reinterpret_cast<const byte*>(message.begin()));
-      ctx.avail_in = message.size();
-
-      kj::Vector<Result> parts(processLoop(maxSize));
+      kj::Vector<Result> parts;
+      do {
+        // Intermediate Z_SYNC_FLUSH boundaries are valid within a single compressed message.
+        size_t size = kj::min(message.size(), uInt(kj::maxValue));
+        ctx.next_in = const_cast<byte*>(message.begin());
+        ctx.avail_in = static_cast<uInt>(size);
+        auto dataParts = processLoop(maxSize);
+        KJ_IF_MAYBE(limit, maxSize) {
+          if (size < message.size()) {
+            // The output limit applies to the whole message, not independently to each chunk.
+            for (auto& part: dataParts) *limit -= part.size;
+          }
+        }
+        if (parts.empty()) {
+          parts = kj::mv(dataParts);
+        } else {
+          for (auto& part: dataParts) parts.add(kj::mv(part));
+        }
+        message = message.slice(size, message.size());
+      } while (message.size() > 0);
 
       size_t amountToAllocate = 0;
       for (const auto& part : parts) {

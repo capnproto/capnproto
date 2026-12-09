@@ -284,6 +284,26 @@ KJ_TEST("KJ -> ByteStream -> KJ pipe -> ByteStream -> KJ with shortening") {
   writePromise.wait(waitScope);
 }
 
+KJ_TEST("KJ pipe -> ByteStream shortening to a broken ByteStream") {
+  // Sending getSubstream() to a broken capability drops the request synchronously, along with the
+  // SubstreamCallback that owns the PathProber. The PathProber must not touch itself afterwards.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory;
+
+  auto pipe = kj::newOneWayPipe();
+  auto client = factory.kjToCapnp(kj::mv(pipe.out));
+  auto wrapped = factory.capnpToKj(kj::cp(client));
+
+  auto broken = factory.capnpToKj(
+      capnp::ByteStream::Client(KJ_EXCEPTION(DISCONNECTED, "test broken stream")));
+  auto pumpPromise = pipe.in->pumpTo(*broken);
+
+  KJ_EXPECT_THROW_RECOVERABLE(DISCONNECTED, pumpPromise.ignoreResult().wait(waitScope));
+  KJ_EXPECT_THROW_RECOVERABLE(DISCONNECTED, wrapped->write("foo", 3).wait(waitScope));
+}
+
 KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ with shortening") {
   // For this test, we're going to verify that if we have ByteStreams over RPC in both directions
   // and we pump a ByteStream to another ByteStream at one end of the connection, it gets shortened

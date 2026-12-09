@@ -478,14 +478,20 @@ public:
         auto req = target.getSubstreamRequest();
         req.setLimit(limit);
         auto paf = kj::newPromiseAndFulfiller<uint64_t>();
-        req.setCallback(kj::heap<SubstreamCallbackImpl>(currentParent->factory,
-            kj::mv(self), kj::mv(paf.fulfiller), limit));
+        capnp::ByteStream::SubstreamCallback::Client callback =
+            kj::heap<SubstreamCallbackImpl>(currentParent->factory,
+                kj::mv(self), kj::mv(paf.fulfiller), limit);
+        req.setCallback(callback);
 
         // Now we hook up the incoming stream adapter to point directly to this substream, yay.
         currentParent->state = req.send().getSubstream();
 
         // Let the original CapnpToKjStreamAdapter know that it's safe to handle incoming requests.
         readyFulfiller->fulfill();
+
+        // If `target` is broken, send() already dropped the request, so `callback` is the last
+        // owner of this PathProber and of the pump in `task` that is still on the stack.
+        kj::evalLater([callback = kj::mv(callback)]() {}).detach([](kj::Exception&&) {});
 
         // It's now up to the SubstreamCallbackImpl to signal when the pump is done.
         return kj::mv(paf.promise);
