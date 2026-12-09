@@ -3854,6 +3854,42 @@ KJ_TEST("HttpClient WebSocket Compression (Client Discards Compression Context)"
 #endif // KJ_HAS_ZLIB
 
 #if KJ_HAS_ZLIB
+KJ_TEST("WebSocket receives all DEFLATE blocks after BFINAL") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto ws = newWebSocket(kj::mv(pipe.ends[0]), nullptr, CompressionParameters{});
+
+  // RFC 7692 permits another DEFLATE block after a final block. The final stored block
+  // contains "hello world". The following block refers back to the same bytes through the
+  // sliding window, then ends with an empty flush block header.
+  const byte frame[] = {
+    0xc1, 21,
+    0x01, 11, 0, 0xf4, 0xff, 'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd',
+    0xca, 0x40, 0x30, 0x01, 0x00,
+  };
+  auto write = writeA(*pipe.ends[1], frame);
+  auto message = ws->receive().wait(waitScope);
+  KJ_EXPECT(message.get<kj::String>() == "hello worldhello world");
+  write.wait(waitScope);
+}
+
+KJ_TEST("WebSocket rejects invalid DEFLATE data after BFINAL") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto ws = newWebSocket(kj::mv(pipe.ends[0]), nullptr, CompressionParameters{});
+
+  // Final stored block ("hello world") followed by 0x06 (reserved DEFLATE block type 11).
+  const byte frame[] = {
+    0xc1, 17,
+    0x01, 11, 0, 0xf4, 0xff, 'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd',
+    0x06,
+  };
+  auto write = writeA(*pipe.ends[1], frame);
+  KJ_EXPECT_THROW_MESSAGE("Decompression failed",
+      ws->receive().ignoreResult().wait(waitScope));
+  write.wait(waitScope);
+}
+
 KJ_TEST("HttpClient WebSocket Compression (Different DEFLATE blocks)") {
   // In this test, we'll try to use the following DEFLATE blocks:
   //  - Two DEFLATE blocks in 1 message.
