@@ -114,6 +114,19 @@ public:
   // ByteStreamFactory. Returns the best shortened path to use, or a promise that resolves when the
   // shortest path is known.
 
+  struct WaitReady { kj::Promise<void> promise; };
+  struct Disconnected {};
+  struct UnborrowedStream {
+    kj::AsyncOutputStream& stream;
+    uint64_t limit;
+  };
+  typedef kj::OneOf<WaitReady, Disconnected, capnp::ByteStream::Client*, UnborrowedStream>
+      DisconnectTarget;
+
+  virtual DisconnectTarget getDisconnectTarget() = 0;
+  // Non-borrowing counterpart to getShortestPath() for watching whenWriteDisconnected(). Succeeds
+  // even when the underlying stream is currently borrowed by a child substream.
+
   virtual void directEnd() = 0;
   // Called by KjToCapnpStreamAdapter's destructor when it has determined that its inner
   // ByteStream::Client actually points back to a StreamServerBase in the same process created by
@@ -187,6 +200,24 @@ public:
         auto oldState = kj::mv(streaming);
         state = Borrowed { kj::mv(oldState) };
         return BorrowedStream { *this, stream, limit - completed };
+      }
+    }
+    KJ_UNREACHABLE;
+  }
+
+  DisconnectTarget getDisconnectTarget() override {
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(redirected, Redirected) {
+        return &redirected.replacement;
+      }
+      KJ_CASE_ONEOF(e, Ended) {
+        return Disconnected {};
+      }
+      KJ_CASE_ONEOF(b, Borrowed) {
+        return UnborrowedStream { b.originalState.stream, limit - completed };
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        return UnborrowedStream { streaming.stream, limit - completed };
       }
     }
     KJ_UNREACHABLE;
@@ -527,6 +558,27 @@ public:
     KJ_UNREACHABLE;
   }
 
+  DisconnectTarget getDisconnectTarget() override {
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(prober, kj::Own<PathProber>) {
+        return WaitReady { prober->whenReady() };
+      }
+      KJ_CASE_ONEOF(kjStream, kj::Own<kj::AsyncOutputStream>) {
+        return UnborrowedStream { *kjStream, kj::maxValue };
+      }
+      KJ_CASE_ONEOF(capnpStream, capnp::ByteStream::Client) {
+        return &capnpStream;
+      }
+      KJ_CASE_ONEOF(b, Borrowed) {
+        return UnborrowedStream { *b.stream, kj::maxValue };
+      }
+      KJ_CASE_ONEOF(e, Ended) {
+        return Disconnected {};
+      }
+    }
+    KJ_UNREACHABLE;
+  }
+
   void directEnd() override {
     KJ_SWITCH_ONEOF(state) {
       KJ_CASE_ONEOF(prober, kj::Own<PathProber>) {
@@ -746,7 +798,9 @@ protected:
         return Capability::Client(capnpStream);
       }
       KJ_CASE_ONEOF(b, Borrowed) {
-        KJ_FAIL_REQUIRE("concurrent streaming calls disallowed");
+        // The underlying stream is a local KJ stream currently lent to a substream. No shortening
+        // is possible, so stay unresolved.
+        return kj::NEVER_DONE;
       }
       KJ_CASE_ONEOF(e, Ended) {
         // No shortening possible. Pretend we never resolve so that calls continue to be routed
@@ -1166,19 +1220,21 @@ private:
     // We found a shorter path back to this process. Record it.
     optimized = capnpServer;
 
-    KJ_SWITCH_ONEOF(capnpServer.getShortestPath()) {
-      KJ_CASE_ONEOF(promise, kj::Promise<void>) {
-        return promise.then([this,&capnpServer]() {
+    KJ_SWITCH_ONEOF(capnpServer.getDisconnectTarget()) {
+      KJ_CASE_ONEOF(wait, StreamServerBase::WaitReady) {
+        return wait.promise.then([this,&capnpServer]() {
           return findShorterPath(capnpServer);
         });
       }
-      KJ_CASE_ONEOF(kjStream, StreamServerBase::BorrowedStream) {
+      KJ_CASE_ONEOF(d, StreamServerBase::Disconnected) {
+        return kj::READY_NOW;
+      }
+      KJ_CASE_ONEOF(kjStream, StreamServerBase::UnborrowedStream) {
         // The ByteStream::Server wraps a regular KJ stream that does not wrap another capnp
         // stream.
         if (!isUnbounded(kjStream.limit)) {
           // But it isn't wrapping that stream forever. Eventually it plans to redirect back to
           // some other stream. So, let's wait for that, and possibly shorten again.
-          kjStream.lender.returnStream(0);
           return KJ_ASSERT_NONNULL(capnpServer.shortenPath())
               .then([this, &capnpServer](auto&&) {
             return findShorterPath(capnpServer);
@@ -1186,9 +1242,7 @@ private:
         } else {
           // This KJ stream is (effectively) the permanent endpoint. We can't get any shorter
           // from here. All we want to do now is watch for disconnect.
-          auto promise = kjStream.stream.whenWriteDisconnected();
-          kjStream.lender.returnStream(0);
-          return promise;
+          return kjStream.stream.whenWriteDisconnected();
         }
       }
       KJ_CASE_ONEOF(capnpStream, capnp::ByteStream::Client*) {
