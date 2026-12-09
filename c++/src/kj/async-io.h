@@ -219,10 +219,21 @@ public:
   virtual void abortWrite(kj::Exception&& exception) {}
   // Communicates to the stream that it should stop accepting writes and should fail any
   // pending writes with the given exception. This is intended to be used when the stream is
-  // being shutdown due to an error or explicit cancelation. The default implementation, however,
-  // does nothing for backwards compatibilty. Existing implementations of AsyncOutputStream that
-  // want to support this method should override it, existing implementations that don't need it
-  // can just ignore it.
+  // being shutdown due to an error or explicit cancelation. Unlike dropping the stream, which
+  // ends it, an abort says that what was written is incomplete: the receiving end should see an
+  // error rather than EOF.
+  //
+  // An implementation that supports this should, as far as it can:
+  // - Fail later writes, pumps and end-of-stream operations with `exception`.
+  // - Fail a pump into this stream that is in progress, at once if this stream drives it.
+  // - Make whenWriteDisconnected() resolve.
+  // - Forward the call to any stream it wraps.
+  // It may be called while a write is in progress. Calls after the first are ignored.
+  //
+  // The default implementation, however, does nothing for backwards compatibilty, so a wrapper
+  // that doesn't override it turns an abort back into a normal end. Existing implementations of
+  // AsyncOutputStream that want to support this method should override it, existing
+  // implementations that don't need it can just ignore it.
 };
 
 class AsyncIoStream: public AsyncInputStream, public AsyncOutputStream {
