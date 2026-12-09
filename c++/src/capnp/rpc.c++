@@ -77,13 +77,14 @@ uint firstSegmentSize(kj::Maybe<MessageSize> sizeHint, uint additional) {
 }
 
 kj::Array<PipelineOp> toPipelineOps(List<rpc::PromisedAnswer::Op>::Reader ops) {
-  auto result = kj::heapArrayBuilder<PipelineOp>(ops.size());
+  // `noop` does nothing, so leave it out. That way equivalent transforms give the same ops, which
+  // pipelines use as the key for the capabilities they hand out.
+  kj::Vector<PipelineOp> result(ops.size());
   for (auto opReader: ops) {
     PipelineOp op;
     switch (opReader.which()) {
       case rpc::PromisedAnswer::Op::NOOP:
-        op.type = PipelineOp::NOOP;
-        break;
+        continue;
       case rpc::PromisedAnswer::Op::GET_POINTER_FIELD:
         op.type = PipelineOp::GET_POINTER_FIELD;
         op.pointerIndex = opReader.getGetPointerField();
@@ -93,7 +94,7 @@ kj::Array<PipelineOp> toPipelineOps(List<rpc::PromisedAnswer::Op>::Reader ops) {
     }
     result.add(op);
   }
-  return result.finish();
+  return result.releaseAsArray();
 }
 
 Orphan<List<rpc::PromisedAnswer::Op>> fromPipelineOps(
@@ -3258,6 +3259,89 @@ private:
     MallocMessageBuilder message;
   };
 
+  class TailCallPipeline final: public PipelineHook, public kj::Refcounted {
+    // The pipeline of an answer whose results are copied from a call it forwarded as a tail
+    // call. Calls pipelined on the answer go to the forwarded call's pipeline, which may not have
+    // delivered them to the capabilities the call returns by the time it returns: for instance,
+    // a pipelined capability may still be behind an embargo. Calls the caller then makes
+    // directly on the returned capabilities could overtake them.
+    //
+    // So this remembers the capability it hands out for each pipelined field, and
+    // `substituteUnsettledCaps()` returns it in that field in place of the returned capability
+    // if it hasn't resolved to that yet, so that later calls queue up behind the earlier ones.
+    // This doesn't depend on what kind of pipeline the forwarded call has: it may be a call on
+    // another `RpcSystem`, or on a local promise.
+  public:
+    explicit TailCallPipeline(kj::Own<PipelineHook> inner): inner(kj::mv(inner)) {}
+
+    kj::Own<PipelineHook> addRef() override {
+      return kj::addRef(*this);
+    }
+
+    kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+      return getPipelinedCap(kj::heapArray(ops));
+    }
+
+    kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
+      // Hand out the same capability every time, so that calls on it all queue up in one place.
+      return clientMap.findOrCreate(ops.asPtr(), [&]() {
+        auto client = inner->getPipelinedCap(ops.asPtr());
+        return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
+          kj::mv(ops), kj::mv(client)
+        };
+      })->addRef();
+    }
+
+    void substituteUnsettledCaps(AnyPointer::Reader results, AnyPointer::Builder copy) {
+      // `results` are the results of the forwarded call, and `copy` is the copy of them that
+      // we're about to return. Wherever a capability we handed out for a field hasn't resolved to
+      // the capability in that field of `results` yet, put the one we handed out in that field of
+      // `copy`. Each field gets its own: two fields may name the same capability, and calls
+      // pipelined on each must stay ahead of later calls on that field.
+
+      for (auto& entry: clientMap) {
+        kj::Own<ClientHook> returned;
+        if (kj::runCatchingExceptions([&]() {
+          returned = results.getPipelinedCap(entry.key);
+        }) != kj::none || returned->isNull() || returned->isError()) {
+          // The pipelined capability will be broken in the same way, so ordering doesn't matter.
+          continue;
+        }
+
+        ClientHook* ptr = entry.value.get();
+        for (;;) {
+          if (ptr == returned.get()) break;
+          KJ_IF_SOME(r, ptr->getResolved()) {
+            ptr = &r;
+          } else {
+            break;
+          }
+        }
+        if (ptr == returned.get()) {
+          // Already resolved, so calls made on it went straight to `returned`.
+          continue;
+        }
+
+        AnyPointer::Builder field = copy;
+        for (auto& op: entry.key) {
+          switch (op.type) {
+            case PipelineOp::NOOP:
+              break;
+            case PipelineOp::GET_POINTER_FIELD:
+              field = field.getAs<AnyStruct>().getPointerSection()[op.pointerIndex];
+              break;
+          }
+        }
+        field.setAs<Capability>(Capability::Client(entry.value->addRef()));
+      }
+    }
+
+  private:
+    kj::Own<PipelineHook> inner;
+
+    kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>> clientMap;
+  };
+
   class PostReturnRpcPipeline final: public PipelineHook, public kj::Refcounted {
     // Once an incoming call has returned, we may need to replace the `PipelineHook` with one that
     // correctly handles the Tribble 4-way race condition. Namely, we must ensure that if the
@@ -3620,16 +3704,25 @@ private:
       }
 
       auto promise = request->send();
+      auto pipeline = kj::refcounted<TailCallPipeline>(PipelineHook::from(kj::mv(promise)));
 
       // Wait for response.
-      auto voidPromise = promise.then([this](Response<AnyPointer>&& tailResponse) {
+      auto voidPromise = promise.then([this, pipeline = kj::addRef(*pipeline)](
+          Response<AnyPointer>&& tailResponse) mutable {
         // Copy the response.
         // TODO(perf):  It would be nice if we could somehow make the response get built in-place
         //   but requires some refactoring.
-        getResults(tailResponse.targetSize()).set(tailResponse);
+        auto results = getResults(tailResponse.targetSize());
+        results.set(tailResponse);
+
+        // Calls pipelined on our answer went to the tail call's pipeline, which may not have
+        // delivered them to the returned capabilities yet. Return the pipelined capabilities in
+        // their place where needed, so that calls the caller makes on the results don't overtake
+        // those.
+        pipeline->substituteUnsettledCaps(tailResponse, results);
       });
 
-      return { kj::mv(voidPromise), PipelineHook::from(kj::mv(promise)) };
+      return { kj::mv(voidPromise), kj::mv(pipeline) };
     }
     kj::Promise<AnyPointer::Pipeline> onTailCall() override {
       auto paf = kj::newPromiseAndFulfiller<AnyPointer::Pipeline>();

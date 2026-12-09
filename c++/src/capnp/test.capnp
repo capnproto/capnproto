@@ -1070,3 +1070,19 @@ struct TestCycleBWithCaps {
   foo @0 :List(TestCycleAWithCaps);
   bar @1 :TestInterface;
 }
+
+interface TestTailCallAliases {
+  # Used by the forwarded tail call tests in rpc-test.c++.
+
+  struct Aliases {
+    a @0 :TestRpcFuzz;
+    b @1 :TestRpcFuzz;
+  }
+
+  echoTwice @0 (cap :TestRpcFuzz) -> Aliases;
+  # Returns `cap` in both fields.
+
+  tailEchoTwice @1 () -> Aliases;
+  # Tail-calls `echoTwice()` on the capability the test gave this object, passing this object's
+  # own `TestRpcFuzz` object.
+}
