@@ -167,8 +167,13 @@ GzipOutputStream::~GzipOutputStream() noexcept(false) {
 }
 
 void GzipOutputStream::write(ArrayPtr<const byte> data) {
+  writeInChunks(data, _::MAX_ZLIB_CHUNK);
+}
+
+void GzipOutputStream::writeInChunks(ArrayPtr<const byte> data, size_t maxChunkSize) {
+  KJ_ASSERT(maxChunkSize > 0);
   do {
-    size_t size = kj::min(data.size(), _::MAX_ZLIB_CHUNK);
+    size_t size = kj::min(data.size(), maxChunkSize);
     ctx.setInput(data.begin(), size);
     pump(Z_NO_FLUSH);
     data = data.slice(size);
@@ -311,12 +316,18 @@ GzipAsyncOutputStream::GzipAsyncOutputStream(AsyncOutputStream& inner, decltype(
     : inner(inner), ctx(kj::none) {}
 
 Promise<void> GzipAsyncOutputStream::write(ArrayPtr<const byte> buffer) {
-  size_t size = kj::min(buffer.size(), _::MAX_ZLIB_CHUNK);
+  return writeInChunks(buffer, _::MAX_ZLIB_CHUNK);
+}
+
+Promise<void> GzipAsyncOutputStream::writeInChunks(
+    ArrayPtr<const byte> buffer, size_t maxChunkSize) {
+  KJ_ASSERT(maxChunkSize > 0);
+  size_t size = kj::min(buffer.size(), maxChunkSize);
   ctx.setInput(buffer.begin(), size);
   auto promise = pump(Z_NO_FLUSH);
   if (size == buffer.size()) return promise;
-  return promise.then([this, remaining = buffer.slice(size)]() {
-    return write(remaining);
+  return promise.then([this, remaining = buffer.slice(size), maxChunkSize]() {
+    return writeInChunks(remaining, maxChunkSize);
   });
 }
 
