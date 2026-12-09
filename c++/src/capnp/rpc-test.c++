@@ -4542,9 +4542,8 @@ KJ_TEST("embargo when a pipelined capability resolves to a reflected three-party
 // end, every connection is unblocked, every call must have completed without an error, and no
 // connection may have broken for a reason other than a disconnect.
 //
-// Three-party handoff stays off unless CAPNP_RPC_FUZZ_HANDOFF=1, which switches it and
-// three-party forwarding on or off at random for each run. A seed performs the same operations
-// either way.
+// Each run switches three-party handoff and three-party forwarding on or off at random. Set
+// CAPNP_RPC_FUZZ_HANDOFF=0 to keep them off. A seed performs the same operations either way.
 //
 // Runs are deterministic given their seed. Set CAPNP_RPC_FUZZ_SEED to start from a given seed,
 // CAPNP_RPC_FUZZ_RUNS to change the number of runs, CAPNP_RPC_FUZZ_STEPS to change the number
@@ -5074,7 +5073,7 @@ KJ_TEST("randomized call ordering and completion") {
   bool dump = rpcFuzzEnv("CAPNP_RPC_FUZZ_DUMP", 0) != 0;
   uint steps = rpcFuzzEnv("CAPNP_RPC_FUZZ_STEPS", 150);
   bool keepGoing = rpcFuzzEnv("CAPNP_RPC_FUZZ_KEEP_GOING", 0) != 0;
-  bool fuzzHandoff = rpcFuzzEnv("CAPNP_RPC_FUZZ_HANDOFF", 0) != 0;
+  bool fuzzHandoff = rpcFuzzEnv("CAPNP_RPC_FUZZ_HANDOFF", 1) != 0;
 
   kj::Vector<uint64_t> failedSeeds;
   for (uint64_t seed = firstSeed; seed < firstSeed + runs; seed++) {
