@@ -5854,9 +5854,9 @@ class HttpClientImpl final: public HttpClient,
 public:
   HttpClientImpl(const HttpHeaderTable& responseHeaderTable, kj::Own<kj::AsyncIoStream> rawStream,
                  HttpClientSettings settings)
-      : httpInput(*rawStream, responseHeaderTable),
-        httpOutput(*rawStream),
-        ownStream(kj::mv(rawStream)),
+      : ownStream(kj::mv(rawStream)),
+        httpInput(*ownStream, responseHeaderTable),
+        httpOutput(*ownStream),
         settings(kj::mv(settings)) {}
 
   bool canReuse() {
@@ -6202,9 +6202,10 @@ public:
   }
 
 private:
+  kj::Own<AsyncIoStream> ownStream;
+  // Declared first so it outlives any read/write still pending in httpInput/httpOutput.
   HttpInputStreamImpl httpInput;
   HttpOutputStream httpOutput;
-  kj::Own<AsyncIoStream> ownStream;
   HttpClientSettings settings;
   kj::Maybe<kj::Promise<void>> closeWatcherTask;
   bool upgraded = false;
