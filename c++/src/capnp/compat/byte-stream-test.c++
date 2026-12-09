@@ -930,6 +930,28 @@ KJ_TEST("ExplicitEndOutputStream::wrap") {
   KJ_EXPECT(uncleanEndCalled, "uncleanEnd should be called when end was not called");
 }
 
+KJ_TEST("ByteStream whenWriteDisconnected propagates through borrowed substream") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory;
+  auto backPipe = kj::newOneWayPipe();
+  auto midPipe = kj::newOneWayPipe();
+
+  auto backWrapped = factory.capnpToKj(factory.kjToCapnp(kj::mv(backPipe.out)));
+  auto midCap = factory.kjToCapnp(kj::mv(midPipe.out));
+  auto frontWrapped = factory.capnpToKj(kj::mv(midCap));
+
+  // Pump midPipe -> backWrapped so frontWrapped shortens onto a Borrowed substream of backWrapped.
+  auto pumpTask = midPipe.in->pumpTo(*backWrapped);
+  auto disconnected = frontWrapped->whenWriteDisconnected();
+  KJ_EXPECT(!disconnected.poll(waitScope));
+
+  // Drop the final reader. The disconnect must propagate back through the borrowed substream.
+  backPipe.in = nullptr;
+  disconnected.wait(waitScope);
+}
+
 // TODO:
 // - Parallel writes (requires streaming)
 // - Write to KJ -> capnp -> RPC -> capnp -> KJ loopback without shortening, verify we can write
