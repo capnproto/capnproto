@@ -7893,12 +7893,8 @@ kj::Own<HttpClient> newHttpClient(HttpService& service) {
 
 // =======================================================================================
 
-namespace {
-
 kj::Promise<void> pumpWholeBody(
     kj::AsyncInputStream& input, kj::Own<kj::AsyncOutputStream> output) {
-  // Pumps all of `input` to `output`. If the pump fails or is canceled, aborts `output` before
-  // destroying it, so that the incomplete body is not sent as if it were complete.
   bool settled = false;
   KJ_DEFER(if (!settled) {
     output->abortWrite(KJ_EXCEPTION(DISCONNECTED, "HTTP body pump was canceled"));
@@ -7912,6 +7908,8 @@ kj::Promise<void> pumpWholeBody(
   }
   settled = true;
 }
+
+namespace {
 
 class HttpServiceAdapter final: public HttpService {
 public:

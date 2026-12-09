@@ -29,29 +29,6 @@ namespace capnp {
 using kj::uint;
 using kj::byte;
 
-namespace {
-
-kj::Promise<void> pumpWholeBody(
-    kj::Own<kj::AsyncInputStream> input, kj::Own<kj::AsyncOutputStream> output) {
-  // Pumps all of `input` to `output`. If the pump fails or is canceled, aborts `output` before
-  // destroying it, so that the incomplete body is not sent as if it were complete. (kj-http has
-  // the same helper for its HttpService adapter.)
-  bool settled = false;
-  KJ_DEFER(if (!settled) {
-    output->abortWrite(KJ_EXCEPTION(DISCONNECTED, "HTTP body pump was canceled"));
-  });
-  KJ_TRY {
-    co_await input->pumpTo(*output);
-  } KJ_CATCH(exception) {
-    settled = true;
-    output->abortWrite(exception.clone());
-    kj::throwException(kj::mv(exception));
-  }
-  settled = true;
-}
-
-}  // namespace
-
 // =======================================================================================
 
 // Every method in KJ_HTTP_FOR_EACH_REQUEST_METHOD has a capnp enumerant of the same name; a missing
@@ -427,7 +404,8 @@ public:
     if (hasBody) {
       auto pipe = kj::newOneWayPipe();
       results.setBody(factory.streamFactory.kjToCapnp(kj::mv(pipe.out)));
-      responsePumpTask = pumpWholeBody(kj::mv(pipe.in), kj::mv(bodyStream));
+      auto& in = *pipe.in;
+      responsePumpTask = kj::pumpWholeBody(in, kj::mv(bodyStream)).attach(kj::mv(pipe.in));
     }
     return kj::READY_NOW;
   }
