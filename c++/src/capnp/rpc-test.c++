@@ -3982,6 +3982,108 @@ KJ_TEST("embargo when a tail call forwarded through another RpcSystem returns ea
   testForwardedTailCallFields(true, true);
 }
 
+enum class ReturnedPromiseHop {
+  NONE,        // The returned promise resolves straight to y's import.
+  UNEXPORTED,  // It resolves to another local promise first, which then resolves to the import.
+  EXPORTED,    // The same, but y has already exported the other promise to x, which keeps it.
+};
+
+void testReturnedPromiseFollowsExport(ReturnedPromiseHop hop) {
+  // y returns a promise of its own, x pipelines calls on it, and y resolves it to y's import of a
+  // promise from x. y's `Resolve` tells x that the promise is now x's own, so y must send calls on
+  // its export back to x from then on, and calls pipelined on the answer too, since x treats both
+  // as the same capability. x then resolves its promise to y's bootstrap, and y embargoes its
+  // import. If y delivered the pipelined call through that embargo but sent a later call on the
+  // export back through x, the later call could reach y's bootstrap first. Let x handle y's
+  // messages for every number of turns that could fall in that window before it makes the last
+  // call.
+  //
+  // With `ReturnedPromiseHop::EXPORTED`, y's `Resolve` names the other promise's export instead,
+  // so the answer's calls must follow that export once it resolves in turn.
+  for (uint turns: kj::zeroTo(30)) {
+    KJ_CONTEXT(turns);
+    RpcFuzzState state;
+    TestContext context;
+    context.network.handoffDisabled = true;
+    auto& ws = context.waitScope;
+
+    test::TestRpcFuzz::Client yLocalRoot = kj::heap<RpcFuzzObject>(state);
+    auto& y = context.initVat("y", yLocalRoot);
+    auto& x = context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+    auto yRoot = x.connect<test::TestRpcFuzz>("y");
+    auto xRoot = y.connect<test::TestRpcFuzz>("x");
+    fuzzSeq(yRoot, 100, 0).wait(ws);
+
+    auto xPaf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+    {
+      auto request = yRoot.holdRequest();
+      request.setCap(kj::mv(xPaf.promise));
+      request.send().wait(ws);
+    }
+    auto yImport = yLocalRoot.getHeldRequest().send().wait(ws).getCap();
+
+    auto yPaf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+    {
+      auto request = yLocalRoot.holdRequest();
+      request.setCap(kj::mv(yPaf.promise));
+      request.send().wait(ws);
+    }
+
+    auto hopPaf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+    test::TestRpcFuzz::Client hopPromise = kj::mv(hopPaf.promise);
+    if (hop == ReturnedPromiseHop::EXPORTED) {
+      auto request = xRoot.holdRequest();
+      request.setCap(hopPromise);
+      request.send().wait(ws);
+    }
+
+    // Hold everything y sends until both promises have resolved and x has pipelined a call that
+    // y's embargo will hold.
+    auto& yToX = KJ_ASSERT_NONNULL(y.vatNetwork.getConnectionTo(x.vatNetwork));
+    yToX.block();
+    auto promise = yRoot.getHeldRequest().send();
+    auto pipelined = promise.getCap();
+    auto call0 = fuzzSeq(pipelined, 1, 0);
+    ws.poll();
+    if (hop == ReturnedPromiseHop::NONE) {
+      yPaf.fulfiller->fulfill(kj::mv(yImport));
+    } else {
+      yPaf.fulfiller->fulfill(kj::cp(hopPromise));
+      ws.poll();
+      hopPaf.fulfiller->fulfill(kj::mv(yImport));
+    }
+    ws.poll();
+    xPaf.fulfiller->fulfill(kj::cp(yRoot));
+    ws.poll();
+    auto call1 = fuzzSeq(pipelined, 1, 1);
+    ws.poll();
+
+    yToX.unblock();
+    ws.poll(turns);
+    auto call2 = fuzzSeq(pipelined, 1, 2);
+
+    call0.wait(ws);
+    call1.wait(ws);
+    call2.wait(ws);
+    promise.wait(ws);
+    KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
+
+    // y's bootstrap holds a promise that resolves to y's bootstrap, and so may x's. Break the
+    // cycles.
+    yLocalRoot.holdRequest().send().wait(ws);
+    xRoot.holdRequest().send().wait(ws);
+  }
+}
+
+KJ_TEST("calls pipelined on a returned promise follow its export after it resolves to the caller") {
+  testReturnedPromiseFollowsExport(ReturnedPromiseHop::NONE);
+  testReturnedPromiseFollowsExport(ReturnedPromiseHop::UNEXPORTED);
+}
+
+KJ_TEST("calls pipelined on a returned promise follow the export it resolves to") {
+  testReturnedPromiseFollowsExport(ReturnedPromiseHop::EXPORTED);
+}
+
 // Randomized test of call ordering and completion.
 //
 // Each run sets up a few vats that each serve a `TestRpcFuzz` object, then performs a random

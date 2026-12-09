@@ -550,6 +550,7 @@ public:
       // destructors could come back and mess with the tables.
       kj::Vector<kj::Own<PipelineHook>> pipelinesToRelease;
       kj::Vector<kj::Own<ClientHook>> clientsToRelease;
+      kj::Vector<kj::Own<CapRoute>> routesToRelease;
       kj::Vector<decltype(Answer::task)> tasksToRelease;
       kj::Vector<kj::Promise<void>> resolveOpsToRelease;
       KJ_DEFER(tasks.clear());
@@ -592,7 +593,14 @@ public:
       });
 
       exports.forEach([&](ExportId id, Export& exp) {
-        clientsToRelease.add(kj::mv(exp.clientHook));
+        KJ_SWITCH_ONEOF(exp.target) {
+          KJ_CASE_ONEOF(hook, kj::Own<ClientHook>) {
+            clientsToRelease.add(kj::mv(hook));
+          }
+          KJ_CASE_ONEOF(route, kj::Own<CapRoute>) {
+            routesToRelease.add(kj::mv(route));
+          }
+        }
         KJ_IF_SOME(op, exp.resolveOp) {
           resolveOpsToRelease.add(kj::mv(op));
         }
@@ -775,19 +783,97 @@ private:
     // The info is one of the two above things.
   };
 
+  struct CapRoute: public kj::Refcounted {
+    // Where calls go that the peer makes on a capability we sent it, by a route other than an
+    // export: a call pipelined on the answer that returned it.
+    //
+    // The peer treats such a route as the same capability as the export, if we exported it. For
+    // a promise, that matters: once the promise resolves, `resolveExportedPromise()` may point the
+    // export somewhere other than the promise's resolution. When the promise resolves to one of the
+    // peer's promises, the export keeps going to that promise's pipeline, as the Tribble 4-way race
+    // requires. Calls pipelined on the answer must go there too, or a call on one route can
+    // overtake a call made earlier on the other. So a promise export's route is shared with its
+    // table entry, and calls on the entry go wherever the route does.
+    //
+    // When the promise resolves to another promise we export, the peer treats the two as the same
+    // capability from then on, so the route follows the other export's route.
+
+    explicit CapRoute(kj::Own<ClientHook> target): target(kj::mv(target)) {}
+
+    ClientHook& getTarget() {
+      KJ_IF_SOME(next, target.tryGet<kj::Own<CapRoute>>()) {
+        auto& last = next->getLastRoute();
+        if (&last != next.get()) {
+          // Skip the routes in between from now on.
+          target = kj::addRef(last);
+        }
+        return *last.target.get<kj::Own<ClientHook>>();
+      }
+      return *target.get<kj::Own<ClientHook>>();
+    }
+
+    void setTarget(kj::Own<ClientHook> hook) {
+      target = kj::mv(hook);
+    }
+
+    void follow(CapRoute& other) {
+      auto& last = other.getLastRoute();
+      KJ_ASSERT(&last != this, "export routes would form a cycle");
+      target = kj::addRef(last);
+    }
+
+  private:
+    kj::OneOf<kj::Own<ClientHook>, kj::Own<CapRoute>> target;
+
+    CapRoute& getLastRoute() {
+      CapRoute* route = this;
+      while (route->target.is<kj::Own<CapRoute>>()) {
+        route = route->target.get<kj::Own<CapRoute>>().get();
+      }
+      return *route;
+    }
+  };
+
   struct Export {
     uint refcount = 0;
-    // When this reaches 0, drop `clientHook` and free this export.
+    // When this reaches 0, drop `target` and free this export.
 
     bool canonical = false;
-    // If true, this is the canonical export entry for this clientHook, that is,
-    // `exportsByCap[clientHook]` points to this entry.
+    // If true, this is the canonical export entry for its capability, that is,
+    // `exportsByCap[&getTarget()]` points to this entry.
 
-    kj::Own<ClientHook> clientHook;
+    kj::OneOf<kj::Own<ClientHook>, kj::Own<CapRoute>> target = kj::Own<ClientHook>();
+    // A settled capability's export holds the capability. A promise's export holds its route,
+    // shared with answers that returned it: the route goes to the promise, then to whatever it
+    // resolved to, or along the route of another promise we export that it resolved to. See
+    // `CapRoute`.
 
     kj::Maybe<kj::Promise<void>> resolveOp = kj::none;
     // If this export is a promise (not a settled capability), the `resolveOp` represents the
     // ongoing operation to wait for that promise to resolve and then send a `Resolve` message.
+
+    kj::Maybe<CapRoute&> getRoute() {
+      KJ_IF_SOME(route, target.tryGet<kj::Own<CapRoute>>()) {
+        return *route;
+      }
+      return kj::none;
+    }
+
+    void setTarget(kj::Own<ClientHook> hook) {
+      KJ_IF_SOME(route, getRoute()) {
+        route.setTarget(kj::mv(hook));
+      } else {
+        target = kj::mv(hook);
+      }
+    }
+
+    ClientHook& getTarget() {
+      // Where calls on this export go. For a canonical export, that's the capability itself.
+      KJ_IF_SOME(route, getRoute()) {
+        return route.getTarget();
+      }
+      return *target.get<kj::Own<ClientHook>>();
+    }
 
     kj::Maybe<kj::Own<VineInfo>> vineInfo = kj::none;
     // If this export is a 3PH vine, we need to remember some info about it.
@@ -1035,6 +1121,9 @@ private:
       // to *this* promise, then we need to replace the original promise's export table entry
       // with a direct link to the new promise's pipeline, which cannot further resolve.
       // `described` is the correct capability to use for this purpose.
+
+      kj::Maybe<CapRoute&> route = kj::none;
+      // If the capability is a promise that we export, the export's route.
     };
 
     virtual WriteDescriptorResult writeDescriptor(rpc::CapDescriptor::Builder descriptor,
@@ -1910,7 +1999,7 @@ private:
                 auto& exp = exports.next(exportId);
                 exp.canonical = false;
                 exp.refcount = 1;
-                exp.clientHook = kj::mv(vine.vine);
+                exp.target = kj::mv(vine.vine);
                 exp.vineInfo = kj::mv(vine.vineInfo);
 
                 tph.setVineId(exportId);
@@ -1918,7 +2007,7 @@ private:
                   .exportId = exportId,
 
                   // The vine is the correct inner cap to use for disembargo purposes.
-                  .described = *exp.clientHook,
+                  .described = exp.getTarget(),
                 };
               }
               KJ_CASE_ONEOF(redirect, kj::Own<ClientHook>) {
@@ -1946,15 +2035,20 @@ private:
       // We've already seen and exported this capability before.  Just up the refcount.
       auto& exp = KJ_ASSERT_NONNULL(exports.find(exportId));
       ++exp.refcount;
-      if (exp.resolveOp == kj::none) {
-        descriptor.setSenderHosted(exportId);
-      } else {
+      KJ_IF_SOME(route, exp.getRoute()) {
         descriptor.setSenderPromise(exportId);
+        return {
+          .exportId = exportId,
+          .described = *inner,
+          .route = route,
+        };
+      } else {
+        descriptor.setSenderHosted(exportId);
+        return {
+          .exportId = exportId,
+          .described = *inner,
+        };
       }
-      return {
-        .exportId = exportId,
-        .described = *inner,
-      };
     } else {
       // This is the first time we've seen this capability.
       ExportId exportId;
@@ -1962,32 +2056,39 @@ private:
       exportsByCap.insert(inner, exportId);
       exp.canonical = true;
       exp.refcount = 1;
-      exp.clientHook = inner->addRef();
 
       KJ_IF_SOME(wrapped, inner->whenMoreResolved()) {
         // This is a promise.  Arrange for the `Resolve` message to be sent later.
+        auto& route = *exp.target.init<kj::Own<CapRoute>>(
+            kj::refcounted<CapRoute>(inner->addRef()));
         exp.resolveOp = resolveExportedPromise(exportId, kj::mv(wrapped));
         descriptor.setSenderPromise(exportId);
+        return {
+          .exportId = exportId,
+          .described = *inner,
+          .route = route,
+        };
       } else {
+        exp.target = inner->addRef();
         descriptor.setSenderHosted(exportId);
+        return {
+          .exportId = exportId,
+          .described = *inner,
+        };
       }
-
-      return {
-        .exportId = exportId,
-        .described = *inner,
-      };
     }
   }
 
   kj::Array<ExportId> writeDescriptors(
       kj::ArrayPtr<kj::Maybe<kj::Own<ClientHook>>> capTable,
       rpc::Payload::Builder payload, OutgoingFds& fds,
-      kj::Maybe<kj::HashMap<ClientHook*, kj::Own<ClientHook>>&> describedMap = kj::none) {
+      kj::Maybe<kj::HashMap<ClientHook*, kj::Own<CapRoute>>&> routes = kj::none) {
     // Write all descriptors for a cap table.
     //
-    // If `describedMap` is non-null, then if writing a descriptor of some capability returns
-    // a `WriteDescriptorResult::described` that points to a different ClientHook  than the one
-    // in the cap table, it'll be added to the table. This is needed specifically when writing
+    // If `routes` is non-null, then for each capability that is a promise we export, it maps the
+    // capability to the export's route. For any other capability whose descriptor described a
+    // different ClientHook than the one in the cap table (`WriteDescriptorResult::described`), it
+    // maps the capability to a route to that ClientHook. This is needed specifically when writing
     // the cap table for returned results, to handle embargoes correctly.
 
     if (capTable.size() == 0) {
@@ -2003,12 +2104,14 @@ private:
         KJ_IF_SOME(exportId, result.exportId) {
           exports.add(exportId);
         }
-        KJ_IF_SOME(m, describedMap) {
-          if (&result.described != cap.get()) {
-            m.upsert(cap, result.described.addRef(),
-                [&](kj::Own<ClientHook>& existing, kj::Own<ClientHook>&& replacement) {
-              KJ_ASSERT(existing.get() == replacement.get());
-            });
+        KJ_IF_SOME(m, routes) {
+          auto check = [](kj::Own<CapRoute>& existing, kj::Own<CapRoute>&& replacement) {
+            KJ_ASSERT(&existing->getTarget() == &replacement->getTarget());
+          };
+          KJ_IF_SOME(route, result.route) {
+            m.upsert(cap, kj::addRef(route), check);
+          } else if (&result.described != cap.get()) {
+            m.upsert(cap, kj::refcounted<CapRoute>(result.described.addRef()), check);
           }
         }
       } else {
@@ -2068,9 +2171,9 @@ private:
       // (i.e. this code) is canceled.
       auto& exp = KJ_ASSERT_NONNULL(exports.find(exportId));
       if (exp.canonical) {
-        KJ_ASSERT(exportsByCap.erase(exp.clientHook));
+        KJ_ASSERT(exportsByCap.erase(&exp.getTarget()));
       }
-      exp.clientHook = kj::mv(resolution);
+      exp.setTarget(kj::mv(resolution));
 
       // The export now points to `resolution`, but it is not necessarily the canonical export
       // for `resolution`. The export itself still represents the promise that ended up resolving
@@ -2079,20 +2182,20 @@ private:
       // bit...)
       exp.canonical = false;
 
-      if (unwrapIfSameNetwork(*exp.clientHook) == kj::none) {
+      if (unwrapIfSameNetwork(exp.getTarget()) == kj::none) {
         // We're resolving to a local capability.  If we're resolving to a promise, we might be
         // able to reuse our export table entry and avoid sending a message.
 
-        KJ_IF_SOME(promise, exp.clientHook->whenMoreResolved()) {
+        KJ_IF_SOME(promise, exp.getTarget().whenMoreResolved()) {
           // We're replacing a promise with another local promise.  In this case, we might actually
           // be able to just reuse the existing export table entry to represent the new promise --
           // unless it already has an entry.  Let's check.
 
           ExportId replacementExportId = exportsByCap.findOrCreate(
-              exp.clientHook, [&]() -> decltype(exportsByCap)::Entry {
+              &exp.getTarget(), [&]() -> decltype(exportsByCap)::Entry {
             // The replacement capability isn't previously exported, so assign it to the existing
             // table entry.
-            return {exp.clientHook, exportId};
+            return {&exp.getTarget(), exportId};
           });
           if (replacementExportId == exportId) {
             // The new promise was not already in the table, therefore the existing export table
@@ -2110,19 +2213,24 @@ private:
       auto resolve = message->getBody().initAs<rpc::Message>().initResolve();
       resolve.setPromiseId(exportId);
       OutgoingFds fds;
-      auto writeDescResult = writeDescriptor(*exp.clientHook, resolve.initCap(), fds);
+      auto writeDescResult = writeDescriptor(exp.getTarget(), resolve.initCap(), fds);
       message->setFds(fds.release());
       message->send();
 
       // `writeDescriptor()` can create new exports, invalidating the `exp` reference. Look it up
       // again.
       auto& exp2 = KJ_ASSERT_NONNULL(exports.find(exportId));
-      if (&writeDescResult.described != exp2.clientHook.get()) {
+      KJ_IF_SOME(route, writeDescResult.route) {
+        // We resolved to another promise that we export, so the peer will treat this export as
+        // that one from now on. Calls on this export, and on answers that returned it, must go
+        // wherever that export's go, even after it resolves in turn.
+        KJ_ASSERT_NONNULL(exp2.getRoute()).follow(route);
+      } else if (&writeDescResult.described != &exp2.getTarget()) {
         // Apparently, we actually resolved to another RPC promise, and the descriptor we wrote
         // was for the temporary destination for pipelined calls. To resolve the Tribble 4-way
         // race condition, we must make sure our existing export table entry permanently points
         // strictly to the pipeline, not the promise.
-        exp2.clientHook = writeDescResult.described.addRef();
+        exp2.setTarget(writeDescResult.described.addRef());
       }
 
       return kj::READY_NOW;
@@ -2316,7 +2424,7 @@ private:
 
       case rpc::CapDescriptor::RECEIVER_HOSTED:
         KJ_IF_SOME(exp, exports.find(descriptor.getReceiverHosted())) {
-          auto result = exp.clientHook->addRef();
+          auto result = exp.getTarget().addRef();
           KJ_IF_SOME(vineInfo, exp.vineInfo) {
             KJ_IF_SOME(contact, vineInfo->info.tryGet<VineInfo::Contact>()) {
               // This is a vine, and not the root of the vine. We previously forwarded a
@@ -3204,20 +3312,26 @@ private:
       kj::Own<ClientHook> returnedCap;
       // The capability that appeared in the response message in this slot.
 
-      kj::Own<ClientHook> unwrapped;
-      // Exactly what `getInnermostClient(returnedCap)` produced at the time that the return
-      // message was encoded.
+      kj::Maybe<kj::Own<CapRoute>> route;
+      // If calls pipelined on `returnedCap` go somewhere else (see `resolutionsAtReturnTime`),
+      // their route. A promise export's route changes when the promise resolves, so it's read
+      // only when a call is about to take it.
+
+      kj::Own<ClientHook> getTarget() {
+        KJ_IF_SOME(r, route) {
+          return r->getTarget().addRef();
+        }
+        return returnedCap->addRef();
+      }
     };
 
     Resolution getResolutionAtReturnTime(kj::ArrayPtr<const PipelineOp> ops) {
       auto returnedCap = getResultsBuilder().asReader().getPipelinedCap(ops);
-      kj::Own<ClientHook> unwrapped;
-      KJ_IF_SOME(u, resolutionsAtReturnTime.find(returnedCap.get())) {
-        unwrapped = u->addRef();
-      } else {
-        unwrapped = returnedCap->addRef();
+      kj::Maybe<kj::Own<CapRoute>> route;
+      KJ_IF_SOME(r, resolutionsAtReturnTime.find(returnedCap.get())) {
+        route = kj::addRef(*r);
       }
-      return { kj::mv(returnedCap), kj::mv(unwrapped) };
+      return { kj::mv(returnedCap), kj::mv(route) };
     }
 
   private:
@@ -3226,14 +3340,15 @@ private:
     BuilderCapabilityTable capTable;
     rpc::Payload::Builder payload;
 
-    kj::HashMap<ClientHook*, kj::Own<ClientHook>> resolutionsAtReturnTime;
+    kj::HashMap<ClientHook*, kj::Own<CapRoute>> resolutionsAtReturnTime;
     // For each capability in `capTable` as of the time when the call returned, this map stores
-    // the result of calling `getInnermostClient()` on that capability. This is needed in order
-    // to solve the Tribble 4-way race condition described in the documentation for `Disembargo`
-    // in `rpc.capnp`. `PostReturnRpcPipeline`, below, uses this.
+    // where calls pipelined on it must go from then on: the result of calling
+    // `getInnermostClient()` on that capability, or for a promise we export, wherever the export
+    // goes. This is needed in order to solve the Tribble 4-way race condition described in the
+    // documentation for `Disembargo` in `rpc.capnp`. `PostReturnRpcPipeline`, below, uses this.
     //
-    // As an optimization, if the innermost client is exactly the same object then nothing is
-    // stored in the map.
+    // As an optimization, if calls go to exactly the same object then nothing is stored in the
+    // map.
   };
 
   class LocallyRedirectedRpcResponse final
@@ -3378,13 +3493,13 @@ private:
 
     static kj::Own<ClientHook> getResolutionAtReturnTime(
         kj::Own<ClientHook> original, RpcServerResponseImpl::Resolution resolution) {
-      // Wait for `original` to resolve to `resolution.returnedCap`, then return
-      // `resolution.unwrapped`.
+      // Wait for `original` to resolve to `resolution.returnedCap`, then return where calls on
+      // it go.
 
       ClientHook* ptr = original.get();
       for (;;) {
         if (ptr == resolution.returnedCap.get()) {
-          return kj::mv(resolution.unwrapped);
+          return resolution.getTarget();
         } else KJ_IF_SOME(r, ptr->getResolved()) {
           ptr = &r;
         } else {
@@ -4054,8 +4169,8 @@ private:
 
   class SingleCapPipeline: public PipelineHook, public kj::Refcounted {
   public:
-    SingleCapPipeline(kj::Own<ClientHook>&& cap)
-        : cap(kj::mv(cap)) {}
+    SingleCapPipeline(kj::Own<CapRoute>&& route)
+        : route(kj::mv(route)) {}
 
     kj::Own<PipelineHook> addRef() override {
       return kj::addRef(*this);
@@ -4063,14 +4178,14 @@ private:
 
     kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
       if (ops.size() == 0) {
-        return cap->addRef();
+        return route->getTarget().addRef();
       } else {
         return newBrokenCap("Invalid pipeline transform.");
       }
     }
 
   private:
-    kj::Own<ClientHook> cap;
+    kj::Own<CapRoute> route;
   };
 
   void handleBootstrap(kj::Own<IncomingRpcMessage>&& message,
@@ -4089,7 +4204,7 @@ private:
     rpc::Return::Builder ret = response->getBody().getAs<rpc::Message>().initReturn();
     ret.setAnswerId(answerId);
 
-    kj::Own<ClientHook> capHook;
+    kj::Own<CapRoute> capRoute;
     kj::Array<ExportId> resultExports;
     KJ_DEFER(releaseExports(resultExports));  // in case something goes wrong
 
@@ -4111,23 +4226,26 @@ private:
       auto capTableArray = capTable.getTable();
       KJ_DASSERT(capTableArray.size() == 1);
       OutgoingFds fds;
-      kj::HashMap<ClientHook*, kj::Own<ClientHook>> resolutionsAtReturnTime;
+      kj::HashMap<ClientHook*, kj::Own<CapRoute>> resolutionsAtReturnTime;
       resultExports = writeDescriptors(capTableArray, payload, fds, resolutionsAtReturnTime);
       response->setFds(fds.release());
-      capHook = kj::mv(KJ_ASSERT_NONNULL(capTableArray[0]));
+      auto& capHook = KJ_ASSERT_NONNULL(capTableArray[0]);
 
       // If we're returning a capability that turns out to be an PromiseClient pointing back on
       // this same network, it's important we remove the `PromiseClient` layer and use the inner
-      // capability instead. This achieves the same effect that `PostReturnRpcPipeline` does for
-      // regular call returns.
+      // capability instead, and if we're returning a promise that we export, calls must follow
+      // the export. This achieves the same effect that `PostReturnRpcPipeline` does for regular
+      // call returns.
       //
       // This single line of code represents two hours of my life.
-      KJ_IF_SOME(replacement, resolutionsAtReturnTime.find(capHook)) {
-        capHook = replacement->addRef();
+      KJ_IF_SOME(route, resolutionsAtReturnTime.find(capHook.get())) {
+        capRoute = kj::addRef(*route);
+      } else {
+        capRoute = kj::refcounted<CapRoute>(kj::mv(capHook));
       }
     })) {
       fromException(exception, ret.initException());
-      capHook = newBrokenCap(kj::mv(exception));
+      capRoute = kj::refcounted<CapRoute>(newBrokenCap(kj::mv(exception)));
     }
 
     message = nullptr;
@@ -4137,7 +4255,7 @@ private:
                                      "questionId is already in use", answerId);
 
     answer.resultExports = kj::mv(resultExports);
-    answer.pipeline = kj::Own<PipelineHook>(kj::refcounted<SingleCapPipeline>(kj::mv(capHook)));
+    answer.pipeline = kj::Own<PipelineHook>(kj::refcounted<SingleCapPipeline>(kj::mv(capRoute)));
 
     response->send();
   }
@@ -4254,7 +4372,7 @@ private:
     switch (target.which()) {
       case rpc::MessageTarget::IMPORTED_CAP: {
         KJ_IF_SOME(exp, exports.find(target.getImportedCap())) {
-          return exp.clientHook->addRef();
+          return exp.getTarget().addRef();
         } else {
           KJ_FAIL_REQUIRE("Message target is not a current export ID.");
         }
@@ -4556,7 +4674,7 @@ private:
       exp.refcount -= refcount;
       if (exp.refcount == 0) {
         if (exp.canonical) {
-          KJ_ASSERT(exportsByCap.erase(exp.clientHook));
+          KJ_ASSERT(exportsByCap.erase(&exp.getTarget()));
         }
         exports.erase(id, exp);
         checkIfBecameIdle();
@@ -4673,7 +4791,7 @@ private:
               }
               KJ_CASE_ONEOF(contact, VineInfo::Contact) {
                 // This is a forwarded vine.
-                RpcClient& client = KJ_ASSERT_NONNULL(unwrapIfSameNetwork(*exp.clientHook));
+                RpcClient& client = KJ_ASSERT_NONNULL(unwrapIfSameNetwork(exp.getTarget()));
                 nextConn = client.connectionState->tryGetConnection();
                 nextTarget = &client;
               }
@@ -4873,7 +4991,7 @@ private:
 
     // Set `answer.pipeline` to a single-cap pipeline.
     answer.pipeline = kj::refcounted<SingleCapPipeline>(
-        newLocalPromiseClient(promise.addBranch()));
+        kj::refcounted<CapRoute>(newLocalPromiseClient(promise.addBranch())));
   }
 
   kj::Promise<kj::Own<ClientHook>> doAccept(
