@@ -3445,6 +3445,365 @@ KJ_TEST("promise resolves to our answer's pipelined promise that has already res
     request.send().wait(ws);
   }
 }
+
+KJ_TEST("promise resolves to a peer's promise that we've just learned has resolved") {
+  // y returns a promise it exports, then resolves it. x must resolve its pipelined capability to
+  // the import when it handles the `Return`, before it handles the `Resolve` and resolves the
+  // import: the peer named the promise before it resolved it, as it must, so this is no protocol
+  // error. Release the `Resolve` after every number of turns up to well past when the pipelined
+  // capability used to resolve.
+  for (uint turns: kj::zeroTo(30)) {
+    KJ_CONTEXT(turns);
+    RpcFuzzState state;
+    TestContext context;
+    context.network.handoffDisabled = true;
+    auto& ws = context.waitScope;
+
+    test::TestRpcFuzz::Client yLocalRoot = kj::heap<RpcFuzzObject>(state);
+    auto& y = context.initVat("y", yLocalRoot);
+    auto& x = context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+    auto yRoot = x.connect<test::TestRpcFuzz>("y");
+    fuzzSeq(yRoot, 100, 0).wait(ws);
+
+    auto paf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+    {
+      auto request = yLocalRoot.holdRequest();
+      request.setCap(kj::mv(paf.promise));
+      request.send().wait(ws);
+    }
+
+    auto& yToX = KJ_ASSERT_NONNULL(y.vatNetwork.getConnectionTo(x.vatNetwork));
+    yToX.block();
+    auto promise = yRoot.getHeldRequest().send();
+    auto pipelined = promise.getCap();
+    ws.poll();
+
+    // Let the `Return` through, but hold the `Resolve` until `turns` turns later.
+    yToX.unblock();
+    yToX.block();
+    paf.fulfiller->fulfill(kj::cp(yLocalRoot));
+    ws.poll(turns);
+    yToX.unblock();
+
+    promise.wait(ws);
+    fuzzSeq(pipelined, 1, 0).wait(ws);
+
+    // y's bootstrap holds a promise that resolves to y's bootstrap. Break the cycle.
+    yLocalRoot.holdRequest().send().wait(ws);
+  }
+}
+
+KJ_TEST("embargo when a tail call back to the caller returns a capability hosted by the callee") {
+  // x calls y.tailEcho(via = an object in x, cap = y's bootstrap). y tail-calls back to x's
+  // object, which echoes y's bootstrap, so x's question resolves, through
+  // `Return.takeFromOtherQuestion`, to x's import of y's bootstrap. A call x already made on the
+  // pipelined result went to y, back to x, and then to y's bootstrap, so a later call must not
+  // go straight to y's bootstrap ahead of it.
+  RpcFuzzState state;
+  TestContext context;
+  auto& ws = context.waitScope;
+
+  auto& y = context.initVat("y", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto& x = context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto yRoot = x.connect<test::TestRpcFuzz>("y");
+  test::TestRpcFuzz::Client xObject = kj::heap<RpcFuzzObject>(state);
+
+  // Make sure the connection is up.
+  fuzzSeq(yRoot, 100, 0).wait(ws);
+
+  // Hold y's messages to x from the `Return` that hands x the tail call's results onwards, so
+  // that y's forwarding of call 0 back to x is still in flight when x makes call 1.
+  auto& yToX = KJ_ASSERT_NONNULL(y.vatNetwork.getConnectionTo(x.vatNetwork));
+  yToX.blockAfter([](rpc::Message::Reader message) {
+    return message.isReturn() && message.getReturn().isTakeFromOtherQuestion();
+  });
+
+  auto request = yRoot.tailEchoRequest();
+  request.setVia(xObject);
+  request.setCap(yRoot);
+  auto promise = request.send();
+  auto pipelined = promise.getCap();
+
+  auto call0 = fuzzSeq(pipelined, 1, 0);
+  ws.poll();
+  auto call1 = fuzzSeq(pipelined, 1, 1);
+  ws.poll();
+
+  yToX.unblock();
+  call0.wait(ws);
+  call1.wait(ws);
+  promise.wait(ws);
+
+  KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
+}
+
+KJ_TEST("embargo when a tail call back to the caller is forwarded to a third vat") {
+  // x calls y.tailEcho(via = x's import of z's bootstrap, cap = an object in x). y tail-calls
+  // `via.echo(cap)` back to x, which forwards the call to z, and z echoes x's object. So x's
+  // question resolves, through `Return.takeFromOtherQuestion`, to x's own object. A call x
+  // already made on the pipelined result went to y, back to x, on to z, and back to x again, so a
+  // later call must not reach x's object ahead of it.
+  RpcFuzzState state;
+  TestContext context;
+  context.network.handoffDisabled = true;
+  auto& ws = context.waitScope;
+
+  context.initVat("y", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto& z = context.initVat("z", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto& x = context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto yRoot = x.connect<test::TestRpcFuzz>("y");
+  auto zRoot = x.connect<test::TestRpcFuzz>("z");
+  test::TestRpcFuzz::Client xObject = kj::heap<RpcFuzzObject>(state);
+
+  // Make sure the connections are up.
+  fuzzSeq(yRoot, 100, 0).wait(ws);
+  fuzzSeq(zRoot, 101, 0).wait(ws);
+
+  // Hold z's messages to x from z's `Return` for the forwarded echo onwards, so that z's
+  // forwarding of call 0 back to x is still in flight when x makes call 1.
+  auto& zToX = KJ_ASSERT_NONNULL(z.vatNetwork.getConnectionTo(x.vatNetwork));
+  zToX.blockAfter([](rpc::Message::Reader message) {
+    return message.isReturn() && message.getReturn().isResults() &&
+        message.getReturn().getResults().getCapTable().size() > 0;
+  });
+
+  auto request = yRoot.tailEchoRequest();
+  request.setVia(zRoot);
+  request.setCap(xObject);
+  auto promise = request.send();
+  auto pipelined = promise.getCap();
+
+  auto call0 = fuzzSeq(pipelined, 1, 0);
+  ws.poll();
+  auto call1 = fuzzSeq(pipelined, 1, 1);
+  ws.poll();
+
+  zToX.unblock();
+  call0.wait(ws);
+  call1.wait(ws);
+  promise.wait(ws);
+
+  KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
+}
+
+KJ_TEST("promise resolves to its own export ID") {
+  // A peer may resolve a promise to a settled capability that it exports under the promise's own
+  // export ID, sending `Resolve(promiseId = 5, cap = senderHosted(5))`. Receiving the
+  // `senderHosted` re-imports the ID as a settled capability, but the import is still the
+  // promise that the `Resolve` resolves. We play the peer over a raw connection.
+  TestContext context;
+  int callCount = 0;
+  int handleCount = 0;
+  context.initVat("r", test::TestMoreStuff::Client(
+      kj::heap<TestMoreStuffImpl>(callCount, handleCount)));
+
+  MallocMessageBuilder refMessage(128);
+  auto hostId = refMessage.initRoot<test::TestSturdyRefHostId>();
+  hostId.setHost("r");
+  auto conn = KJ_ASSERT_NONNULL(context.alice.vatNetwork.connect(hostId));
+  conn->setIdle(false);
+
+  auto moreStuff = Schema::from<test::TestMoreStuff>();
+  auto sendCall = [&](uint32_t questionId, kj::StringPtr method, bool passPromise) {
+    auto msg = conn->newOutgoingMessage(128);
+    auto call = msg->getBody().initAs<rpc::Message>().initCall();
+    call.setQuestionId(questionId);
+    call.initTarget().initPromisedAnswer().setQuestionId(0);
+    call.setInterfaceId(typeId<test::TestMoreStuff>());
+    call.setMethodId(moreStuff.getMethodByName(method).getOrdinal());
+    auto payload = call.initParams();
+    if (passPromise) {
+      // `hold(cap = senderPromise(5))`. The capability we set only takes up capability table
+      // index 0, whose descriptor we write ourselves.
+      BuilderCapabilityTable capTable;
+      capTable.imbue(payload.getContent()).initAs<test::TestMoreStuff::HoldParams>()
+          .setCap(test::TestInterface::Client(newBrokenCap("placeholder")));
+      payload.initCapTable(1)[0].setSenderPromise(5);
+    } else {
+      payload.getContent().initAs<test::TestMoreStuff::CallHeldParams>();
+    }
+    msg->send();
+  };
+
+  {
+    auto msg = conn->newOutgoingMessage(128);
+    msg->getBody().initAs<rpc::Message>().initBootstrap().setQuestionId(0);
+    msg->send();
+  }
+  sendCall(1, "hold", true);
+  {
+    auto msg = conn->newOutgoingMessage(128);
+    auto resolve = msg->getBody().initAs<rpc::Message>().initResolve();
+    resolve.setPromiseId(5);
+    resolve.initCap().setSenderHosted(5);
+    msg->send();
+  }
+  sendCall(2, "callHeld", false);
+
+  // r calls `foo()` on the capability it holds, which is our export 5.
+  for (;;) {
+    auto incoming = KJ_ASSERT_NONNULL(conn->receiveIncomingMessage().wait(context.waitScope),
+        "connection closed before r called the held capability");
+    auto message = incoming->getBody().getAs<rpc::Message>();
+    KJ_ASSERT(!message.isAbort(), message.getAbort().getReason());
+    if (message.isCall()) {
+      auto target = message.getCall().getTarget();
+      KJ_EXPECT(target.isImportedCap() && target.getImportedCap() == 5);
+      break;
+    }
+  }
+}
+
+KJ_TEST("pipelined call on a field that isn't a capability fails alone") {
+  // A caller pipelines a call on a field of the results that turns out not to be a capability.
+  // That call fails, but the `Return` and the connection are fine.
+  TestContext context;
+  auto client = context.connect();
+
+  auto request = client.typelessRequest(typeId<test::TestInterface>(),
+      Schema::from<test::TestInterface>().getMethodByName("foo").getOrdinal(), kj::none, {});
+  auto params = request.initAs<test::TestInterface::FooParams>();
+  params.setI(123);
+  params.setJ(true);
+  auto promise = request.send();
+  // `x`, a `Text`.
+  test::TestInterface::Client notACap(promise.getPointerField(0).asCap());
+  auto pipelinedCall = notACap.barRequest().send();
+
+  promise.wait(context.waitScope);
+  KJ_EXPECT(pipelinedCall.then([](auto&&) { return false; }, [](kj::Exception&&) { return true; })
+      .wait(context.waitScope), "the call on a field that isn't a capability succeeded");
+
+  // The connection still works.
+  auto foo = client.fooRequest();
+  foo.setI(123);
+  foo.setJ(true);
+  KJ_EXPECT(foo.send().wait(context.waitScope).getX() == "foo");
+}
+
+KJ_TEST("pipelined capability outlives the question it's from") {
+  // The caller keeps only a pipelined capability, so its promise holds the question's last
+  // reference. Settling the question resolves the promise, which drops that reference, while
+  // the question is still settling. (A use-after-free under ASan.)
+  TestContext context;
+  auto client = context.connect();
+
+  auto broken = client.typelessRequest(typeId<test::TestInterface>(), 12345, kj::none, {})
+      .send().getPointerField(0).asCap();
+  KJ_EXPECT(test::TestInterface::Client(kj::mv(broken)).whenResolved()
+      .then([]() { return false; }, [](kj::Exception&&) { return true; })
+      .wait(context.waitScope), "a call to an unknown method succeeded");
+
+  auto cap = client.getTestPipelineRequest().send().getCap();
+  auto request = cap.getCapRequest();
+  request.setN(234);
+  request.setInCap(test::TestInterface::Client(kj::heap<TestInterfaceImpl>(
+      context.restorer.callCount, context.restorer.handleCount)));
+  KJ_EXPECT(request.send().wait(context.waitScope).getS() == "bar");
+}
+
+class DelayedFoo final: public test::TestInterface::Server {
+  // Answers `foo()` once `ready` resolves, fulfilling `called` when the call arrives.
+public:
+  DelayedFoo(kj::Promise<void> ready, kj::Own<kj::PromiseFulfiller<void>> called)
+      : ready(kj::mv(ready)), called(kj::mv(called)) {}
+
+  kj::Promise<void> foo(FooContext context) override {
+    called->fulfill();
+    return kj::mv(ready).then([context]() mutable { context.getResults().setX("foo"); });
+  }
+
+private:
+  kj::Promise<void> ready;
+  kj::Own<kj::PromiseFulfiller<void>> called;
+};
+
+KJ_TEST("a pipelined capability keeps going while something waits for it to resolve") {
+  // `ClientHook::whenResolved()` waits for what a promise resolved to without keeping it, so
+  // waiting must keep the promise going after its last reference is dropped.
+  TestContext context;
+  auto& ws = context.waitScope;
+  auto cap = context.connect().getTestPipelineRequest().send().getCap();
+
+  auto ready = kj::newPromiseAndFulfiller<void>();
+  auto called = kj::newPromiseAndFulfiller<void>();
+  auto request = cap.getCapRequest();
+  request.setN(234);
+  request.setInCap(kj::heap<DelayedFoo>(kj::mv(ready.promise), kj::mv(called.fulfiller)));
+
+  kj::Promise<void> resolved = nullptr;
+  {
+    auto promise = request.send();
+    resolved = ClientHook::from(promise.getOutBox().getCap())->whenResolved();
+  }
+
+  called.promise.wait(ws);
+  ready.fulfiller->fulfill();
+  resolved.wait(ws);
+}
+
+class DelayedTailCallee final: public test::TestTailCallee::Server {
+  // Returns once `ready` resolves, without setting a pipeline first.
+public:
+  explicit DelayedTailCallee(kj::Promise<void> ready): ready(ready.fork()) {}
+
+  kj::Promise<void> foo(FooContext context) override {
+    called = true;
+    return ready.addBranch().then([this, context]() mutable {
+      auto results = context.getResults();
+      results.setI(context.getParams().getI());
+      results.setT("done");
+      results.setC(kj::heap<TestCallOrderImpl>());
+      finished = true;
+    });
+  }
+
+  bool called = false;
+  bool finished = false;
+
+private:
+  kj::ForkedPromise<void> ready;
+};
+
+KJ_TEST("tail call back to the caller keeps running when the caller keeps only a pipelined cap") {
+  // The caller drops the call's promise, keeping only capabilities pipelined on it, one of them a
+  // copy. The tail call back to it must still run to completion, as a call the caller made locally
+  // would.
+  TestContext context;
+  auto& ws = context.waitScope;
+
+  auto caller = context.connect().getTestTailCallerRequest().send().getCap();
+  auto ready = kj::newPromiseAndFulfiller<void>();
+  auto calleeServer = kj::heap<DelayedTailCallee>(kj::mv(ready.promise));
+  auto& calleeImpl = *calleeServer;
+  test::TestTailCallee::Client callee(kj::mv(calleeServer));
+
+  auto request = caller.fooRequest();
+  request.setI(789);
+  request.setCallee(callee);
+  kj::Maybe<test::TestCallOrder::Client> early;
+  kj::Maybe<test::TestCallOrder::Client> late;
+  {
+    auto promise = request.send();
+    test::TestCallOrder::Client c = promise.getC();
+    early = test::TestCallOrder::Client(c);
+
+    // Let the tail call reach the callee, and the `Return` that hands its results to the caller's
+    // question arrive, before the callee finishes.
+    for (uint i = 0; i < 64; i++) ws.poll();
+    KJ_EXPECT(calleeImpl.called);
+    KJ_EXPECT(!calleeImpl.finished);
+
+    // One capability pipelined before the `Return` and one after it.
+    late = promise.getC();
+  }
+
+  ready.fulfiller->fulfill();
+  KJ_ASSERT_NONNULL(early).getCallSequenceRequest().send().wait(ws);
+  KJ_ASSERT_NONNULL(late).getCallSequenceRequest().send().wait(ws);
+  KJ_EXPECT(calleeImpl.finished, "the tail call was canceled");
+}
+
 // Randomized test of call ordering and completion.
 //
 // Each run sets up a few vats that each serve a `TestRpcFuzz` object, then performs a random
