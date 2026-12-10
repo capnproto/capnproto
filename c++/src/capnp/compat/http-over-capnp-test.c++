@@ -683,8 +683,7 @@ public:
   explicit RecordingClientRequestContext(ByteStreamFactory& streamFactory)
       : streamFactory(streamFactory) {}
 
-  bool failStreamedWrites = false;
-  // If set before startResponse() is called, writes to the stream it returns fail.
+  kj::Maybe<capnp::ByteStream::Client> streamOverride;
 
   bool started = false;
   uint64_t declaredSize = 0;
@@ -698,8 +697,8 @@ public:
     declaredSize = response.getBodySize().getFixed();
     if (response.hasInlineBody()) {
       inlineBody = kj::str(response.getInlineBody().asChars());
-    } else if (failStreamedWrites) {
-      context.getResults().setBody(streamFactory.kjToCapnp(kj::heap<FailingOutputStream>()));
+    } else KJ_IF_SOME(stream, streamOverride) {
+      context.getResults().setBody(stream);
     } else {
       auto pipe = kj::newOneWayPipe();
       context.getResults().setBody(streamFactory.kjToCapnp(kj::mv(pipe.out)));
@@ -904,6 +903,100 @@ kj::Promise<void> writeThenWait(
   }
   co_await finish;
 }
+
+kj::Promise<void> writeAndClose(const kj::HttpHeaderTable& table,
+    kj::HttpService::Response& response, kj::Promise<void> resume, kj::StringPtr suffix) {
+  auto body = response.send(200, "OK", kj::HttpHeaders(table), uint64_t(6));
+  co_await body->write("foo"_kjb);
+  co_await resume;
+  if (suffix.size() > 0) co_await body->write(suffix.asBytes());
+  KJ_IF_SOME(stream, kj::dynamicDowncastIfAvailable<ExplicitEndOutputStream>(*body)) {
+    co_await stream.end();
+  }
+}
+
+class DelayedEndStream final: public capnp::ByteStream::Server {
+public:
+  explicit DelayedEndStream(kj::Promise<void> endReply): endReply(kj::mv(endReply)) {}
+
+  kj::Vector<char> bytes;
+  uint endCalls = 0;
+
+  kj::Promise<void> write(WriteContext context) override {
+    bytes.addAll(context.getParams().getBytes().asChars());
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> end(EndContext context) override {
+    KJ_REQUIRE(++endCalls == 1);
+    return kj::mv(endReply);
+  }
+
+private:
+  kj::Promise<void> endReply;
+};
+
+KJ_TEST("HTTP-over-Cap'n-Proto streaming fallback preserves the end reply") {
+  for (auto level: { HttpOverCapnpFactory::LEVEL_2, HttpOverCapnpFactory::LEVEL_3 }) {
+    KJ_CONTEXT(static_cast<uint>(level));
+    auto resume = kj::newPromiseAndFulfiller<void>();
+    InlineBodyTest test(level, [&](const kj::HttpHeaderTable& table,
+                                  kj::HttpService::Response& response) {
+      return writeAndClose(table, response, kj::mv(resume.promise), "bar");
+    });
+    auto ack = kj::newPromiseAndFulfiller<void>();
+    auto sink = kj::heap<DelayedEndStream>(kj::mv(ack.promise));
+    auto& recorded = *sink;
+    test.recorded->streamOverride = capnp::ByteStream::Client(kj::mv(sink));
+
+    test.waitScope.poll();
+    KJ_ASSERT(test.recorded->started && test.recorded->inlineBody == kj::none);
+    KJ_EXPECT(kj::str(recorded.bytes.asPtr()) == "foo");
+    resume.fulfiller->fulfill();
+    test.waitScope.poll();
+    KJ_EXPECT(kj::str(recorded.bytes.asPtr()) == "foobar");
+    KJ_EXPECT(recorded.endCalls == 1);
+#if KJ_NO_RTTI
+    // A producer that cannot discover end() closes by dropping the writer.
+    KJ_EXPECT(test.done.poll(test.waitScope));
+    ack.fulfiller->fulfill();
+    test.done.wait(test.waitScope);
+#else
+    KJ_EXPECT(!test.done.poll(test.waitScope));
+    ack.fulfiller->reject(KJ_EXCEPTION(FAILED, "receiver rejected end"));
+    KJ_EXPECT_THROW_MESSAGE("receiver rejected end", test.done.wait(test.waitScope));
+#endif
+    test.waitScope.poll();
+    KJ_EXPECT(recorded.endCalls == 1);
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto explicit close sends a buffered inline response") {
+  for (auto suffix: { "bar"_kj, ""_kj }) {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, [&](const kj::HttpHeaderTable& table,
+                                                          kj::HttpService::Response& response) {
+      return writeAndClose(table, response, kj::READY_NOW, suffix);
+    });
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    KJ_EXPECT(test.recorded->declaredSize == 6);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == kj::str("foo", suffix));
+  }
+}
+
+#if !KJ_NO_RTTI
+KJ_TEST("HTTP-over-Cap'n-Proto explicit close reports a failed buffered write") {
+  auto resume = kj::newPromiseAndFulfiller<void>();
+  InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, [&](const kj::HttpHeaderTable& table,
+                                                        kj::HttpService::Response& response) {
+    return writeAndClose(table, response, kj::mv(resume.promise), "");
+  });
+  test.recorded->streamOverride = test.streamFactory.kjToCapnp(kj::heap<FailingOutputStream>());
+  test.waitScope.poll();
+  KJ_ASSERT(test.recorded->started && test.recorded->inlineBody == kj::none);
+  resume.fulfiller->fulfill();
+  KJ_EXPECT_THROW_MESSAGE("test stream failed", test.done.wait(test.waitScope));
+}
+#endif
 
 KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 sends a partial body if the handler fails or is canceled") {
   // The handler throws after writing half of the body.
@@ -1147,7 +1240,7 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 logs nothing if the write of buffered byt
   // The body ends up being streamed, and the client's stream fails the write of what the service
   // had written until then. The service learns of that from its next write.
   InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foo", "bar", true);
-  test.recorded->failStreamedWrites = true;
+  test.recorded->streamOverride = test.streamFactory.kjToCapnp(kj::heap<FailingOutputStream>());
   test.waitScope.poll();
   KJ_ASSERT(test.recorded->started);
   KJ_EXPECT(test.recorded->inlineBody == kj::none);
