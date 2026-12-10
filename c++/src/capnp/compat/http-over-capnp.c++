@@ -866,7 +866,7 @@ void dontWaitForRpc(kj::Promise<T> promise) {
 
 }  // namespace
 
-class HttpOverCapnpFactory::InlineResponseBody final: public kj::AsyncOutputStream {
+class HttpOverCapnpFactory::InlineResponseBody final: public ExplicitEndOutputStream {
   // The body stream of a response that may be sent inside startResponse() (LEVEL_3).
   //
   // startResponse() is held back while the application writes the body. If the whole body has been
@@ -876,10 +876,9 @@ class HttpOverCapnpFactory::InlineResponseBody final: public kj::AsyncOutputStre
   // delayed by no more than the current batch of events.
   //
   // The client accepts startResponse() only until request() returns, so the call has to be sent
-  // before the Return is. One of three things makes sure of it. The body is completed, and
-  // write() sends the call. Or the service is still running when the loop goes idle, and the idle
-  // task sends it. Or the service drops this stream before its request() promise resolves, and
-  // the destructor sends it. The last relies on the service being done with the stream by the
+  // before the Return is. Completing the body in write(), closing it with end(), or dropping the
+  // stream sends the call. If the body stays open when the loop goes idle, the idle task sends
+  // it. Relying on stream destruction requires the service to be done with the stream by the
   // time request() resolves, as kj::HttpServer does too: it treats a body that is unfinished
   // then as abandoned. A service that resolves request() in the same batch of events as send(),
   // while something else keeps this stream alive and unfinished, has its response dropped by the
@@ -889,10 +888,9 @@ class HttpOverCapnpFactory::InlineResponseBody final: public kj::AsyncOutputStre
   // path-shortened, also once the body is being streamed: every write is copied through here. That
   // is cheap for bodies up to MAX_INLINE_BODY_SIZE, and the cost grows with that limit.
   //
-  // Unlike the stream that send() returns for other bodies, this is not an
-  // ExplicitEndOutputStream. A caller that looks for end() by downcast finds none, so it does not
-  // wait for anything when the body is complete. A body that ends up being streamed is ended by
-  // the call that the stream sends when it is dropped, whose reply nobody waits for.
+  // For an inline body, end() only needs to send the response if it is still pending.
+  // After fallback, end() waits for the buffered bytes and forwards the close to the stream.
+  // Dropping the writer also lets the buffered bytes drain before dropping the stream.
 
 public:
   InlineResponseBody(HttpOverCapnpFactory& factory, StartResponseRequest request,
@@ -906,11 +904,17 @@ public:
       // receiver sees a body that ends early, as it would with a stream.
       sendInline();
     } else KJ_IF_SOME(r, replay) {
-      // The caller was told that the buffered bytes were written. Let that write finish before
-      // the stream is dropped. If it fails, the caller's next write has reported it, or there
-      // was none, and then nobody waits for the outcome, as with the stream's own last call.
+      // The buffered writes already reported success. Keep the stream alive until the prefix
+      // write finishes. A later write or an explicit end() can observe a replay error. Dropping
+      // the writer discards that result.
       r.addBranch().attach(kj::mv(stream)).detach([](kj::Exception&&) {});
     }
+  }
+
+  kj::Promise<void> end() override {
+    if (!sent) sendInline();
+    if (stream == kj::none) return kj::READY_NOW;
+    return endStream();
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
@@ -942,7 +946,7 @@ public:
       return s->whenWriteDisconnected();
     }
     if (sent) {
-      // A response sent inline is finished as soon as it is sent.
+      // The response was sent inline or the producer closed the fallback stream.
       return kj::NEVER_DONE;
     }
     // Nothing has been sent yet, so no disconnect could have been noticed. If the body ends up
@@ -1004,6 +1008,18 @@ private:
     }
     KJ_IF_SOME(d, disconnect) {
       d.fulfiller->fulfill(s.whenWriteDisconnected());
+    }
+  }
+
+  kj::Promise<void> endStream() {
+    KJ_IF_SOME(r, replay) {
+      co_await r.addBranch();
+      replay = kj::none;
+    }
+    KJ_IF_SOME(s, kj::mv(stream)) {
+      KJ_IF_SOME(explicitEnd, kj::dynamicDowncastIfAvailable<ExplicitEndOutputStream>(*s)) {
+        co_await explicitEnd.end();
+      }
     }
   }
 
