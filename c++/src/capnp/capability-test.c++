@@ -1383,7 +1383,7 @@ KJ_TEST("promise client keeps queued calls ahead of calls made on its resolution
   while (outerHook->getResolved() == kj::none) {
     KJ_ASSERT(waitScope.poll(1) == 1);
   }
-  kj::Own<ClientHook> resolution = outerHook->addRef();
+  kj::Rc<ClientHook> resolution = outerHook.addRef();
   for (;;) {
     KJ_IF_SOME(next, resolution->getResolved()) {
       resolution = next.addRef();
@@ -1969,7 +1969,7 @@ KJ_TEST("servers can be refcounted") {
 
     kj::Promise<void> foo(FooContext context) override {
       ++callCount;
-      lastThisCap = ClientHook::from(thisCap());
+      lastThisCap = ClientHook::from(thisCap()).get();
       return kj::READY_NOW;
     }
   };

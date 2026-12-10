@@ -25,23 +25,23 @@ namespace capnp {
 
 namespace {
 
-class ReconnectHook final: public ClientHook, public AutoReconnectController, public kj::Refcounted  {
+class ReconnectHook final: public ClientHook, public AutoReconnectController {
 public:
   ReconnectHook(kj::Function<Capability::Client()> connectParam, bool lazy = false)
       : connect(kj::mv(connectParam)),
-        current(lazy ? kj::Maybe<kj::Own<ClientHook>>() : ClientHook::from(connect())) {}
+        current(lazy ? kj::Maybe<kj::Rc<ClientHook>>() : ClientHook::from(connect())) {}
 
   Request<AnyPointer, AnyPointer> newCall(
       uint64_t interfaceId, uint16_t methodId, kj::Maybe<MessageSize> sizeHint,
       CallHints hints) override {
     auto result = getCurrent().newCall(interfaceId, methodId, sizeHint, hints);
     AnyPointer::Builder builder = result;
-    auto hook = kj::heap<RequestImpl>(kj::addRef(*this), RequestHook::from(kj::mv(result)));
+    auto hook = kj::heap<RequestImpl>(addRefToThis(), RequestHook::from(kj::mv(result)));
     return { builder, kj::mv(hook) };
   }
 
   VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                              kj::Own<CallContextHook>&& context, CallHints hints) override {
+                              kj::Rc<CallContextHook> context, CallHints hints) override {
     auto result = getCurrent().call(interfaceId, methodId, kj::mv(context), hints);
     if (hints.onlyPromisePipeline) {
       // Just in case the callee didn't implement the hint, replace its promise.
@@ -61,12 +61,8 @@ public:
     return kj::none;
   }
 
-  kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+  kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
     return kj::none;
-  }
-
-  kj::Own<ClientHook> addRef() override {
-    return kj::addRef(*this);
   }
 
   kj::Maybe<int> getFd() override {
@@ -82,13 +78,13 @@ public:
 
 private:
   kj::Function<Capability::Client()> connect;
-  kj::Maybe<kj::Own<ClientHook>> current;
+  kj::Maybe<kj::Rc<ClientHook>> current;
   uint generation = 0;
 
   template <typename T>
   void wrap(kj::Promise<T>& promise) {
     promise = promise.catch_(
-        [self = kj::addRef(*this), startGeneration = generation]
+        [self = addRefToThis(), startGeneration = generation]
         (kj::Exception&& exception) mutable -> kj::Promise<T> {
       if (exception.getType() == kj::Exception::Type::DISCONNECTED &&
           self->generation == startGeneration) {
@@ -113,7 +109,7 @@ private:
 
   class RequestImpl final: public RequestHook {
   public:
-    RequestImpl(kj::Own<ReconnectHook> parent, kj::Own<RequestHook> inner)
+    RequestImpl(kj::Rc<ReconnectHook> parent, kj::Own<RequestHook> inner)
         : parent(kj::mv(parent)), inner(kj::mv(inner)) {}
 
     RemotePromise<AnyPointer> send() override {
@@ -140,7 +136,7 @@ private:
     }
 
   private:
-    kj::Own<ReconnectHook> parent;
+    kj::Rc<ReconnectHook> parent;
     kj::Own<RequestHook> inner;
   };
 };
@@ -148,18 +144,18 @@ private:
 }  // namespace
 
 Capability::Client autoReconnect(kj::Function<Capability::Client()> connect) {
-  return Capability::Client(kj::refcounted<ReconnectHook>(kj::mv(connect)));
+  return Capability::Client(kj::rc<ReconnectHook>(kj::mv(connect)));
 }
 
 Capability::Client lazyAutoReconnect(kj::Function<Capability::Client()> connect) {
-  return Capability::Client(kj::refcounted<ReconnectHook>(kj::mv(connect), true));
+  return Capability::Client(kj::rc<ReconnectHook>(kj::mv(connect), true));
 }
 
 AutoReconnectClient<Capability::Client> lazyAutoReconnectWithController(
     kj::Function<Capability::Client()> connect) {
   auto hook = kj::rc<ReconnectHook>(kj::mv(connect), true);
   return AutoReconnectClient<Capability::Client>{
-    .cap = Capability::Client(hook.addRef().toOwn()),
+    .cap = Capability::Client(hook.addRef()),
     .controller = hook.toOwn(),
   };
 }

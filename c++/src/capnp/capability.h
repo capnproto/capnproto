@@ -241,7 +241,7 @@ public:
   Client& operator=(Client&&) = default;
   // Move constructor avoids reference counting.
 
-  explicit Client(kj::Own<ClientHook>&& hook);
+  explicit Client(kj::Rc<ClientHook> hook);
   // For use by the RPC implementation:  Wrap a ClientHook.
 
   template <typename T>
@@ -316,10 +316,10 @@ protected:
                                             kj::Maybe<MessageSize> sizeHint, CallHints hints);
 
 private:
-  kj::Own<ClientHook> hook;
+  kj::Rc<ClientHook> hook;
 
-  static kj::Own<ClientHook> makeLocalClient(kj::Own<Capability::Server>&& server);
-  static kj::Own<ClientHook> makeRevocableLocalClient(Capability::Server& server);
+  static kj::Rc<ClientHook> makeLocalClient(kj::Own<Capability::Server>&& server);
+  static kj::Rc<ClientHook> makeRevocableLocalClient(Capability::Server& server);
   static bool isLocalClientShared(ClientHook& hook);
   static void revokeLocalClientIfShared(ClientHook& hook);
   static void revokeLocalClient(ClientHook& hook);
@@ -627,7 +627,7 @@ public:
   // be used to specify a custom exception to use when revoking.
 
 private:
-  kj::Own<ClientHook> hook;
+  kj::Rc<ClientHook> hook;
 };
 
 // =======================================================================================
@@ -675,7 +675,7 @@ class ReaderCapabilityTable: private _::CapTableReader {
   // Note that when using Cap'n Proto's RPC system, this is handled automatically.
 
 public:
-  explicit ReaderCapabilityTable(kj::Array<kj::Maybe<kj::Own<ClientHook>>> table);
+  explicit ReaderCapabilityTable(kj::Array<kj::Maybe<kj::Rc<ClientHook>>> table);
   KJ_DISALLOW_COPY_AND_MOVE(ReaderCapabilityTable);
 
   template <typename T>
@@ -684,9 +684,9 @@ public:
   // the capabilities are looked up in this table.
 
 private:
-  kj::Array<kj::Maybe<kj::Own<ClientHook>>> table;
+  kj::Array<kj::Maybe<kj::Rc<ClientHook>>> table;
 
-  kj::Maybe<kj::Own<ClientHook>> extractCap(uint index) override;
+  kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override;
 };
 
 class BuilderCapabilityTable: private _::CapTableBuilder {
@@ -699,7 +699,7 @@ public:
   BuilderCapabilityTable();
   KJ_DISALLOW_COPY_AND_MOVE(BuilderCapabilityTable);
 
-  inline kj::ArrayPtr<kj::Maybe<kj::Own<ClientHook>>> getTable() { return table; }
+  inline kj::ArrayPtr<kj::Maybe<kj::Rc<ClientHook>>> getTable() { return table; }
 
   template <typename T>
   T imbue(T builder);
@@ -707,10 +707,10 @@ public:
   // the capabilities are looked up in this table.
 
 private:
-  kj::Vector<kj::Maybe<kj::Own<ClientHook>>> table;
+  kj::Vector<kj::Maybe<kj::Rc<ClientHook>>> table;
 
-  kj::Maybe<kj::Own<ClientHook>> extractCap(uint index) override;
-  uint injectCap(kj::Own<ClientHook>&& cap) override;
+  kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override;
+  uint injectCap(kj::Rc<ClientHook> cap) override;
   void dropCap(uint index) override;
 };
 
@@ -816,7 +816,7 @@ public:
 
 // class PipelineHook is declared in any.h because it is needed there.
 
-class ClientHook {
+class ClientHook: public kj::Refcounted {
 public:
   ClientHook(const void* brand = nullptr);
 
@@ -836,7 +836,7 @@ public:
   };
 
   virtual VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                                      kj::Own<CallContextHook>&& context, CallHints hints) = 0;
+                                      kj::Rc<CallContextHook> context, CallHints hints) = 0;
   // Call the object, but the caller controls allocation of the request/response objects.  If the
   // callee insists on allocating these objects itself, it must make a copy.  This version is used
   // when calls come in over the network via an RPC system.  Note that even if the returned
@@ -860,7 +860,7 @@ public:
   // This "only one resolution" policy is necessary for the RPC system to implement embargoes
   // properly.
 
-  virtual kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() = 0;
+  virtual kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() = 0;
   // If this client is a settled reference (not a promise), return nullptr.  Otherwise, return a
   // promise that eventually resolves to a new client that is closer to being the final, settled
   // client (i.e. the value eventually returned by `getResolved()`).  Calling this repeatedly
@@ -872,7 +872,7 @@ public:
   kj::Promise<void> whenResolved();
   // Repeatedly calls whenMoreResolved() until it returns nullptr.
 
-  virtual kj::Own<ClientHook> addRef() = 0;
+  inline kj::Rc<ClientHook> addRef() { return addRefToThis(); }
   // Return a new reference to the same capability.
 
   inline bool isBrand(const void* other) { return brand == other; }
@@ -900,13 +900,13 @@ public:
   // For debugging purposes, follows the chain of ClientHooks appending information about each
   // to `chain`.
 
-  static kj::Own<ClientHook> from(Capability::Client client) { return kj::mv(client.hook); }
+  static kj::Rc<ClientHook> from(Capability::Client client) { return kj::mv(client.hook); }
 
 private:
   const void* brand;
 };
 
-class CallContextHook {
+class CallContextHook: public kj::Refcounted {
   // Hook interface implemented by RPC system to manage a call on the server side.  See
   // CallContext<T>.
 
@@ -927,7 +927,7 @@ public:
   // Implementations of tailCall() should typically call directTailCall() and then fulfill the
   // promise fulfiller for onTailCall() with the returned pipeline.
 
-  virtual kj::Own<CallContextHook> addRef() = 0;
+  inline kj::Rc<CallContextHook> addRef() { return addRefToThis(); }
 
   template <typename Params, typename Results>
   static CallContextHook& from(CallContext<Params, Results>& context) { return *context.hook; }
@@ -935,7 +935,7 @@ public:
   static CallContextHook& from(StreamingCallContext<Params>& context) { return *context.hook; }
 };
 
-kj::Own<ClientHook> newLocalPromiseClient(kj::Promise<kj::Own<ClientHook>>&& promise);
+kj::Rc<ClientHook> newLocalPromiseClient(kj::Promise<kj::Rc<ClientHook>>&& promise);
 // Returns a ClientHook that queues up calls until `promise` resolves, then forwards them to
 // the new client.  This hook's `getResolved()` and `whenMoreResolved()` methods will reflect the
 // redirection to the eventual replacement client.
@@ -945,8 +945,8 @@ kj::Rc<PipelineHook> newLocalPromisePipeline(
 // Returns a PipelineHook that queues up calls until `promise` resolves, then forwards them to
 // the new pipeline. If `promise` resolves to none, pipelined calls fail.
 
-kj::Own<ClientHook> newBrokenCap(kj::StringPtr reason);
-kj::Own<ClientHook> newBrokenCap(kj::Exception&& reason);
+kj::Rc<ClientHook> newBrokenCap(kj::StringPtr reason);
+kj::Rc<ClientHook> newBrokenCap(kj::Exception&& reason);
 // Helper function that creates a capability which simply throws exceptions when called.
 
 kj::Rc<PipelineHook> newBrokenPipeline(kj::Exception&& reason);
@@ -973,7 +973,7 @@ struct PointerHelpers<T, Kind::INTERFACE> {
     builder.setCapability(kj::mv(value.Capability::Client::hook));
   }
   static inline void set(PointerBuilder builder, typename T::Client& value) {
-    builder.setCapability(value.Capability::Client::hook->addRef());
+    builder.setCapability(value.Capability::Client::hook.addRef());
   }
   static inline void adopt(PointerBuilder builder, Orphan<T>&& value) {
     builder.adopt(kj::mv(value.builder));
@@ -1141,7 +1141,7 @@ kj::Promise<void> StreamingRequest<Params>::send() {
   return promise;
 }
 
-inline Capability::Client::Client(kj::Own<ClientHook>&& hook): hook(kj::mv(hook)) {}
+inline Capability::Client::Client(kj::Rc<ClientHook> hook): hook(kj::mv(hook)) {}
 template <typename T, typename>
 inline Capability::Client::Client(kj::Own<T>&& server)
     : hook(makeLocalClient(kj::mv(server))) {}
@@ -1151,14 +1151,14 @@ inline Capability::Client::Client(kj::Rc<T>&& server)
 template <typename T, typename>
 inline Capability::Client::Client(kj::Promise<T>&& promise)
     : hook(newLocalPromiseClient(promise.then([](T&& t) { return kj::mv(t.hook); }))) {}
-inline Capability::Client::Client(Client& other): hook(other.hook->addRef()) {}
+inline Capability::Client::Client(Client& other): hook(other.hook.addRef()) {}
 inline Capability::Client& Capability::Client::operator=(Client& other) {
-  hook = other.hook->addRef();
+  hook = other.hook.addRef();
   return *this;
 }
 template <typename T>
 inline typename T::Client Capability::Client::castAs() {
-  return typename T::Client(hook->addRef());
+  return typename T::Client(hook.addRef());
 }
 inline Request<AnyPointer, AnyPointer> Capability::Client::typelessRequest(
     uint64_t interfaceId, uint16_t methodId,
@@ -1269,7 +1269,7 @@ RevocableServer<T>::~RevocableServer() noexcept(false) {
 
 template <typename T>
 typename T::Client RevocableServer<T>::getClient() {
-  return typename T::Client(hook->addRef());
+  return typename T::Client(hook.addRef());
 }
 
 template <typename T>
@@ -1359,7 +1359,7 @@ kj::Maybe<typename T::Server&> CapabilityServerSet<T>::tryGetLocalServerSync(
 
 template <typename T>
 struct Orphanage::GetInnerReader<T, Kind::INTERFACE> {
-  static inline kj::Own<ClientHook> apply(typename T::Client t) {
+  static inline kj::Rc<ClientHook> apply(typename T::Client t) {
     return ClientHook::from(kj::mv(t));
   }
 };

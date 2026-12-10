@@ -434,7 +434,7 @@ public:
 
 private:
   kj::Vector<int> fds;
-  kj::Vector<kj::Own<ClientHook>> owners;
+  kj::Vector<kj::Rc<ClientHook>> owners;
 };
 
 }  // namespace
@@ -457,7 +457,7 @@ public:
     tasks.add(messageLoop());
   }
 
-  kj::Own<ClientHook> bootstrap() {
+  kj::Rc<ClientHook> bootstrap() {
     if (connection.is<Disconnected>()) {
       return newBrokenCap(connection.get<Disconnected>().clone());
     }
@@ -469,7 +469,7 @@ public:
 
     question.isAwaitingReturn = true;
 
-    auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Own<RpcResponse>>>();
+    auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Rc<RpcResponse>>>();
 
     auto questionRef = kj::refcounted<QuestionRef>(*this, questionId, kj::mv(paf.fulfiller));
     question.selfRef = *questionRef;
@@ -554,7 +554,7 @@ public:
       // Carefully pull all the objects out of the tables prior to releasing them because their
       // destructors could come back and mess with the tables.
       kj::Vector<kj::Rc<PipelineHook>> pipelinesToRelease;
-      kj::Vector<kj::Own<ClientHook>> clientsToRelease;
+      kj::Vector<kj::Rc<ClientHook>> clientsToRelease;
       kj::Vector<decltype(Answer::task)> tasksToRelease;
       kj::Vector<kj::Promise<void>> resolveOpsToRelease;
       KJ_DEFER(tasks.clear());
@@ -729,7 +729,7 @@ private:
 
     using Running = kj::Promise<void>;
     struct Finished {};
-    using Redirected = kj::Promise<kj::Own<RpcResponse>>;
+    using Redirected = kj::Promise<kj::Rc<RpcResponse>>;
     using Provide = kj::Rc<ThirdPartyExchangeValue>;
 
     kj::OneOf<Running, Finished, Redirected, Provide> task;
@@ -774,7 +774,7 @@ private:
     // If true, this is the canonical export entry for this clientHook, that is,
     // `exportsByCap[clientHook]` points to this entry.
 
-    kj::Own<ClientHook> clientHook;
+    kj::Rc<ClientHook> clientHook;
 
     kj::Maybe<kj::Promise<void>> resolveOp = kj::none;
     // If this export is a promise (not a settled capability), the `resolveOp` represents the
@@ -807,7 +807,7 @@ private:
     // Becomes null when it is discarded *or* when the import is destroyed (e.g. the promise is
     // resolved and the import is no longer needed).
 
-    kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Own<ClientHook>>>> promiseFulfiller;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Rc<ClientHook>>>> promiseFulfiller;
     // If non-null, the import is a promise.
   };
 
@@ -963,11 +963,15 @@ private:
   // =====================================================================================
   // ClientHook implementations
 
-  class RpcClient: public ClientHook, public kj::Refcounted {
+  class RpcClient: public ClientHook {
   public:
     RpcClient(RpcConnectionState& connectionState)
         : ClientHook(connectionState.brand.get()),
           connectionState(kj::addRef(connectionState)) {}
+
+    kj::Rc<RpcClient> addRpcRef() {
+      return addRefToThis();
+    }
 
     ~RpcClient() noexcept(false) {
       KJ_IF_SOME(f, this->flowController) {
@@ -1029,7 +1033,7 @@ private:
     // the very next message sent on the connection, as it may become invalid if other things
     // happen.
 
-    virtual kj::Maybe<kj::Own<ClientHook>> writeTarget(
+    virtual kj::Maybe<kj::Rc<ClientHook>> writeTarget(
         rpc::MessageTarget::Builder target) = 0;
     // Writes the appropriate call target for calls to this capability and returns null.
     //
@@ -1058,14 +1062,14 @@ private:
     }
 
     struct VineToExport {
-      kj::Own<ClientHook> vine;
+      kj::Rc<ClientHook> vine;
       // Capability to export as the "vine" in the ThirdPartyCapDescriptor.
 
       kj::Maybe<kj::Own<VineInfo>> vineInfo;
       // VineInfo to attach to the vine export.
     };
 
-    using WriteThirdPartyDescriptorResult = kj::OneOf<VineToExport, kj::Own<ClientHook>>;
+    using WriteThirdPartyDescriptorResult = kj::OneOf<VineToExport, kj::Rc<ClientHook>>;
     // If a three-party handoff was successfully initiated, returns VineToExport.
     //
     // If this is a ClientHook instead, then it was discovered while attempting to write the
@@ -1140,7 +1144,7 @@ private:
 
       auto request = kj::heap<RpcRequest>(
           *connectionState, *connectionState->connection.get<Connected>().connection,
-          sizeHint, kj::addRef(*this));
+          sizeHint, addRefToThis());
       auto callBuilder = request->getCall();
 
       callBuilder.setInterfaceId(interfaceId);
@@ -1154,13 +1158,13 @@ private:
 
     virtual VoidPromiseAndPipeline call(
         uint64_t interfaceId, uint16_t methodId,
-        kj::Own<CallContextHook>&& context, CallHints hints) override {
+        kj::Rc<CallContextHook> context, CallHints hints) override {
       // NOTE: Some subclasses (PromiseClient, DeferredThirdPartyClient) further override this.
       return callNoIntercept(interfaceId, methodId, kj::mv(context), hints);
     }
 
     VoidPromiseAndPipeline callNoIntercept(uint64_t interfaceId, uint16_t methodId,
-                                           kj::Own<CallContextHook>&& context, CallHints hints) {
+                                           kj::Rc<CallContextHook> context, CallHints hints) {
       // Implement call() by copying params and results messages.
 
       auto params = context->getParams();
@@ -1170,10 +1174,6 @@ private:
       context->releaseParams();
 
       return context->directTailCall(RequestHook::from(kj::mv(request)));
-    }
-
-    kj::Own<ClientHook> addRef() override {
-      return kj::addRef(*this);
     }
 
     kj::Own<RpcConnectionState> connectionState;
@@ -1226,6 +1226,10 @@ private:
       ++remoteRefcount;
     }
 
+    kj::Rc<ImportClient> addImportRef() {
+      return addRefToThis();
+    }
+
     WriteDescriptorResult writeDescriptor(rpc::CapDescriptor::Builder descriptor,
                                           OutgoingFds& fds) override {
       descriptor.setReceiverHosted(importId);
@@ -1235,7 +1239,7 @@ private:
       };
     }
 
-    kj::Maybe<kj::Own<ClientHook>> writeTarget(
+    kj::Maybe<kj::Rc<ClientHook>> writeTarget(
         rpc::MessageTarget::Builder target) override {
       target.setImportedCap(importId);
       return kj::none;
@@ -1247,7 +1251,7 @@ private:
       return kj::none;
     }
 
-    kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+    kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
       return kj::none;
     }
 
@@ -1286,7 +1290,7 @@ private:
       };
     }
 
-    kj::Maybe<kj::Own<ClientHook>> writeTarget(
+    kj::Maybe<kj::Rc<ClientHook>> writeTarget(
         rpc::MessageTarget::Builder target) override {
       auto builder = target.initPromisedAnswer();
       builder.setQuestionId(questionRef->getId());
@@ -1300,7 +1304,7 @@ private:
       return kj::none;
     }
 
-    kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+    kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
       return kj::none;
     }
 
@@ -1319,14 +1323,14 @@ private:
 
   public:
     PromiseClient(RpcConnectionState& connectionState,
-                  kj::Own<RpcClient> initial,
-                  kj::Promise<kj::Own<ClientHook>> eventual,
+                  kj::Rc<RpcClient> initial,
+                  kj::Promise<kj::Rc<ClientHook>> eventual,
                   kj::Maybe<ImportId> importId)
         : RpcClient(connectionState),
           cap(kj::mv(initial)),
           importId(importId),
           fork(eventual.then(
-              [this](kj::Own<ClientHook>&& resolution) {
+              [this](kj::Rc<ClientHook>&& resolution) {
                 return resolve(kj::mv(resolution));
               }, [this](kj::Exception&& exception) {
                 return resolve(newBrokenCap(kj::mv(exception)));
@@ -1374,7 +1378,7 @@ private:
       return connectionState->writeDescriptor(*cap, descriptor, fds);
     }
 
-    kj::Maybe<kj::Own<ClientHook>> writeTarget(
+    kj::Maybe<kj::Rc<ClientHook>> writeTarget(
         rpc::MessageTarget::Builder target) override {
       receivedCall = true;
       return connectionState->writeTarget(*cap, target);
@@ -1415,7 +1419,7 @@ private:
     }
 
     VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                                kj::Own<CallContextHook>&& context, CallHints hints) override {
+                                kj::Rc<CallContextHook> context, CallHints hints) override {
       // Unlike newCall(), call() always goes directly to the underlying cap, so we don't need an
       // `isResolved()` check. Note that `receivedCall = true` doesn't do anything if we're already
       // resolved.
@@ -1432,7 +1436,7 @@ private:
       }
     }
 
-    kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+    kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
       return fork.addBranch();
     }
 
@@ -1456,15 +1460,15 @@ private:
     }
 
   private:
-    kj::Own<ClientHook> cap;
+    kj::Rc<ClientHook> cap;
 
     kj::Maybe<ImportId> importId;
-    kj::ForkedPromise<kj::Own<ClientHook>> fork;
+    kj::ForkedPromise<kj::Rc<ClientHook>> fork;
 
     bool receivedCall = false;
     bool isResolved = false;
 
-    kj::Promise<kj::Own<ClientHook>> resolve(kj::Own<ClientHook> replacement) {
+    kj::Promise<kj::Rc<ClientHook>> resolve(kj::Rc<ClientHook> replacement) {
       KJ_ASSERT(!isResolved, "peer committed RPC protocol error: resolved a promise that was "
           "already resolved");
       KJ_ASSERT(replacement.get() != this, "can't resolve promise to itself");
@@ -1571,7 +1575,7 @@ private:
         message->send();
       }
 
-      cap = replacement->addRef();
+      cap = replacement.addRef();
       isResolved = true;
 
       return kj::mv(replacement);
@@ -1587,7 +1591,7 @@ private:
 
   public:
     DeferredThirdPartyClient(RpcConnectionState& connectionState,
-        kj::Own<AnyPointer::Reader> contact, kj::Own<RpcClient> vine)
+        kj::Own<AnyPointer::Reader> contact, kj::Rc<RpcClient> vine)
         : RpcClient(connectionState), state(Deferred {kj::mv(contact), kj::mv(vine)}) {}
 
     bool promiseResolvedToThis(bool receivedCall) override {
@@ -1631,14 +1635,14 @@ private:
           // the capability that the other side originally sent us.
           return deferred.vine->writeDescriptor(descriptor, fds);
         }
-        KJ_CASE_ONEOF(cap, kj::Own<ClientHook>) {
+        KJ_CASE_ONEOF(cap, kj::Rc<ClientHook>) {
           return connectionState->writeDescriptor(*cap, descriptor, fds);
         }
       }
       KJ_UNREACHABLE;
     }
 
-    kj::Maybe<kj::Own<ClientHook>> writeTarget(
+    kj::Maybe<kj::Rc<ClientHook>> writeTarget(
         rpc::MessageTarget::Builder target) override {
       // Someone is addressing a message to this capability. We probably need to accept it and
       // have them address the accepted capability instead.
@@ -1663,7 +1667,7 @@ private:
         provider.forwardThirdPartyToContact(*deferred.contact, recipient, contact);
 
         return VineToExport {
-          .vine = deferred.vine->addRef(),
+          .vine = deferred.vine.addRef(),
           .vineInfo = kj::heap(VineInfo {.info = capnp::clone(*deferred.contact)}),
         };
       } else {
@@ -1710,7 +1714,7 @@ private:
     }
 
     VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                                kj::Own<CallContextHook>&& context, CallHints hints) override {
+                                kj::Rc<CallContextHook> context, CallHints hints) override {
       // Same here, when we receive a call we always accept the capability immediately.
       return ensureAccepted().call(interfaceId, methodId, kj::mv(context), hints);
     }
@@ -1723,14 +1727,14 @@ private:
         KJ_CASE_ONEOF(deferred, Deferred) {
           return kj::none;
         }
-        KJ_CASE_ONEOF(cap, kj::Own<ClientHook>) {
+        KJ_CASE_ONEOF(cap, kj::Rc<ClientHook>) {
           return cap->getResolved();
         }
       }
       KJ_UNREACHABLE;
     }
 
-    kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+    kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
       // Someone (locally) is waiting for this capability to resolve. We had better actually
       // accept it.
       //
@@ -1749,10 +1753,10 @@ private:
   private:
     struct Deferred {
       kj::Own<AnyPointer::Reader> contact;
-      kj::Own<RpcClient> vine;
+      kj::Rc<RpcClient> vine;
     };
 
-    kj::OneOf<Deferred, kj::Own<ClientHook>> state;
+    kj::OneOf<Deferred, kj::Rc<ClientHook>> state;
 
     bool needEmbargo = false;
 
@@ -1762,11 +1766,11 @@ private:
 
       KJ_SWITCH_ONEOF(state) {
         KJ_CASE_ONEOF(deferred, Deferred) {
-          return *state.init<kj::Own<ClientHook>>(
+          return *state.init<kj::Rc<ClientHook>>(
               connectionState->acceptThirdParty(
                   *deferred.contact, kj::mv(deferred.vine), needEmbargo));
         }
-        KJ_CASE_ONEOF(cap, kj::Own<ClientHook>) {
+        KJ_CASE_ONEOF(cap, kj::Rc<ClientHook>) {
           return *cap;
         }
       }
@@ -1835,7 +1839,7 @@ private:
                   .described = *exp.clientHook,
                 };
               }
-              KJ_CASE_ONEOF(redirect, kj::Own<ClientHook>) {
+              KJ_CASE_ONEOF(redirect, kj::Rc<ClientHook>) {
                 // writeThirdPartyDescriptor() ended up deciding that it's not pointing at a
                 // third party after all, oops. This is unusual, but DeferredThirdPartyClient has
                 // some edge cases where this happens.
@@ -1894,9 +1898,9 @@ private:
   }
 
   kj::Array<ExportId> writeDescriptors(
-      kj::ArrayPtr<kj::Maybe<kj::Own<ClientHook>>> capTable,
+      kj::ArrayPtr<kj::Maybe<kj::Rc<ClientHook>>> capTable,
       rpc::Payload::Builder payload, OutgoingFds& fds,
-      kj::Maybe<kj::HashMap<ClientHook*, kj::Own<ClientHook>>&> describedMap = kj::none) {
+      kj::Maybe<kj::HashMap<ClientHook*, kj::Rc<ClientHook>>&> describedMap = kj::none) {
     // Write all descriptors for a cap table.
     //
     // If `describedMap` is non-null, then if writing a descriptor of some capability returns
@@ -1919,8 +1923,8 @@ private:
         }
         KJ_IF_SOME(m, describedMap) {
           if (&result.described != cap.get()) {
-            m.upsert(cap, result.described.addRef(),
-                [&](kj::Own<ClientHook>& existing, kj::Own<ClientHook>&& replacement) {
+            m.upsert(cap.get(), result.described.addRef(),
+                [&](kj::Rc<ClientHook>& existing, kj::Rc<ClientHook>&& replacement) {
               KJ_ASSERT(existing.get() == replacement.get());
             });
           }
@@ -1932,7 +1936,7 @@ private:
     return exports.releaseAsArray();
   }
 
-  kj::Maybe<kj::Own<ClientHook>> writeTarget(ClientHook& cap, rpc::MessageTarget::Builder target) {
+  kj::Maybe<kj::Rc<ClientHook>> writeTarget(ClientHook& cap, rpc::MessageTarget::Builder target) {
     // If calls to the given capability should pass over this connection, fill in `target`
     // appropriately for such a call and return kj::none.  Otherwise, return a `ClientHook` to which
     // the call should be forwarded; the caller should then delegate the call to that `ClientHook`.
@@ -1951,13 +1955,13 @@ private:
   }
 
   kj::Promise<void> resolveExportedPromise(
-      ExportId exportId, kj::Promise<kj::Own<ClientHook>>&& promise) {
+      ExportId exportId, kj::Promise<kj::Rc<ClientHook>>&& promise) {
     // Implements exporting of a promise.  The promise has been exported under the given ID, and is
     // to eventually resolve to the ClientHook produced by `promise`.  This method waits for that
     // resolve to happen and then sends the appropriate `Resolve` message to the peer.
 
     return promise.then(
-        [this,exportId](kj::Own<ClientHook>&& resolution) -> kj::Promise<void> {
+        [this,exportId](kj::Rc<ClientHook>&& resolution) -> kj::Promise<void> {
       // Successful resolution.
 
       KJ_ASSERT(connection.is<Connected>(),
@@ -1982,7 +1986,7 @@ private:
       // (i.e. this code) is canceled.
       auto& exp = KJ_ASSERT_NONNULL(exports.find(exportId));
       if (exp.canonical) {
-        KJ_ASSERT(exportsByCap.erase(exp.clientHook));
+        KJ_ASSERT(exportsByCap.erase(exp.clientHook.get()));
       }
       exp.clientHook = kj::mv(resolution);
 
@@ -2003,10 +2007,10 @@ private:
           // unless it already has an entry.  Let's check.
 
           ExportId replacementExportId = exportsByCap.findOrCreate(
-              exp.clientHook, [&]() -> decltype(exportsByCap)::Entry {
+              exp.clientHook.get(), [&]() -> decltype(exportsByCap)::Entry {
             // The replacement capability isn't previously exported, so assign it to the existing
             // table entry.
-            return {exp.clientHook, exportId};
+            return {exp.clientHook.get(), exportId};
           });
           if (replacementExportId == exportId) {
             // The new promise was not already in the table, therefore the existing export table
@@ -2061,15 +2065,15 @@ private:
   // =====================================================================================
   // Interpreting CapDescriptor
 
-  kj::Own<RpcClient> import(ImportId importId, bool isPromise, kj::Maybe<kj::OwnFd> fd) {
+  kj::Rc<RpcClient> import(ImportId importId, bool isPromise, kj::Maybe<kj::OwnFd> fd) {
     // Receive a new import.
 
     auto& import = imports.findOrCreate(importId);
-    kj::Own<ImportClient> importClient;
+    kj::Rc<ImportClient> importClient;
 
     // Create the ImportClient, or if one already exists, use it.
     KJ_IF_SOME(c, import.importClient) {
-      importClient = kj::addRef(c);
+      importClient = c.addImportRef();
 
       // If the same import is introduced multiple times, and it is missing an FD the first time,
       // but it has one on a later attempt, we want to attach the later one. This could happen
@@ -2080,7 +2084,7 @@ private:
       // FD just because it happened to reference the same capability.
       importClient->setFdIfMissing(kj::mv(fd));
     } else {
-      importClient = kj::refcounted<ImportClient>(*this, importId, kj::mv(fd));
+      importClient = kj::rc<ImportClient>(*this, importId, kj::mv(fd));
       import.importClient = *importClient;
     }
 
@@ -2091,17 +2095,17 @@ private:
       // We need to construct a PromiseClient around this import, if we haven't already.
       KJ_IF_SOME(c, import.appClient) {
         // Use the existing one.
-        return kj::addRef(c);
+        return c.addRpcRef();
       } else {
         // Create a promise for this import's resolution.
-        auto paf = kj::newPromiseAndFulfiller<kj::Own<ClientHook>>();
+        auto paf = kj::newPromiseAndFulfiller<kj::Rc<ClientHook>>();
         import.promiseFulfiller = kj::mv(paf.fulfiller);
 
         // Make sure the import is not destroyed while this promise exists.
-        paf.promise = paf.promise.attach(kj::addRef(*importClient));
+        paf.promise = paf.promise.attach(importClient.addRef());
 
         // Create a PromiseClient around it and return it.
-        auto result = kj::refcounted<PromiseClient>(
+        auto result = kj::rc<PromiseClient>(
             *this, kj::mv(importClient), kj::mv(paf.promise), importId);
         import.appClient = *result;
         return kj::mv(result);
@@ -2154,7 +2158,7 @@ private:
     //    being on the same connection.
 
   public:
-    RequireEmbargoWrapper(RpcConnectionState& connectionState, kj::Own<RpcClient> inner)
+    RequireEmbargoWrapper(RpcConnectionState& connectionState, kj::Rc<RpcClient> inner)
         : RpcClient(connectionState), inner(kj::mv(inner)) {}
 
     Request<AnyPointer, AnyPointer> newCall(
@@ -2163,17 +2167,14 @@ private:
       return inner->newCall(interfaceId, methodId, sizeHint, hints);
     }
     VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                                kj::Own<CallContextHook>&& context, CallHints hints) override {
+                                kj::Rc<CallContextHook> context, CallHints hints) override {
       return inner->call(interfaceId, methodId, kj::mv(context), hints);
     }
     kj::Maybe<ClientHook&> getResolved() override {
       return inner->getResolved();
     }
-    kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+    kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
       return inner->whenMoreResolved();
-    }
-    kj::Own<ClientHook> addRef() override {
-      return kj::addRef(*this);
     }
     kj::Maybe<int> getFd() override {
       return inner->getFd();
@@ -2190,7 +2191,7 @@ private:
                                                   OutgoingFds& fds) override {
       return inner->writeDescriptor(descriptor, fds);
     }
-    kj::Maybe<kj::Own<ClientHook>> writeTarget(
+    kj::Maybe<kj::Rc<ClientHook>> writeTarget(
         rpc::MessageTarget::Builder target) override {
       return inner->writeTarget(target);
     }
@@ -2206,11 +2207,11 @@ private:
     }
 
   private:
-    kj::Own<RpcClient> inner;
+    kj::Rc<RpcClient> inner;
   };
 
-  kj::Maybe<kj::Own<ClientHook>> receiveCap(rpc::CapDescriptor::Reader descriptor,
-                                            kj::ArrayPtr<kj::OwnFd> fds) {
+  kj::Maybe<kj::Rc<ClientHook>> receiveCap(rpc::CapDescriptor::Reader descriptor,
+                                           kj::ArrayPtr<kj::OwnFd> fds) {
     uint fdIndex = descriptor.getAttachedFd();
     kj::Maybe<kj::OwnFd> fd;
     if (fdIndex < fds.size() && fds[fdIndex] != nullptr) {
@@ -2228,7 +2229,7 @@ private:
 
       case rpc::CapDescriptor::RECEIVER_HOSTED:
         KJ_IF_SOME(exp, exports.find(descriptor.getReceiverHosted())) {
-          auto result = exp.clientHook->addRef();
+          auto result = exp.clientHook.addRef();
           KJ_IF_SOME(vineInfo, exp.vineInfo) {
             KJ_IF_SOME(contact, vineInfo->info.tryGet<VineInfo::Contact>()) {
               // This is a vine, and not the root of the vine. We previously forwarded a
@@ -2237,14 +2238,14 @@ private:
               // another party, it will be handed off correctly. If we just pass along the vine
               // itself, then three-party handoff will stop working.
               KJ_ASSERT(isSameNetwork(*result));
-              kj::Own<RpcClient> vine = result.downcast<RpcClient>();
+              kj::Rc<RpcClient> vine = result.downcast<RpcClient>();
               auto& vineConnection = *vine->connectionState;
-              result = kj::refcounted<DeferredThirdPartyClient>(
+              result = kj::rc<DeferredThirdPartyClient>(
                   vineConnection, capnp::clone(*contact), kj::mv(vine));
             }
           }
-          KJ_IF_SOME(rpcClient, unwrapIfSameConnection(*result)) {
-            result = kj::refcounted<RequireEmbargoWrapper>(*this, kj::addRef(rpcClient));
+          if (unwrapIfSameConnection(*result) != kj::none) {
+            result = kj::rc<RequireEmbargoWrapper>(*this, result.downcast<RpcClient>());
           }
           return kj::mv(result);
         } else {
@@ -2258,8 +2259,8 @@ private:
           KJ_IF_SOME(pipeline, answer.pipeline) {
             auto ops = toPipelineOps(promisedAnswer.getTransform());
             auto result = pipeline->getPipelinedCap(ops);
-            KJ_IF_SOME(rpcClient, unwrapIfSameConnection(*result)) {
-              result = kj::refcounted<RequireEmbargoWrapper>(*this, kj::addRef(rpcClient));
+            if (unwrapIfSameConnection(*result) != kj::none) {
+              result = kj::rc<RequireEmbargoWrapper>(*this, result.downcast<RpcClient>());
             }
             return kj::mv(result);
           }
@@ -2276,7 +2277,7 @@ private:
         // Import the vine first so that we're sure to drop it if anything goes wrong.
         auto vine = import(tph.getVineId(), false, kj::mv(fd));
 
-        return kj::refcounted<DeferredThirdPartyClient>(
+        return kj::rc<DeferredThirdPartyClient>(
             *this, capnp::clone(tph.getId()), kj::mv(vine));
       }
 
@@ -2286,8 +2287,8 @@ private:
     }
   }
 
-  kj::Own<ClientHook> acceptThirdParty(AnyPointer::Reader contact, kj::Own<RpcClient> vine,
-                                       bool embargo) {
+  kj::Rc<ClientHook> acceptThirdParty(AnyPointer::Reader contact, kj::Rc<RpcClient> vine,
+                                      bool embargo) {
     KJ_SWITCH_ONEOF(connection) {
       KJ_CASE_ONEOF(state, Connected) {
         // Allocate temporary message to hold ThirdPartyCompletion. Unfortunately we need a temp
@@ -2326,7 +2327,7 @@ private:
           QuestionId questionId;
           auto& question = other.questions.next(questionId);
           question.isAwaitingReturn = true;
-          auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Own<RpcResponse>>>();
+          auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Rc<RpcResponse>>>();
           auto questionRef = kj::refcounted<QuestionRef>(other, questionId, kj::mv(paf.fulfiller));
           question.selfRef = *questionRef;
 
@@ -2349,13 +2350,13 @@ private:
           // Construct the ClientHook representing all this. We attach the vine to this promise so
           // that we drop it as soon as the Accept completes, which lets the introducer know that it
           // can finish out the Provide.
-          kj::Promise<kj::Own<ClientHook>> promise = paf.promise
+          kj::Promise<kj::Rc<ClientHook>> promise = paf.promise
               .then([q = kj::addRef(*questionRef), vine = kj::mv(vine)]
-                    (kj::Own<RpcResponse> response) {
+                    (kj::Rc<RpcResponse> response) {
             return ClientHook::from(response->getResults().getAs<Capability>());
           });
-          auto pipeline = kj::refcounted<PipelineClient>(other, kj::mv(questionRef), nullptr);
-          return kj::refcounted<PromiseClient>(other, kj::mv(pipeline), kj::mv(promise), kj::none);
+          auto pipeline = kj::rc<PipelineClient>(other, kj::mv(questionRef), nullptr);
+          return kj::rc<PromiseClient>(other, kj::mv(pipeline), kj::mv(promise), kj::none);
         } else {
           // We've been introduced to ourselves. A corresponding `Provide` message will come
           // directly to us via another connection.
@@ -2369,9 +2370,9 @@ private:
     KJ_UNREACHABLE;
   }
 
-  kj::Array<kj::Maybe<kj::Own<ClientHook>>> receiveCaps(List<rpc::CapDescriptor>::Reader capTable,
-                                                        kj::ArrayPtr<kj::OwnFd> fds) {
-    auto result = kj::heapArrayBuilder<kj::Maybe<kj::Own<ClientHook>>>(capTable.size());
+  kj::Array<kj::Maybe<kj::Rc<ClientHook>>> receiveCaps(List<rpc::CapDescriptor>::Reader capTable,
+                                                       kj::ArrayPtr<kj::OwnFd> fds) {
+    auto result = kj::heapArrayBuilder<kj::Maybe<kj::Rc<ClientHook>>>(capTable.size());
     for (auto cap: capTable) {
       result.add(receiveCap(cap, fds));
     }
@@ -2388,7 +2389,7 @@ private:
   public:
     inline QuestionRef(
         RpcConnectionState& connectionState, QuestionId id,
-        kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Promise<kj::Own<RpcResponse>>>>> fulfiller)
+        kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Promise<kj::Rc<RpcResponse>>>>> fulfiller)
         : connectionState(kj::addRef(connectionState)), id(id), fulfiller(kj::mv(fulfiller)) {}
 
     ~QuestionRef() noexcept {
@@ -2440,13 +2441,13 @@ private:
 
     inline QuestionId getId() const { return id; }
 
-    void fulfill(kj::Own<RpcResponse>&& response) {
+    void fulfill(kj::Rc<RpcResponse> response) {
       KJ_IF_SOME(f, fulfiller) {
         f->fulfill(kj::mv(response));
       }
     }
 
-    void fulfill(kj::Promise<kj::Own<RpcResponse>>&& promise) {
+    void fulfill(kj::Promise<kj::Rc<RpcResponse>>&& promise) {
       KJ_IF_SOME(f, fulfiller) {
         f->fulfill(kj::mv(promise));
       }
@@ -2473,13 +2474,13 @@ private:
   private:
     kj::Maybe<kj::Own<RpcConnectionState>> connectionState;
     QuestionId id;
-    kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Promise<kj::Own<RpcResponse>>>>> fulfiller;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Promise<kj::Rc<RpcResponse>>>>> fulfiller;
   };
 
   class RpcRequest final: public RequestHook {
   public:
     RpcRequest(RpcConnectionState& connectionState, VatNetworkBase::Connection& connection,
-               kj::Maybe<MessageSize> sizeHint, kj::Own<RpcClient>&& target)
+               kj::Maybe<MessageSize> sizeHint, kj::Rc<RpcClient> target)
         : RequestHook(connectionState.brand.get()),
           connectionState(kj::addRef(connectionState)),
           target(kj::mv(target)),
@@ -2536,9 +2537,9 @@ private:
         }
 
         auto appPromise = sendResult.promise.then(
-            [=](kj::Own<RpcResponse>&& response) {
+            [=](kj::Rc<RpcResponse>&& response) {
               auto reader = response->getResults();
-              return Response<AnyPointer>(reader, kj::mv(response));
+              return Response<AnyPointer>(reader, response.toOwn());
             });
 
         return RemotePromise<AnyPointer>(
@@ -2623,9 +2624,9 @@ private:
         sendResult = sendInternal(true);
       }
 
-      auto promise = sendResult.promise.then([](kj::Own<RpcResponse>&& response) {
+      auto promise = sendResult.promise.then([](kj::Rc<RpcResponse>&& response) {
         // Response should be null if `Return` handling code is correct.
-        KJ_ASSERT(!response);
+        KJ_ASSERT(response == nullptr);
       });
 
       QuestionId questionId = sendResult.questionRef->getId();
@@ -2641,7 +2642,7 @@ private:
   private:
     kj::Own<RpcConnectionState> connectionState;
 
-    kj::Own<RpcClient> target;
+    kj::Rc<RpcClient> target;
     kj::Own<OutgoingRpcMessage> message;
     BuilderCapabilityTable capTable;
     rpc::Call::Builder callBuilder;
@@ -2649,7 +2650,7 @@ private:
 
     struct SendInternalResult {
       kj::Own<QuestionRef> questionRef;
-      kj::Promise<kj::Own<RpcResponse>> promise = nullptr;
+      kj::Promise<kj::Rc<RpcResponse>> promise = nullptr;
     };
 
     struct SetupSendResult: public SendInternalResult {
@@ -2673,7 +2674,7 @@ private:
 
       // Make the QuestionRef and result promise.
       SendInternalResult result;
-      auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Own<RpcResponse>>>();
+      auto paf = kj::newPromiseAndFulfiller<kj::Promise<kj::Rc<RpcResponse>>>();
       result.questionRef = kj::refcounted<QuestionRef>(
           *connectionState, questionId, kj::mv(paf.fulfiller));
       question.selfRef = *result.questionRef;
@@ -2787,11 +2788,11 @@ private:
   class RpcPipeline final: public PipelineHook {
   public:
     RpcPipeline(RpcConnectionState& connectionState, kj::Own<QuestionRef>&& questionRef,
-                kj::Promise<kj::Own<RpcResponse>>&& redirectLaterParam)
+                kj::Promise<kj::Rc<RpcResponse>>&& redirectLaterParam)
         : connectionState(kj::addRef(connectionState)),
           redirectLater(redirectLaterParam.fork()),
           resolveSelfPromise(KJ_ASSERT_NONNULL(redirectLater).addBranch().then(
-              [this](kj::Own<RpcResponse>&& response) {
+              [this](kj::Rc<RpcResponse>&& response) {
                 resolve(kj::mv(response));
               }, [this](kj::Exception&& exception) {
                 resolve(kj::mv(exception));
@@ -2815,7 +2816,7 @@ private:
 
     // implements PipelineHook ---------------------------------------
 
-    kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+    kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
       auto copy = kj::heapArrayBuilder<PipelineOp>(ops.size());
       for (auto& op: ops) {
         copy.add(op);
@@ -2823,53 +2824,53 @@ private:
       return getPipelinedCap(copy.finish());
     }
 
-    kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
+    kj::Rc<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
       return clientMap.findOrCreate(ops.asPtr(), [&]() {
         if (state.is<Waiting>()) {
           // Wrap a PipelineClient in a PromiseClient.
-          auto pipelineClient = kj::refcounted<PipelineClient>(
+          auto pipelineClient = kj::rc<PipelineClient>(
               *connectionState, kj::addRef(*state.get<Waiting>()), kj::heapArray(ops.asPtr()));
 
           KJ_IF_SOME(r, redirectLater) {
             auto resolutionPromise = r.addBranch().then(
-                [ops = kj::heapArray(ops.asPtr())](kj::Own<RpcResponse>&& response) {
+                [ops = kj::heapArray(ops.asPtr())](kj::Rc<RpcResponse>&& response) {
                   return response->getResults().getPipelinedCap(kj::mv(ops));
                 });
 
-            return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
+            return kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>>::Entry {
               kj::mv(ops),
-              kj::refcounted<PromiseClient>(
+              kj::rc<PromiseClient>(
                   *connectionState, kj::mv(pipelineClient), kj::mv(resolutionPromise), kj::none)
             };
           } else {
             // Oh, this pipeline will never get redirected, so just return the PipelineClient.
-            return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
+            return kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>>::Entry {
               kj::mv(ops), kj::mv(pipelineClient)
             };
           }
         } else if (state.is<Resolved>()) {
           auto pipelineClient = state.get<Resolved>()->getResults().getPipelinedCap(ops);
-          return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
+          return kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>>::Entry {
             kj::mv(ops), kj::mv(pipelineClient)
           };
         } else {
-          return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
+          return kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>>::Entry {
             kj::mv(ops), newBrokenCap(state.get<Broken>().clone())
           };
         }
-      })->addRef();
+      }).addRef();
     }
 
   private:
     kj::Own<RpcConnectionState> connectionState;
-    kj::Maybe<kj::ForkedPromise<kj::Own<RpcResponse>>> redirectLater;
+    kj::Maybe<kj::ForkedPromise<kj::Rc<RpcResponse>>> redirectLater;
 
     typedef kj::Own<QuestionRef> Waiting;
-    typedef kj::Own<RpcResponse> Resolved;
+    typedef kj::Rc<RpcResponse> Resolved;
     typedef kj::Exception Broken;
     kj::OneOf<Waiting, Resolved, Broken> state;
 
-    kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>> clientMap;
+    kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>> clientMap;
     // See QueuedPipeline::clientMap in capability.c++ for a discussion of why we must memoize
     // the results of getPipelinedCap(). RpcPipeline has a similar problem when a capability we
     // return is later subject to an embargo. It's important that the embargo is correctly applied
@@ -2879,7 +2880,7 @@ private:
     // ensure the continuation is not still running.
     kj::Promise<void> resolveSelfPromise;
 
-    void resolve(kj::Own<RpcResponse>&& response) {
+    void resolve(kj::Rc<RpcResponse> response) {
       KJ_ASSERT(state.is<Waiting>(), "Already resolved?");
       state.init<Resolved>(kj::mv(response));
     }
@@ -2890,18 +2891,19 @@ private:
     }
   };
 
-  class RpcResponse: public ResponseHook {
+  class RpcResponse: public ResponseHook, public kj::Refcounted {
   public:
     virtual AnyPointer::Reader getResults() = 0;
-    virtual kj::Own<RpcResponse> addRef() = 0;
+
+    inline kj::Rc<RpcResponse> addRef() { return addRefToThis(); }
   };
 
-  class RpcResponseImpl final: public RpcResponse, public kj::Refcounted {
+  class RpcResponseImpl final: public RpcResponse {
   public:
     RpcResponseImpl(RpcConnectionState& connectionState,
                     kj::Own<QuestionRef>&& questionRef,
                     kj::Own<IncomingRpcMessage>&& message,
-                    kj::Array<kj::Maybe<kj::Own<ClientHook>>> capTableArray,
+                    kj::Array<kj::Maybe<kj::Rc<ClientHook>>> capTableArray,
                     AnyPointer::Reader results)
         : connectionState(kj::addRef(connectionState)),
           message(kj::mv(message)),
@@ -2911,10 +2913,6 @@ private:
 
     AnyPointer::Reader getResults() override {
       return reader;
-    }
-
-    kj::Own<RpcResponse> addRef() override {
-      return kj::addRef(*this);
     }
 
   private:
@@ -3016,21 +3014,21 @@ private:
     }
 
     struct Resolution {
-      kj::Own<ClientHook> returnedCap;
+      kj::Rc<ClientHook> returnedCap;
       // The capability that appeared in the response message in this slot.
 
-      kj::Own<ClientHook> unwrapped;
+      kj::Rc<ClientHook> unwrapped;
       // Exactly what `getInnermostClient(returnedCap)` produced at the time that the return
       // message was encoded.
     };
 
     Resolution getResolutionAtReturnTime(kj::ArrayPtr<const PipelineOp> ops) {
       auto returnedCap = getResultsBuilder().asReader().getPipelinedCap(ops);
-      kj::Own<ClientHook> unwrapped;
+      kj::Rc<ClientHook> unwrapped;
       KJ_IF_SOME(u, resolutionsAtReturnTime.find(returnedCap.get())) {
-        unwrapped = u->addRef();
+        unwrapped = u.addRef();
       } else {
-        unwrapped = returnedCap->addRef();
+        unwrapped = returnedCap.addRef();
       }
       return { kj::mv(returnedCap), kj::mv(unwrapped) };
     }
@@ -3041,7 +3039,7 @@ private:
     BuilderCapabilityTable capTable;
     rpc::Payload::Builder payload;
 
-    kj::HashMap<ClientHook*, kj::Own<ClientHook>> resolutionsAtReturnTime;
+    kj::HashMap<ClientHook*, kj::Rc<ClientHook>> resolutionsAtReturnTime;
     // For each capability in `capTable` as of the time when the call returned, this map stores
     // the result of calling `getInnermostClient()` on that capability. This is needed in order
     // to solve the Tribble 4-way race condition described in the documentation for `Disembargo`
@@ -3052,7 +3050,7 @@ private:
   };
 
   class LocallyRedirectedRpcResponse final
-      : public RpcResponse, public RpcServerResponse, public kj::Refcounted{
+      : public RpcResponse, public RpcServerResponse {
   public:
     LocallyRedirectedRpcResponse(kj::Maybe<MessageSize> sizeHint)
         : message(sizeHint.map([](MessageSize size) { return size.wordCount; })
@@ -3064,10 +3062,6 @@ private:
 
     AnyPointer::Reader getResults() override {
       return message.getRoot<AnyPointer>();
-    }
-
-    kj::Own<RpcResponse> addRef() override {
-      return kj::addRef(*this);
     }
 
   private:
@@ -3084,16 +3078,16 @@ private:
   public:
     PostReturnRpcPipeline(kj::Rc<PipelineHook> inner,
                           RpcServerResponseImpl& response,
-                          kj::Own<RpcCallContext> context)
+                          kj::Rc<RpcCallContext> context)
         : inner(kj::mv(inner)), response(response), context(kj::mv(context)) {}
 
-    kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+    kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
       auto resolved = response.getResolutionAtReturnTime(ops);
       auto original = inner->getPipelinedCap(ops);
       return getResolutionAtReturnTime(kj::mv(original), kj::mv(resolved));
     }
 
-    kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
+    kj::Rc<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
       auto resolved = response.getResolutionAtReturnTime(ops);
       auto original = inner->getPipelinedCap(kj::mv(ops));
       return getResolutionAtReturnTime(kj::mv(original), kj::mv(resolved));
@@ -3102,10 +3096,10 @@ private:
   private:
     kj::Rc<PipelineHook> inner;
     RpcServerResponseImpl& response;
-    kj::Own<RpcCallContext> context;  // owns `response`
+    kj::Rc<RpcCallContext> context;  // owns `response`
 
-    static kj::Own<ClientHook> getResolutionAtReturnTime(
-        kj::Own<ClientHook> original, RpcServerResponseImpl::Resolution resolution) {
+    static kj::Rc<ClientHook> getResolutionAtReturnTime(
+        kj::Rc<ClientHook> original, RpcServerResponseImpl::Resolution resolution) {
       // Wait for `original` to resolve to `resolution.returnedCap`, then return
       // `resolution.unwrapped`.
 
@@ -3123,13 +3117,13 @@ private:
       KJ_IF_SOME(p, ptr->whenMoreResolved()) {
         return newLocalPromiseClient(p.then(
             [original = kj::mv(original), resolution = kj::mv(resolution)]
-            (kj::Own<ClientHook> r) mutable {
+            (kj::Rc<ClientHook> r) mutable {
           return getResolutionAtReturnTime(kj::mv(r), kj::mv(resolution));
         }));
       } else if (ptr->isError() || ptr->isNull()) {
         // This is already a broken capability, the error probably explains what went wrong. In
         // any case, message ordering is irrelevant here since all calls will throw anyway.
-        return ptr->addRef();
+        return ptr == original.get() ? kj::mv(original) : ptr->addRef();
       } else {
         return newBrokenCap(
             "An RPC call's capnp::PipelineHook object resolved a pipelined capability to a "
@@ -3140,11 +3134,11 @@ private:
     }
   };
 
-  class RpcCallContext final: public CallContextHook, public kj::Refcounted {
+  class RpcCallContext final: public CallContextHook {
   public:
     RpcCallContext(RpcConnectionState& connectionState, AnswerId answerId,
                    kj::Own<IncomingRpcMessage>&& request,
-                   kj::Array<kj::Maybe<kj::Own<ClientHook>>> capTableArray,
+                   kj::Array<kj::Maybe<kj::Rc<ClientHook>>> capTableArray,
                    const AnyPointer::Reader& params,
                    bool redirectResults, uint64_t interfaceId, uint16_t methodId,
                    ClientHook::CallHints hints)
@@ -3214,7 +3208,7 @@ private:
       }
     }
 
-    kj::Own<RpcResponse> consumeRedirectedResponse() {
+    kj::Rc<RpcResponse> consumeRedirectedResponse() {
       KJ_ASSERT(redirectResults);
 
       if (response == kj::none) getResults(MessageSize{0, 0});  // force initialization of response
@@ -3282,7 +3276,7 @@ private:
           // consistent with whatever the result caps resolved to as of the time the return was sent.
           answer.pipeline = answer.pipeline.map([&](kj::Rc<PipelineHook>& inner) {
             return kj::rc<PostReturnRpcPipeline>(
-                kj::mv(inner), responseImpl, kj::addRef(*this));
+                kj::mv(inner), responseImpl, addRefToThis());
           });
         }
       }
@@ -3369,7 +3363,7 @@ private:
         kj::Own<RpcServerResponse> response;
 
         if (redirectResults || !connectionState->connection.is<Connected>()) {
-          response = kj::refcounted<LocallyRedirectedRpcResponse>(sizeHint);
+          response = kj::rc<LocallyRedirectedRpcResponse>(sizeHint).toOwn();
         } else {
           auto message = connectionState->connection.get<Connected>().connection
               ->newOutgoingMessage(
@@ -3457,9 +3451,6 @@ private:
       auto paf = kj::newPromiseAndFulfiller<AnyPointer::Pipeline>();
       tailCallPipelineFulfiller = kj::mv(paf.fulfiller);
       return kj::mv(paf.promise);
-    }
-    kj::Own<CallContextHook> addRef() override {
-      return kj::addRef(*this);
     }
 
   private:
@@ -3779,19 +3770,19 @@ private:
 
   class SingleCapPipeline: public PipelineHook {
   public:
-    SingleCapPipeline(kj::Own<ClientHook>&& cap)
+    SingleCapPipeline(kj::Rc<ClientHook> cap)
         : cap(kj::mv(cap)) {}
 
-    kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+    kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
       if (ops.size() == 0) {
-        return cap->addRef();
+        return cap.addRef();
       } else {
         return newBrokenCap("Invalid pipeline transform.");
       }
     }
 
   private:
-    kj::Own<ClientHook> cap;
+    kj::Rc<ClientHook> cap;
   };
 
   void handleBootstrap(kj::Own<IncomingRpcMessage>&& message,
@@ -3810,7 +3801,7 @@ private:
     rpc::Return::Builder ret = response->getBody().getAs<rpc::Message>().initReturn();
     ret.setAnswerId(answerId);
 
-    kj::Own<ClientHook> capHook;
+    kj::Rc<ClientHook> capHook;
     kj::Array<ExportId> resultExports;
     KJ_DEFER(releaseExports(resultExports));  // in case something goes wrong
 
@@ -3832,7 +3823,7 @@ private:
       auto capTableArray = capTable.getTable();
       KJ_DASSERT(capTableArray.size() == 1);
       OutgoingFds fds;
-      kj::HashMap<ClientHook*, kj::Own<ClientHook>> resolutionsAtReturnTime;
+      kj::HashMap<ClientHook*, kj::Rc<ClientHook>> resolutionsAtReturnTime;
       resultExports = writeDescriptors(capTableArray, payload, fds, resolutionsAtReturnTime);
       response->setFds(fds.release());
       capHook = kj::mv(KJ_ASSERT_NONNULL(capTableArray[0]));
@@ -3843,8 +3834,8 @@ private:
       // regular call returns.
       //
       // This single line of code represents two hours of my life.
-      KJ_IF_SOME(replacement, resolutionsAtReturnTime.find(capHook)) {
-        capHook = replacement->addRef();
+      KJ_IF_SOME(replacement, resolutionsAtReturnTime.find(capHook.get())) {
+        capHook = replacement.addRef();
       }
     })) {
       fromException(exception, ret.initException());
@@ -3864,7 +3855,7 @@ private:
   }
 
   void handleCall(kj::Own<IncomingRpcMessage>&& message, const rpc::Call::Reader& call) {
-    kj::Own<ClientHook> capability = getMessageTarget(call.getTarget());
+    kj::Rc<ClientHook> capability = getMessageTarget(call.getTarget());
 
     bool redirectResults;
     switch (call.getSendResultsTo().which()) {
@@ -3889,7 +3880,7 @@ private:
     // useful in practice and would be complicated to handle "correctly".
     if (redirectResults) hints.onlyPromisePipeline = false;
 
-    auto context = kj::refcounted<RpcCallContext>(
+    auto context = kj::rc<RpcCallContext>(
         *this, answerId, kj::mv(message), kj::mv(capTableArray), payload.getContent(),
         redirectResults, call.getInterfaceId(), call.getMethodId(), hints);
 
@@ -3903,7 +3894,7 @@ private:
     }
 
     auto promiseAndPipeline = startCall(
-        call.getInterfaceId(), call.getMethodId(), kj::mv(capability), context->addRef(), hints);
+        call.getInterfaceId(), call.getMethodId(), kj::mv(capability), context.addRef(), hints);
 
     // Things may have changed -- in particular if startCall() immediately called
     // context->directTailCall().
@@ -3948,7 +3939,7 @@ private:
 
   ClientHook::VoidPromiseAndPipeline startCall(
       uint64_t interfaceId, uint64_t methodId,
-      kj::Own<ClientHook>&& capability, kj::Own<CallContextHook>&& context,
+      kj::Rc<ClientHook> capability, kj::Rc<CallContextHook> context,
       ClientHook::CallHints hints) {
     KJ_TRY {
       return capability->call(interfaceId, methodId, kj::mv(context), hints);
@@ -3971,11 +3962,11 @@ private:
     }
   }
 
-  kj::Own<ClientHook> getMessageTarget(const rpc::MessageTarget::Reader& target) {
+  kj::Rc<ClientHook> getMessageTarget(const rpc::MessageTarget::Reader& target) {
     switch (target.which()) {
       case rpc::MessageTarget::IMPORTED_CAP: {
         KJ_IF_SOME(exp, exports.find(target.getImportedCap())) {
-          return exp.clientHook->addRef();
+          return exp.clientHook.addRef();
         } else {
           KJ_FAIL_REQUIRE("Message target is not a current export ID.");
         }
@@ -4066,7 +4057,7 @@ private:
 
             auto payload = ret.getResults();
             auto capTableArray = receiveCaps(payload.getCapTable(), message->getAttachedFds());
-            questionRef.fulfill(kj::refcounted<RpcResponseImpl>(
+            questionRef.fulfill(kj::rc<RpcResponseImpl>(
                 *this, kj::addRef(questionRef), kj::mv(message),
                 kj::mv(capTableArray), payload.getContent()));
             break;
@@ -4088,7 +4079,7 @@ private:
                 "`Return` had `resultsSentElsewhere` but this was not a tail call.");
 
             // Tail calls are fulfilled with a null pointer.
-            questionRef.fulfill(kj::Own<RpcResponse>());
+            questionRef.fulfill(kj::Rc<RpcResponse>());
             break;
 
           case rpc::Return::TAKE_FROM_OTHER_QUESTION:
@@ -4223,7 +4214,7 @@ private:
   // Level 1
 
   void handleResolve(kj::Own<IncomingRpcMessage>&& message, const rpc::Resolve::Reader& resolve) {
-    kj::Own<ClientHook> replacement;
+    kj::Rc<ClientHook> replacement;
     kj::Maybe<kj::Exception> exception;
 
     // Extract the replacement capability.
@@ -4275,7 +4266,7 @@ private:
       exp.refcount -= refcount;
       if (exp.refcount == 0) {
         if (exp.canonical) {
-          KJ_ASSERT(exportsByCap.erase(exp.clientHook));
+          KJ_ASSERT(exportsByCap.erase(exp.clientHook.get()));
         }
         exports.erase(id, exp);
         checkIfBecameIdle();
@@ -4295,7 +4286,7 @@ private:
     auto context = disembargo.getContext();
     switch (context.which()) {
       case rpc::Disembargo::Context::SENDER_LOOPBACK: {
-        kj::Own<ClientHook> target = getMessageTarget(disembargo.getTarget());
+        kj::Rc<ClientHook> target = getMessageTarget(disembargo.getTarget());
 
         EmbargoId embargoId = context.getSenderLoopback();
 
@@ -4472,10 +4463,10 @@ private:
     struct Provide {
       // Exchanged content for a Provide/Accept operation.
 
-      kj::Own<ClientHook> client;
+      kj::Rc<ClientHook> client;
       kj::HashMap<kj::Array<byte>, ThirdPartyEmbargo> embargoes;
 
-      explicit Provide(kj::Own<ClientHook> client): client(kj::mv(client)) {}
+      explicit Provide(kj::Rc<ClientHook> client): client(kj::mv(client)) {}
       ~Provide() noexcept(false) {
         for (auto& e: embargoes) {
           if (e.value.fulfiller->isWaiting()) {
@@ -4510,7 +4501,7 @@ private:
       return;
     }
 
-    kj::Own<ClientHook> target = getMessageTarget(provide.getTarget());
+    kj::Rc<ClientHook> target = getMessageTarget(provide.getTarget());
     auto xchgValue = kj::rc<ThirdPartyExchangeValue>();
     xchgValue->value.init<ThirdPartyExchangeValue::Provide>(kj::mv(target));
 
@@ -4534,11 +4525,11 @@ private:
     public:
       ProvidePipelineHook(kj::Own<void> awaiter): awaiter(kj::mv(awaiter)) {}
 
-      kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+      kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
         return newBrokenCap(KJ_EXCEPTION(FAILED, "can't pipeline on a Provide operation"));
       }
 
-      kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
+      kj::Rc<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
         return newBrokenCap(KJ_EXCEPTION(FAILED, "can't pipeline on a Provide operation"));
       }
 
@@ -4559,8 +4550,8 @@ private:
     auto& answer = KJ_ASSERT_NONNULL(answers.create(answerId),
                                      "questionId is already in use", answerId);
 
-    auto context = kj::refcounted<RpcCallContext>(*this, answerId);
-    answer.callContext = context;
+    auto context = kj::rc<RpcCallContext>(*this, answerId);
+    answer.callContext = *context;
 
     // Hack:  Both the success and error continuations need to use the context.  We could
     //   refcount, but both will be destroyed at the same time anyway.
@@ -4571,12 +4562,12 @@ private:
       embargoId = kj::heapArray<byte>(accept.getEmbargo());
     }
 
-    kj::ForkedPromise<kj::Own<ClientHook>> promise =
+    kj::ForkedPromise<kj::Rc<ClientHook>> promise =
         doAccept(connection.get<Connected>(), accept.getProvision(), kj::mv(embargoId)).fork();
 
     // Set `answer.task` to a promise that eventually sends `Return`.
     answer.task = promise.addBranch()
-        .then([context = kj::mv(context)](kj::Own<ClientHook> cap) mutable {
+        .then([context = kj::mv(context)](kj::Rc<ClientHook> cap) mutable {
       context->getResults(MessageSize {4, 1}).setAs<Capability>(Capability::Client(kj::mv(cap)));
       context->sendReturn();
     }, [&contextRef](kj::Exception&& exception) {
@@ -4591,7 +4582,7 @@ private:
         newLocalPromiseClient(promise.addBranch()));
   }
 
-  kj::Promise<kj::Own<ClientHook>> doAccept(
+  kj::Promise<kj::Rc<ClientHook>> doAccept(
       Connected& connectedState, AnyPointer::Reader thirdPartyCompletion,
       kj::Maybe<kj::Array<byte>> embargoId) {
     // `connectedState` and `thirdPartyCompletion` are temporary, can't pass them to a coroutine.
@@ -4602,7 +4593,7 @@ private:
     return doAccept(kj::mv(completionPromise), kj::mv(embargoId));
   }
 
-  kj::Promise<kj::Own<ClientHook>> doAccept(
+  kj::Promise<kj::Rc<ClientHook>> doAccept(
       kj::Promise<kj::Rc<kj::Refcounted>> completionPromise,
       kj::Maybe<kj::Array<byte>> embargoId) {
     // Part of handleAccept() implementation that benefits greatly from coroutines.
@@ -4625,7 +4616,7 @@ private:
       provide.embargoes.erase(e);
     }
 
-    co_return provide.client->addRef();
+    co_return provide.client.addRef();
   }
 };
 
