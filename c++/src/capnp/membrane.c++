@@ -33,7 +33,7 @@ namespace {
 static const char DUMMY = 0;
 static constexpr const void* MEMBRANE_BRAND = &DUMMY;
 
-kj::Own<ClientHook> membrane(kj::Own<ClientHook> inner, MembranePolicy& policy, bool reverse);
+kj::Rc<ClientHook> membrane(kj::Rc<ClientHook> inner, MembranePolicy& policy, bool reverse);
 
 class MembraneCapTableReader final: public _::CapTableReader {
 public:
@@ -63,10 +63,10 @@ public:
     return reader.imbue(this);
   }
 
-  kj::Maybe<kj::Own<ClientHook>> extractCap(uint index) override {
+  kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override {
     // The underlying message is inside the membrane, and we're pulling a cap out of it. Therefore,
     // we want to wrap the extracted capability in the membrane.
-    return inner->extractCap(index).map([this](kj::Own<ClientHook>&& cap) {
+    return inner->extractCap(index).map([this](kj::Rc<ClientHook>&& cap) {
       return membrane(kj::mv(cap), policy, reverse);
     });
   }
@@ -95,15 +95,15 @@ public:
     return AnyPointer::Builder(pointerBuilder.imbue(inner));
   }
 
-  kj::Maybe<kj::Own<ClientHook>> extractCap(uint index) override {
+  kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override {
     // The underlying message is inside the membrane, and we're pulling a cap out of it. Therefore,
     // we want to wrap the extracted capability in the membrane.
-    return inner->extractCap(index).map([this](kj::Own<ClientHook>&& cap) {
+    return inner->extractCap(index).map([this](kj::Rc<ClientHook>&& cap) {
       return membrane(kj::mv(cap), policy, reverse);
     });
   }
 
-  uint injectCap(kj::Own<ClientHook>&& cap) override {
+  uint injectCap(kj::Rc<ClientHook> cap) override {
     // The underlying message is inside the membrane, and we're inserting a cap from outside into
     // it. Therefore we want to add a reverse membrane.
     return inner->injectCap(membrane(kj::mv(cap), policy, !reverse));
@@ -125,11 +125,11 @@ public:
       kj::Rc<PipelineHook> inner, kj::Rc<MembranePolicy> policy, bool reverse)
       : inner(kj::mv(inner)), policy(kj::mv(policy)), reverse(reverse) {}
 
-  kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+  kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
     return membrane(inner->getPipelinedCap(ops), *policy, reverse);
   }
 
-  kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
+  kj::Rc<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
     return membrane(inner->getPipelinedCap(kj::mv(ops)), *policy, reverse);
   }
 
@@ -256,9 +256,9 @@ private:
   MembraneCapTableBuilder capTable;
 };
 
-class MembraneCallContextHook final: public CallContextHook, public kj::Refcounted {
+class MembraneCallContextHook final: public CallContextHook {
 public:
-  MembraneCallContextHook(kj::Own<CallContextHook>&& inner,
+  MembraneCallContextHook(kj::Rc<CallContextHook> inner,
                           kj::Rc<MembranePolicy> policy, bool reverse)
       : inner(kj::mv(inner)), policy(kj::mv(policy)), reverse(reverse),
         paramsCapTable(*this->policy, reverse),
@@ -316,12 +316,8 @@ public:
     };
   }
 
-  kj::Own<CallContextHook> addRef() override {
-    return kj::addRef(*this);
-  }
-
 private:
-  kj::Own<CallContextHook> inner;
+  kj::Rc<CallContextHook> inner;
   kj::Rc<MembranePolicy> policy;
   bool reverse;
 
@@ -335,9 +331,9 @@ private:
 
 }  // namespace
 
-class MembraneHook final: public ClientHook, public kj::Refcounted {
+class MembraneHook final: public ClientHook {
 public:
-  MembraneHook(kj::Own<ClientHook>&& inner, kj::Rc<MembranePolicy> policyParam, bool reverse)
+  MembraneHook(kj::Rc<ClientHook> inner, kj::Rc<MembranePolicy> policyParam, bool reverse)
       : ClientHook(MEMBRANE_BRAND), inner(kj::mv(inner)), policy(kj::mv(policyParam)),
         reverse(reverse) {
     KJ_IF_SOME(r, policy->onRevoked()) {
@@ -357,7 +353,7 @@ public:
     }
   }
 
-  static kj::Own<ClientHook> wrap(ClientHook& cap, MembranePolicy& policy, bool reverse) {
+  static kj::Rc<ClientHook> wrap(ClientHook& cap, MembranePolicy& policy, bool reverse) {
     if (cap.isBrand(MEMBRANE_BRAND)) {
       auto& otherMembrane = kj::downcast<MembraneHook>(cap);
       auto& rootPolicy = policy.rootPolicy();
@@ -365,7 +361,7 @@ public:
           otherMembrane.reverse == !reverse) {
         // Capability that passed across the membrane one way is now passing back the other way.
         // Unwrap it rather than double-wrap it.
-        Capability::Client unwrapped(otherMembrane.inner->addRef());
+        Capability::Client unwrapped(otherMembrane.inner.addRef());
         return ClientHook::from(
             reverse ? rootPolicy.importInternal(kj::mv(unwrapped), *otherMembrane.policy, policy)
                     : rootPolicy.exportExternal(kj::mv(unwrapped), *otherMembrane.policy, policy));
@@ -380,14 +376,14 @@ public:
       auto result = ClientHook::from(
           reverse ? policy.importExternal(Capability::Client(cap.addRef()))
                   : policy.exportInternal(Capability::Client(cap.addRef())));
-      slot = result;
+      slot = result.get();
       return result;
     } else {
       return slot->addRef();
     }
   }
 
-  static kj::Own<ClientHook> wrap(kj::Own<ClientHook> cap, MembranePolicy& policy, bool reverse) {
+  static kj::Rc<ClientHook> wrap(kj::Rc<ClientHook> cap, MembranePolicy& policy, bool reverse) {
     if (cap->isBrand(MEMBRANE_BRAND)) {
       auto& otherMembrane = kj::downcast<MembraneHook>(*cap);
       auto& rootPolicy = policy.rootPolicy();
@@ -395,7 +391,7 @@ public:
           otherMembrane.reverse == !reverse) {
         // Capability that passed across the membrane one way is now passing back the other way.
         // Unwrap it rather than double-wrap it.
-        Capability::Client unwrapped(otherMembrane.inner->addRef());
+        Capability::Client unwrapped(otherMembrane.inner.addRef());
         return ClientHook::from(
             reverse ? rootPolicy.importInternal(kj::mv(unwrapped), *otherMembrane.policy, policy)
                     : rootPolicy.exportExternal(kj::mv(unwrapped), *otherMembrane.policy, policy));
@@ -410,7 +406,7 @@ public:
       auto result = ClientHook::from(
           reverse ? policy.importExternal(Capability::Client(kj::mv(cap)))
                   : policy.exportInternal(Capability::Client(kj::mv(cap))));
-      slot = result;
+      slot = result.get();
       return result;
     } else {
       return slot->addRef();
@@ -425,8 +421,8 @@ public:
     }
 
     auto redirect = reverse
-        ? policy->outboundCall(interfaceId, methodId, Capability::Client(inner->addRef()))
-        : policy->inboundCall(interfaceId, methodId, Capability::Client(inner->addRef()));
+        ? policy->outboundCall(interfaceId, methodId, Capability::Client(inner.addRef()))
+        : policy->inboundCall(interfaceId, methodId, Capability::Client(inner.addRef()));
     KJ_IF_SOME(r, redirect) {
       if (policy->shouldResolveBeforeRedirecting()) {
         // The policy says that *if* this capability points into the membrane, then we want to
@@ -449,15 +445,15 @@ public:
   }
 
   VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                              kj::Own<CallContextHook>&& context,
+                              kj::Rc<CallContextHook> context,
                               CallHints hints) override {
     KJ_IF_SOME(r, resolved) {
       return r->call(interfaceId, methodId, kj::mv(context), hints);
     }
 
     auto redirect = reverse
-        ? policy->outboundCall(interfaceId, methodId, Capability::Client(inner->addRef()))
-        : policy->inboundCall(interfaceId, methodId, Capability::Client(inner->addRef()));
+        ? policy->outboundCall(interfaceId, methodId, Capability::Client(inner.addRef()))
+        : policy->inboundCall(interfaceId, methodId, Capability::Client(inner.addRef()));
     KJ_IF_SOME(r, redirect) {
       if (policy->shouldResolveBeforeRedirecting()) {
         // The policy says that *if* this capability points into the membrane, then we want to
@@ -474,7 +470,7 @@ public:
     } else {
       // !reverse because calls to the CallContext go in the opposite direction.
       auto result = inner->call(interfaceId, methodId,
-          kj::refcounted<MembraneCallContextHook>(kj::mv(context), policy.addRef(), !reverse),
+          kj::rc<MembraneCallContextHook>(kj::mv(context), policy.addRef(), !reverse),
           hints);
 
       if (hints.onlyPromisePipeline) {
@@ -497,7 +493,7 @@ public:
     }
 
     KJ_IF_SOME(newInner, inner->getResolved()) {
-      kj::Own<ClientHook> newResolved = wrap(newInner, *policy, reverse);
+      kj::Rc<ClientHook> newResolved = wrap(newInner, *policy, reverse);
       ClientHook& result = *newResolved;
       resolved = kj::mv(newResolved);
       return result;
@@ -506,35 +502,31 @@ public:
     }
   }
 
-  kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+  kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
     KJ_IF_SOME(r, resolved) {
-      return kj::Promise<kj::Own<ClientHook>>(r.get()->addRef());
+      return kj::Promise<kj::Rc<ClientHook>>(r.addRef());
     }
 
     KJ_IF_SOME(promise, inner->whenMoreResolved()) {
       KJ_IF_SOME(r, policy->onRevoked()) {
-        promise = promise.exclusiveJoin(r.then([]() -> kj::Own<ClientHook> {
+        promise = promise.exclusiveJoin(r.then([]() -> kj::Rc<ClientHook> {
           KJ_FAIL_REQUIRE("onRevoked() promise resolved; it should only reject");
         }));
       }
 
-      return promise.then([this](kj::Own<ClientHook>&& newInner) {
+      return promise.then([this](kj::Rc<ClientHook>&& newInner) {
         // There's a chance resolved was set by getResolved() or a concurrent whenMoreResolved()
         // while we yielded the event loop. If the inner ClientHook is maintaining the contract,
         // then resolved would already be set to newInner after wrapping in a MembraneHook.
         KJ_IF_SOME(r, resolved) {
-          return r->addRef();
+          return r.addRef();
         } else {
-          return resolved.emplace(wrap(*newInner, *policy, reverse))->addRef();
+          return resolved.emplace(wrap(kj::mv(newInner), *policy, reverse)).addRef();
         }
       });
     } else {
       return kj::none;
     }
-  }
-
-  kj::Own<ClientHook> addRef() override {
-    return kj::addRef(*this);
   }
 
   kj::Maybe<int> getFd() override {
@@ -555,11 +547,11 @@ public:
 #endif
 
 private:
-  kj::Own<ClientHook> inner;
+  kj::Rc<ClientHook> inner;
   kj::Rc<MembranePolicy> policy;
   bool reverse;
   bool revoked = false;
-  kj::Maybe<kj::Own<ClientHook>> resolved;
+  kj::Maybe<kj::Rc<ClientHook>> resolved;
   kj::Promise<void> revocationTask = nullptr;
 
   void removeFromMap() noexcept {
@@ -575,19 +567,19 @@ private:
 
 namespace {
 
-kj::Own<ClientHook> membrane(kj::Own<ClientHook> inner, MembranePolicy& policy, bool reverse) {
+kj::Rc<ClientHook> membrane(kj::Rc<ClientHook> inner, MembranePolicy& policy, bool reverse) {
   return MembraneHook::wrap(kj::mv(inner), policy, reverse);
 }
 
 }  // namespace
 
 Capability::Client MembranePolicy::importExternal(Capability::Client external) {
-  return Capability::Client(kj::refcounted<MembraneHook>(
+  return Capability::Client(kj::rc<MembraneHook>(
       ClientHook::from(kj::mv(external)), addRefToThis(), true));
 }
 
 Capability::Client MembranePolicy::exportInternal(Capability::Client internal) {
-  return Capability::Client(kj::refcounted<MembraneHook>(
+  return Capability::Client(kj::rc<MembraneHook>(
       ClientHook::from(kj::mv(internal)), addRefToThis(), false));
 }
 

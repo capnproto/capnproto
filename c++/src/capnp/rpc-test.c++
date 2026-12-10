@@ -109,7 +109,7 @@ public:
 
           auto capTable = payload.getCapTable();
           ReaderCapabilityTable capTableReader(
-              KJ_MAP(i, kj::range(0, capTable.size())) -> kj::Maybe<kj::Own<ClientHook>> {
+              KJ_MAP(i, kj::range(0, capTable.size())) -> kj::Maybe<kj::Rc<ClientHook>> {
             return newBrokenCap("fake");
           });
 
@@ -147,7 +147,7 @@ public:
 
           auto capTable = payload.getCapTable();
           ReaderCapabilityTable capTableReader(
-              KJ_MAP(i, kj::range(0, capTable.size())) -> kj::Maybe<kj::Own<ClientHook>> {
+              KJ_MAP(i, kj::range(0, capTable.size())) -> kj::Maybe<kj::Rc<ClientHook>> {
             return newBrokenCap("fake");
           });
 

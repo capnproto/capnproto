@@ -349,19 +349,19 @@ void BuilderArena::reportReadLimitReached() {
   KJ_FAIL_ASSERT("Read limit reached for BuilderArena, but it should have been unlimited.");
 }
 
-kj::Maybe<kj::Own<ClientHook>> BuilderArena::LocalCapTable::extractCap(uint index) {
+kj::Maybe<kj::Rc<ClientHook>> BuilderArena::LocalCapTable::extractCap(uint index) {
 #if CAPNP_LITE
   KJ_UNIMPLEMENTED("no cap tables in lite mode");
 #else
   if (index < capTable.size()) {
-    return capTable[index].map([](kj::Own<ClientHook>& cap) { return cap->addRef(); });
+    return capTable[index].map([](kj::Rc<ClientHook>& cap) { return cap.addRef(); });
   } else {
     return kj::none;
   }
 #endif
 }
 
-uint BuilderArena::LocalCapTable::injectCap(kj::Own<ClientHook>&& cap) {
+uint BuilderArena::LocalCapTable::injectCap(kj::Rc<ClientHook> cap) {
 #if CAPNP_LITE
   KJ_UNIMPLEMENTED("no cap tables in lite mode");
 #else
