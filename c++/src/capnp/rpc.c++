@@ -3291,9 +3291,19 @@ private:
       KJ_ASSERT(!redirectResults);
       KJ_ASSERT(!hints.onlyPromisePipeline);
       if (isFirstResponder()) {
-        // Do not allow releasing the pipeline because we want pipelined calls to propagate the
-        // exception rather than fail with a "no such field" exception.
+        // Swap out the server's pipeline for a broken pipeline carrying `exception` so late
+        // pipelined calls still propagate `exception`, without keeping the server's pipeline hook
+        // (or any membrane wrapping it) alive until `Finish` arrives. Destroy the old pipeline
+        // after `cleanupAnswerTable()` so any side effects observe consistent connection state.
+        kj::Maybe<kj::Rc<PipelineHook>> oldPipeline;
         KJ_DEFER(cleanupAnswerTable(nullptr, false));
+        if (!receivedFinish) {
+          auto& answer = KJ_ASSERT_NONNULL(connectionState->answers.find(answerId));
+          if (answer.pipeline != kj::none) {
+            oldPipeline = kj::mv(answer.pipeline);
+            answer.pipeline = newBrokenPipeline(exception.clone());
+          }
+        }
 
         if (connectionState->connection.is<Connected>()) {
           auto message = connectionState->connection.get<Connected>().connection
