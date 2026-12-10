@@ -2152,6 +2152,9 @@ private:
     //    all calls to the inner RpcClient EXCEPT that its return value for promiseResolvedToThis()
     //    notifies any promise resolving to this object that an embargo is still needed, despite
     //    being on the same connection.
+    //
+    // Otherwise the wrapper is transparent: it reports `inner` as its resolution, so that anything
+    // that follows a capability's resolutions, like `PostReturnRpcPipeline`, sees `inner`.
 
   public:
     RequireEmbargoWrapper(RpcConnectionState& connectionState, kj::Own<RpcClient> inner)
@@ -2167,10 +2170,10 @@ private:
       return inner->call(interfaceId, methodId, kj::mv(context), hints);
     }
     kj::Maybe<ClientHook&> getResolved() override {
-      return inner->getResolved();
+      return *inner;
     }
     kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
-      return inner->whenMoreResolved();
+      return kj::Promise<kj::Own<ClientHook>>(inner->addRef());
     }
     kj::Own<ClientHook> addRef() override {
       return kj::addRef(*this);
@@ -2180,11 +2183,16 @@ private:
     }
 
     bool promiseResolvedToThis(bool receivedCall) override {
-      inner->promiseResolvedToThis(receivedCall);
-
       // This is the one thing we don't pass through. The reason for RequireEmbargoWrapper's
-      // existence: to force the embargo that otherwise would be skipped, by returning true here.
-      return true;
+      // existence: to force the embargo that otherwise would be skipped, if the promise resolving
+      // to this received calls.
+      //
+      // `inner` doesn't need to hear about it. The calls the peer reflects back to us reach
+      // `inner` before the `Disembargo` does, and mark it themselves if it's a promise that has
+      // yet to resolve. It may also have resolved already, since the export or answer pipeline
+      // pointing at it isn't updated at once, and a `DeferredThirdPartyClient` may have been
+      // accepted: neither may be told that a promise resolved to it.
+      return receivedCall;
     }
     WriteDescriptorResult writeDescriptor(rpc::CapDescriptor::Builder descriptor,
                                                   OutgoingFds& fds) override {

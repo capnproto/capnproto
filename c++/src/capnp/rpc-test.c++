@@ -3224,6 +3224,71 @@ KJ_TEST("embargo through a proxy when the promise resolves to another connection
 }
 
 // =======================================================================================
+// Tail call that the callee's vat forwards straight back to the caller's vat, where the final
+// callee only completes after a call made on its pipeline arrives.
+
+class SignalingCallOrder final: public test::TestCallOrder::Server {
+public:
+  SignalingCallOrder(kj::Own<kj::PromiseFulfiller<void>> fulfiller)
+      : fulfiller(kj::mv(fulfiller)) {}
+
+  kj::Promise<void> getCallSequence(GetCallSequenceContext context) override {
+    context.getResults().setN(count++);
+    fulfiller->fulfill();
+    return kj::READY_NOW;
+  }
+
+private:
+  kj::Own<kj::PromiseFulfiller<void>> fulfiller;
+  uint count = 0;
+};
+
+class PipelineDependentTailCallee final: public test::TestTailCallee::Server {
+public:
+  kj::Promise<void> foo(FooContext context) override {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    test::TestCallOrder::Client c = kj::heap<SignalingCallOrder>(kj::mv(paf.fulfiller));
+
+    PipelineBuilder<test::TestTailCallee::TailResult> pipeline;
+    pipeline.setC(c);
+    context.setPipeline(pipeline.build());
+
+    uint32_t i = context.getParams().getI();
+    return paf.promise.then([context, c = kj::mv(c), i]() mutable {
+      auto results = context.getResults();
+      results.setI(i);
+      results.setT("done");
+      results.setC(kj::mv(c));
+    });
+  }
+};
+
+KJ_TEST("tail call back to caller completes when it waits for a pipelined call") {
+  TestContext context;
+
+  auto caller = context.connect().getTestTailCallerRequest().send().getCap();
+  test::TestTailCallee::Client callee(kj::heap<PipelineDependentTailCallee>());
+
+  auto request = caller.fooRequest();
+  request.setI(789);
+  request.setCallee(callee);
+  auto promise = request.send();
+
+  // Let the server tail-call back to us and send its Return(takeFromOtherQuestion).
+  context.waitScope.poll();
+
+  auto dependentCall = promise.getC().getCallSequenceRequest().send();
+
+  bool done = false;
+  auto finished = promise.then([&](auto&&) { done = true; }).eagerlyEvaluate(nullptr);
+  for (uint i = 0; i < 64 && !done; i++) context.waitScope.poll();
+  KJ_EXPECT(done, "tail call never completed: the pipelined call never reached the callee");
+  if (done) {
+    KJ_EXPECT(dependentCall.wait(context.waitScope).getN() == 0);
+  }
+}
+
+// =======================================================================================
 // Objects for the randomized test below.
 
 struct RpcFuzzState;
@@ -3360,6 +3425,57 @@ kj::Promise<void> RpcFuzzObject::newObject(NewObjectContext context) {
   return request.send().ignoreResult();
 }
 
+KJ_TEST("promise resolves to our answer's pipelined promise that has already resolved") {
+  // y calls x.echo(cap = E, delayed), so x's answer pipelines its `cap` field to x's import of y's
+  // promise E. y resolves E, and x's import resolves. Then y resolves another promise P, which x
+  // holds, to its pipelined capability on that answer, and describes it as `receiverAnswer`. That
+  // names x's import of E, which has already resolved, but it's no `senderPromise`, so it's no
+  // protocol error.
+  RpcFuzzState state;
+  TestContext context;
+  context.network.handoffDisabled = true;
+  auto& ws = context.waitScope;
+
+  test::TestRpcFuzz::Client yLocalRoot = kj::heap<RpcFuzzObject>(state);
+  auto& y = context.initVat("y", yLocalRoot);
+  context.initVat("x", test::TestRpcFuzz::Client(kj::heap<RpcFuzzObject>(state)));
+  auto xRoot = y.connect<test::TestRpcFuzz>("x");
+  fuzzSeq(xRoot, 100, 0).wait(ws);
+
+  auto pPaf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+  {
+    auto request = xRoot.holdRequest();
+    request.setCap(kj::mv(pPaf.promise));
+    request.send().wait(ws);
+  }
+
+  constexpr uint64_t RELEASE_HANDLE = 200;
+  auto ePaf = kj::newPromiseAndFulfiller<test::TestRpcFuzz::Client>();
+  auto request = xRoot.echoRequest();
+  request.setCap(kj::mv(ePaf.promise));
+  request.setDelayed(true);
+  request.setReleaseHandle(RELEASE_HANDLE);
+  auto echo = request.send();
+  auto pipelined = echo.getCap();
+  ws.poll();
+
+  ePaf.fulfiller->fulfill(kj::cp(yLocalRoot));
+  ws.poll();
+  pPaf.fulfiller->fulfill(kj::cp(pipelined));
+  ws.poll();
+
+  // The connection still works, and the echo returns once released.
+  fuzzSeq(xRoot, 100, 1).wait(ws);
+  fuzzSeq(yLocalRoot, RELEASE_HANDLE, 0).wait(ws);
+  echo.wait(ws);
+  KJ_EXPECT(state.violations.empty(), kj::strArray(state.violations, "\n"));
+
+  // x holds P, which resolves to x's import of y's bootstrap. Drop it.
+  {
+    auto request = xRoot.holdRequest();
+    request.send().wait(ws);
+  }
+}
 // Randomized test of call ordering and completion.
 //
 // Each run sets up a few vats that each serve a `TestRpcFuzz` object, then performs a random
