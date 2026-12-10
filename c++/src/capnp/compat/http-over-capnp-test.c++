@@ -1028,10 +1028,11 @@ KJ_TEST("HTTP-over-Cap'n-Proto client reports an inline body that ends early") {
 }
 
 class RecordingResponse final: public kj::HttpService::Response {
-  // Records what a client gives to its caller's response. The body stream does its work in a
-  // continuation, as many streams do, so a write to it gets nowhere until something waits for it.
+  // Successful writes record the received bytes in a continuation, once the promise is evaluated.
 
 public:
+  enum class WriteBehavior { RECORD, THROW, REJECT };
+  WriteBehavior writeBehavior = WriteBehavior::RECORD;
   bool sent = false;
   bool bodyDropped = false;
   uint writeCount = 0;
@@ -1055,7 +1056,13 @@ private:
     ~Body() noexcept(false) { response.bodyDropped = true; }
 
     kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      if (response.writeBehavior == WriteBehavior::THROW) {
+        KJ_FAIL_REQUIRE("response body write failed");
+      }
       return kj::Promise<void>(kj::READY_NOW).then([this, buffer]() {
+        if (response.writeBehavior == WriteBehavior::REJECT) {
+          KJ_FAIL_REQUIRE("response body write failed");
+        }
         ++response.writeCount;
         response.written.addAll(buffer.asChars());
       });
@@ -1069,6 +1076,29 @@ private:
     RecordingResponse& response;
   };
 };
+
+KJ_TEST("HTTP-over-Cap'n-Proto request reports an inline response body write failure") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  ByteStreamFactory clientStreams, serverStreams;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory clientFactory(clientStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_2);
+  HttpOverCapnpFactory serverFactory(serverStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+  auto headerTable = tableBuilder.build();
+  auto service = clientFactory.capnpToKj(serverFactory.kjToCapnp(
+      kj::heap<TwoPartBodyService>(*headerTable, 6, "foobar", "", kj::none)));
+  kj::HttpHeaders headers(*headerTable);
+  kj::NullStream requestBody;
+
+  using WriteBehavior = RecordingResponse::WriteBehavior;
+  for (auto behavior: { WriteBehavior::REJECT, WriteBehavior::THROW }) {
+    RecordingResponse response;
+    response.writeBehavior = behavior;
+    auto done = service->request(kj::HttpMethod::GET, "/", headers, requestBody, response);
+    KJ_EXPECT_THROW_MESSAGE("response body write failed", done.wait(waitScope));
+    KJ_EXPECT(response.bodyDropped);
+  }
+}
 
 KJ_TEST("HTTP-over-Cap'n-Proto client delivers an inline body while request() is still running") {
   // A service can keep running after it has responded. Its response must not wait for it: the

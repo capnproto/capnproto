@@ -545,7 +545,8 @@ private:
     if (inlineBody.size() == 0) return;
 
     auto body = kj::heapArray<byte>(inlineBody);
-    auto write = bodyStream->write(body.asPtr());
+    // Keep a synchronous write exception in the promise that request() awaits.
+    auto write = kj::evalNow([&]() { return bodyStream->write(body.asPtr()); });
     // Nothing waits for `responsePumpTask` until request() returns, and the server may keep that
     // running after it has responded. The write must not wait for it, so it is evaluated eagerly:
     // it makes progress on its own, and the stream is dropped as soon as it is done.
