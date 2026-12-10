@@ -71,7 +71,6 @@ cc_library(
         "win32-api-version.h",
         "windows-sanity.h",
     ],
-    include_prefix = "kj",
     # TODO(cleanup): Starting with glibc 2.34 (Debian Bookworm, Ubuntu 22.04), pthread and libdl
     # are being compiled into the glibc archive itself and no longer need to be included. Drop
     # these once we no longer need to support older platforms, -lpthread is duplicated many times in
@@ -102,7 +101,6 @@ cc_library(
         "sticky-flag.h",
         "timer.h",
     ],
-    include_prefix = "kj",
     textual_hdrs = [
         "async-inl.h",
         "async-prelude.h",
@@ -122,7 +120,6 @@ cc_library(
         "async-io-internal.h",
         "cidr.h",
     ],
-    include_prefix = "kj",
     # async-io.c++ / cidr.c++ use winsock (socket(), inet_pton) for address parsing on Windows.
     linkopts = select({
         "@platforms//os:windows": ["Ws2_32.lib"],
@@ -141,7 +138,6 @@ cc_library(
         "@platforms//os:windows": ["async-win32.h"],
         "//conditions:default": ["async-unix.h"],
     }),
-    include_prefix = "kj",
     visibility = ["//visibility:public"],
     deps = [
         # async-unix.h includes async.h and timer.h; async-win32.h additionally includes io.h.
@@ -197,7 +193,6 @@ cc_library(
     hdrs = [
         "test.h",
     ],
-    include_prefix = "kj",
     visibility = ["//visibility:public"],
     deps = [
         ":kj",
