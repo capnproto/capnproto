@@ -2952,6 +2952,20 @@ struct WeakInDestructor: public Refcounted {
   bool* ptr;
 };
 
+KJ_TEST("WeakRc releases its cell after a throwing referent destructor") {
+  struct ThrowOnDrop final: public Refcounted {
+    ~ThrowOnDrop() noexcept(false) { KJ_DTOR_FAIL_REQUIRE("throwing referent"); }
+  };
+
+  WeakRc<ThrowOnDrop> weak = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("throwing referent", {
+    auto ref = kj::rc<ThrowOnDrop>();
+    weak = ref.downgrade();
+  });
+  KJ_EXPECT(weak == nullptr);
+  // LeakSanitizer checks that dropping this last weak reference frees the cell.
+}
+
 KJ_TEST("WeakRc manipulated during destructor stays valid") {
   bool destroyed = false;
   {
