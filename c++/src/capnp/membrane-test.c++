@@ -424,6 +424,146 @@ KJ_TEST("revoke membrane") {
       thing.passThroughRequest().send().wait(env.waitScope));
 }
 
+KJ_TEST("error return over RPC releases membrane pipeline before Finish") {
+  // Wraps an AsyncIoStream so the test can pause reads on the client side, preventing the client
+  // from receiving Return and sending Finish while still allowing it to send a late pipelined Call.
+  class GatedReadStream final: public kj::AsyncIoStream {
+  public:
+    explicit GatedReadStream(kj::AsyncIoStream& inner): inner(inner) {}
+
+    void pauseReads() {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      gate = paf.promise.fork();
+      gateFulfiller = kj::mv(paf.fulfiller);
+    }
+
+    void resumeReads() {
+      KJ_IF_SOME(f, kj::mv(gateFulfiller)) {
+        f->fulfill();
+      }
+      gate = kj::none;
+    }
+
+    kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+      KJ_IF_SOME(g, gate) {
+        return g.addBranch().then([this, buffer, minBytes, maxBytes]() {
+          return inner.tryRead(buffer, minBytes, maxBytes);
+        });
+      }
+      return inner.tryRead(buffer, minBytes, maxBytes);
+    }
+
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override {
+      return inner.write(buffer);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+      return inner.write(pieces);
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return inner.whenWriteDisconnected(); }
+    void shutdownWrite() override { inner.shutdownWrite(); }
+
+  private:
+    kj::AsyncIoStream& inner;
+    kj::Maybe<kj::ForkedPromise<void>> gate;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> gateFulfiller;
+  };
+
+  class TrackingPolicy final: public MembranePolicy {
+  public:
+    explicit TrackingPolicy(bool& destroyed): destroyed(destroyed) {}
+    ~TrackingPolicy() noexcept(false) override { destroyed = true; }
+    kj::Maybe<Capability::Client> inboundCall(uint64_t, uint16_t, Capability::Client) override {
+      return kj::none;
+    }
+    kj::Maybe<Capability::Client> outboundCall(uint64_t, uint16_t, Capability::Client) override {
+      return kj::none;
+    }
+
+  private:
+    bool& destroyed;
+  };
+
+  class FailingPipelineServer final: public test::TestPipeline::Server {
+  public:
+    FailingPipelineServer(kj::Promise<void> callPromise, kj::Own<kj::PromiseFulfiller<void>> started)
+        : callPromise(kj::mv(callPromise)), started(kj::mv(started)) {}
+
+    kj::Promise<void> getCap(GetCapContext) override {
+      started->fulfill();
+      return kj::mv(callPromise);
+    }
+
+  private:
+    kj::Promise<void> callPromise;
+    kj::Own<kj::PromiseFulfiller<void>> started;
+  };
+
+  class FactoryServer final: public test::TestInterface::Server {
+  public:
+    FactoryServer(kj::Promise<void> callPromise, kj::Own<kj::PromiseFulfiller<void>> started,
+                  bool& policyDestroyed)
+        : callPromise(kj::mv(callPromise)),
+          started(kj::mv(started)),
+          policyDestroyed(policyDestroyed) {}
+
+    kj::Promise<void> getTestPipeline(GetTestPipelineContext context) override {
+      context.getResults().setCap(membrane(
+          kj::heap<FailingPipelineServer>(kj::mv(callPromise), kj::mv(started)),
+          kj::rc<TrackingPolicy>(policyDestroyed)));
+      return kj::READY_NOW;
+    }
+
+  private:
+    kj::Promise<void> callPromise;
+    kj::Own<kj::PromiseFulfiller<void>> started;
+    bool& policyDestroyed;
+  };
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  auto pipe = kj::newTwoWayPipe();
+  GatedReadStream clientStream(*pipe.ends[0]);
+
+  auto callPaf = kj::newPromiseAndFulfiller<void>();
+  auto startedPaf = kj::newPromiseAndFulfiller<void>();
+  bool policyDestroyed = false;
+
+  TwoPartyClient client(clientStream);
+  TwoPartyClient server(
+      *pipe.ends[1],
+      kj::heap<FactoryServer>(kj::mv(callPaf.promise), kj::mv(startedPaf.fulfiller), policyDestroyed),
+      rpc::twoparty::Side::SERVER);
+
+  auto bootstrap = client.bootstrap().castAs<test::TestInterface>();
+  auto pipeline = bootstrap.getTestPipelineRequest().send().wait(waitScope).getCap();
+
+  auto sent = pipeline.getCapRequest().send();
+  // Release the exported TestPipeline capability so only the answer pipeline holds the membrane.
+  pipeline = nullptr;
+
+  startedPaf.promise.wait(waitScope);
+  // Let the Release message reach the server while the call is still pending.
+  kj::yieldUntilWouldSleep().wait(waitScope);
+  KJ_EXPECT(!policyDestroyed);
+
+  // Pause client reads so the client cannot receive Return or send Finish yet.
+  clientStream.pauseReads();
+  callPaf.fulfiller->reject(KJ_EXCEPTION(FAILED, "pipeline boom"));
+  kj::yieldUntilWouldSleep().wait(waitScope);
+
+  // sendErrorReturn() must have swapped the answer's pipeline for a broken pipeline, releasing
+  // the membrane before Finish arrives.
+  KJ_EXPECT(policyDestroyed);
+
+  // A late pipelined call arriving before Finish must still propagate the original error.
+  auto pipelinedCall = sent.getOutBox().getCap().fooRequest().send();
+  kj::yieldUntilWouldSleep().wait(waitScope);
+
+  clientStream.resumeReads();
+  KJ_EXPECT_THROW_MESSAGE("pipeline boom", sent.wait(waitScope));
+  KJ_EXPECT_THROW_MESSAGE("pipeline boom", pipelinedCall.wait(waitScope));
+}
+
 }  // namespace
 }  // namespace _
 }  // namespace capnp
