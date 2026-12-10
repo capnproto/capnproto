@@ -54,9 +54,8 @@ public:
   };
 
   enum OptimizationLevel {
-    // Specifies the protocol optimization level supported by the remote peer. Setting this higher
-    // will improve efficiency but breaks compatibility with older peers that don't implement newer
-    // levels.
+    // Clients at both levels call `HttpService.request()` and accept streamed or inline responses.
+    // A LEVEL_3 server may send an inline response if the request advertises support for it.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
