@@ -73,9 +73,11 @@ interface HttpService {
     # Provides callbacks for the server to send the response.
 
     startResponse @0 (response :HttpResponse) -> (body :ByteStream);
-    # Server calls this method to send the response status and headers and to begin streaming the
-    # response body. `body` will be null in the case that response.bodySize.fixed == 0, which is
-    # required for HEAD responses and status codes 204, 205, and 304.
+    # The server calls this method to send the response status and headers. If `response.inlineBody`
+    # is non-null, the client reads the body from that field and returns a null `body`, even if
+    # `inlineBody` is empty. The client also returns null when `response.bodySize.fixed == 0`,
+    # as for HEAD responses and status codes 204 and 304. Otherwise it returns a stream for the
+    # server to write.
 
     startWebSocket @1 (headers :List(HttpHeader), upSocket :WebSocket)
                    -> (downSocket :WebSocket);
