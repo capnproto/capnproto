@@ -1914,6 +1914,189 @@ KJ_TEST("Streaming call throwing cascades to following calls") {
   KJ_EXPECT_THROW_MESSAGE("throw requested", promise4.ignoreResult().wait(waitScope));
 }
 
+KJ_TEST("Canceling an in-flight streaming call breaks subsequent calls") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto ownServer = kj::heap<TestStreamingImpl>();
+  auto& server = *ownServer;
+  test::TestStreaming::Client cap = kj::mv(ownServer);
+
+  kj::Promise<void> promise1 = nullptr, promise2 = nullptr, promise3 = nullptr;
+
+  {
+    auto req = cap.doStreamIRequest();
+    req.setI(123);
+    promise1 = req.send();
+  }
+
+  {
+    auto req = cap.doStreamJRequest();
+    req.setJ(321);
+    promise2 = req.send();
+  }
+
+  {
+    auto req = cap.doStreamIRequest();
+    req.setI(456);
+    promise3 = req.send();
+  }
+
+  auto promise4 = cap.finishStreamRequest().send();
+
+  KJ_EXPECT(!promise1.poll(waitScope));
+  KJ_EXPECT(!promise2.poll(waitScope));
+  KJ_EXPECT(!promise3.poll(waitScope));
+  KJ_EXPECT(!promise4.poll(waitScope));
+
+  KJ_EXPECT(server.iSum == 123);
+  KJ_EXPECT(server.jSum == 0);
+
+  // Cancel the in-flight streaming call. Because it was already dispatched to the server, canceling
+  // it leaves the stream broken rather than dispatching queued calls behind it.
+  promise1 = nullptr;
+
+  KJ_EXPECT(promise2.poll(waitScope));
+  KJ_EXPECT(promise3.poll(waitScope));
+  KJ_EXPECT(promise4.poll(waitScope));
+
+  KJ_EXPECT(server.iSum == 123);
+  KJ_EXPECT(server.jSum == 0);
+
+  KJ_EXPECT_THROW(DISCONNECTED, promise2.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, promise3.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, promise4.ignoreResult().wait(waitScope));
+
+  // Later calls made after cancellation must also fail without reaching the server.
+  auto req5 = cap.doStreamIRequest();
+  req5.setI(789);
+  KJ_EXPECT_THROW(DISCONNECTED, req5.send().wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, cap.finishStreamRequest().send().ignoreResult().wait(waitScope));
+  KJ_EXPECT(server.iSum == 123);
+}
+
+KJ_TEST("Canceling an uncancelable streaming call keeps blocking until completion") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  class UncancelableTestStreamingImpl final: public test::TestStreaming::Server {
+  public:
+    TestStreamingImpl inner;
+
+    DispatchCallResult dispatchCall(
+        uint64_t interfaceId, uint16_t methodId,
+        CallContext<AnyPointer, AnyPointer> context) override {
+      auto result = inner.dispatchCall(interfaceId, methodId, context);
+      result.allowCancellation = false;
+      return result;
+    }
+  };
+
+  {
+    auto ownServer = kj::heap<UncancelableTestStreamingImpl>();
+    auto& server = ownServer->inner;
+    test::TestStreaming::Client cap = kj::mv(ownServer);
+
+    auto req1 = cap.doStreamIRequest();
+    req1.setI(123);
+    auto promise1 = req1.send();
+
+    auto req2 = cap.doStreamJRequest();
+    req2.setJ(321);
+    auto promise2 = req2.send();
+
+    auto promise3 = cap.finishStreamRequest().send();
+
+    KJ_EXPECT(!promise1.poll(waitScope));
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_EXPECT(!promise3.poll(waitScope));
+    KJ_EXPECT(server.iSum == 123);
+    KJ_EXPECT(server.jSum == 0);
+
+    // Dropping the caller's promise for an uncancelable streaming call must not unblock
+    // subsequent calls while the server call is still running.
+    promise1 = nullptr;
+
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_EXPECT(!promise3.poll(waitScope));
+    KJ_EXPECT(server.jSum == 0);
+
+    KJ_ASSERT_NONNULL(server.fulfiller)->fulfill();
+
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_EXPECT(server.jSum == 321);
+
+    KJ_ASSERT_NONNULL(server.fulfiller)->fulfill();
+
+    promise2.wait(waitScope);
+    auto result = promise3.wait(waitScope);
+    KJ_EXPECT(result.getTotalI() == 123);
+    KJ_EXPECT(result.getTotalJ() == 321);
+  }
+
+  {
+    auto ownServer = kj::heap<UncancelableTestStreamingImpl>();
+    auto& server = ownServer->inner;
+    test::TestStreaming::Client cap = kj::mv(ownServer);
+
+    auto req1 = cap.doStreamIRequest();
+    req1.setI(10);
+    auto promise1 = req1.send();
+
+    auto req2 = cap.doStreamIRequest();
+    req2.setI(20);
+    auto promise2 = req2.send();
+
+    auto promise3 = cap.finishStreamRequest().send();
+
+    KJ_EXPECT(!promise1.poll(waitScope));
+    KJ_EXPECT(server.iSum == 10);
+
+    // Drop the caller's promise, then have the still-running server call fail.
+    promise1 = nullptr;
+
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_ASSERT_NONNULL(server.fulfiller)->reject(KJ_EXCEPTION(FAILED, "boom"));
+
+    KJ_EXPECT_THROW_MESSAGE("boom", promise2.wait(waitScope));
+    KJ_EXPECT_THROW_MESSAGE("boom", promise3.ignoreResult().wait(waitScope));
+    KJ_EXPECT(server.iSum == 10);
+  }
+}
+
+KJ_TEST("Revoking a server with an in-flight streaming call preserves the revocation error") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  TestStreamingImpl server;
+  RevocableServer<test::TestStreaming> revocable(server);
+  auto cap = revocable.getClient();
+
+  auto req1 = cap.doStreamIRequest();
+  req1.setI(123);
+  auto promise1 = req1.send();
+
+  auto req2 = cap.doStreamJRequest();
+  req2.setJ(321);
+  auto promise2 = req2.send();
+
+  auto promise3 = cap.finishStreamRequest().send();
+
+  KJ_EXPECT(!promise1.poll(waitScope));
+  KJ_EXPECT(!promise2.poll(waitScope));
+  KJ_EXPECT(server.iSum == 123);
+  KJ_EXPECT(server.jSum == 0);
+
+  // Revoke and immediately drop the in-flight call's promise before polling. The queued calls must
+  // receive the revocation exception, not a cancellation exception.
+  revocable.revoke(KJ_EXCEPTION(FAILED, "custom revoke"));
+  promise1 = nullptr;
+
+  KJ_EXPECT_THROW_MESSAGE("custom revoke", promise2.wait(waitScope));
+  KJ_EXPECT_THROW_MESSAGE("custom revoke", promise3.ignoreResult().wait(waitScope));
+  KJ_EXPECT(server.jSum == 0);
+}
+
 KJ_TEST("RevocableServer") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);

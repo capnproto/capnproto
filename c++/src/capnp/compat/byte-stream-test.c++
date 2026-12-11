@@ -994,6 +994,70 @@ KJ_TEST("ExplicitEndOutputStream::wrap") {
   KJ_EXPECT(uncleanEndCalled, "uncleanEnd should be called when end was not called");
 }
 
+KJ_TEST("Canceling an in-flight ByteStream write breaks subsequent writes") {
+  // Models an AsyncOutputStream (such as kj::HttpOutputStream) whose state becomes permanently
+  // broken if a write() is canceled mid-operation, forbidding any later write().
+
+  class NonReentrantOutputStream final: public kj::AsyncOutputStream {
+  public:
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> fulfiller;
+    uint writeCount = 0;
+
+    kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed");
+      writeInProgress = true;
+      ++writeCount;
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      fulfiller = kj::mv(paf.fulfiller);
+      return paf.promise.then([this]() {
+        writeInProgress = false;
+      });
+    }
+
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+      KJ_UNIMPLEMENTED("unused");
+    }
+
+    kj::Promise<void> whenWriteDisconnected() override {
+      return kj::NEVER_DONE;
+    }
+
+  private:
+    bool writeInProgress = false;
+  };
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  auto ownStream = kj::heap<NonReentrantOutputStream>();
+  auto& stream = *ownStream;
+  ByteStreamFactory factory;
+  auto cap = factory.kjToCapnp(kj::mv(ownStream));
+
+  auto req1 = cap.writeRequest();
+  req1.setBytes("first"_kjb);
+  auto write1 = req1.send();
+
+  auto req2 = cap.writeRequest();
+  req2.setBytes("second"_kjb);
+  auto write2 = req2.send();
+
+  auto endPromise = cap.endRequest().send();
+
+  KJ_EXPECT(!write1.poll(waitScope));
+  KJ_EXPECT(!write2.poll(waitScope));
+  KJ_EXPECT(!endPromise.poll(waitScope));
+  KJ_EXPECT(stream.writeCount == 1);
+
+  // Cancel the in-flight write. Subsequent queued calls must fail with DISCONNECTED rather than
+  // invoking write() again on the broken underlying stream.
+  write1 = nullptr;
+
+  KJ_EXPECT_THROW(DISCONNECTED, write2.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, endPromise.ignoreResult().wait(waitScope));
+  KJ_EXPECT(stream.writeCount == 1);
+}
+
 // TODO:
 // - Parallel writes (requires streaming)
 // - Write to KJ -> capnp -> RPC -> capnp -> KJ loopback without shortening, verify we can write

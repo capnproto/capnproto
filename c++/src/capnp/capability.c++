@@ -949,13 +949,21 @@ private:
 
   class BlockingScope {
   public:
-    BlockingScope(LocalClient& client): client(client) { client.blocked = true; }
+    BlockingScope(LocalClient& client): client(client) {
+      KJ_ASSERT(!client.blocked);
+      client.blocked = true;
+      client.streamingCallSettled = false;
+    }
     BlockingScope(): client(kj::none) {}
     BlockingScope(BlockingScope&& other): client(other.client) { other.client = kj::none; }
     KJ_DISALLOW_COPY(BlockingScope);
 
     ~BlockingScope() noexcept(false) {
       KJ_IF_SOME(c, client) {
+        if (!c.streamingCallSettled && c.brokenException == kj::none) {
+          c.brokenException = KJ_EXCEPTION(DISCONNECTED,
+              "A previous streaming call was canceled.");
+        }
         c.unblock();
       }
     }
@@ -995,6 +1003,7 @@ private:
   kj::Maybe<kj::Own<EmbargoLink>> embargoLink;
 
   bool blocked = false;
+  bool streamingCallSettled = false;
   kj::Maybe<kj::Exception> brokenException;
   kj::Maybe<BlockedCall&> blockedCalls;
   kj::Maybe<BlockedCall&>* blockedCallsEnd = &blockedCalls;
@@ -1015,7 +1024,8 @@ private:
     KJ_ASSERT(!blocked);
 
     KJ_IF_SOME(e, brokenException) {
-      // Previous streaming call threw, so everything fails from now on.
+      // Previous streaming call failed or was canceled, or capability was revoked, so everything
+      // fails from now on.
       return e.clone();
     }
 
@@ -1025,6 +1035,21 @@ private:
 
     KJ_IF_SOME(r, revoker) {
       result.promise = r.wrap(kj::mv(result.promise));
+    }
+
+    if (result.isStreaming) {
+      // Wrap streaming calls before `!result.allowCancellation`'s fork so that an uncancelable
+      // streaming call keeps blocking subsequent calls (and propagates any exception) even if the
+      // caller drops its promise.
+      result.promise = result.promise.then([this]() {
+        streamingCallSettled = true;
+      }, [this](kj::Exception&& e) {
+        streamingCallSettled = true;
+        if (brokenException == kj::none) {
+          brokenException = e.clone();
+        }
+        kj::throwRecoverableException(kj::mv(e));
+      }).attach(BlockingScope(*this));
     }
 
     if (!result.allowCancellation) {
@@ -1037,15 +1062,7 @@ private:
       });
     }
 
-    if (result.isStreaming) {
-      return result.promise
-          .catch_([this](kj::Exception&& e) {
-        brokenException = e.clone();
-        kj::throwRecoverableException(kj::mv(e));
-      }).attach(BlockingScope(*this));
-    } else {
-      return kj::mv(result.promise);
-    }
+    return kj::mv(result.promise);
   }
 };
 
