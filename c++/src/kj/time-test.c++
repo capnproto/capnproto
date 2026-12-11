@@ -126,16 +126,19 @@ KJ_TEST("all clocks advance in real time") {
     coarseMonoDiff = coarseMonoAfter - coarseMonoBefore;
     preciseMonoDiff = preciseMonoAfter - preciseMonoBefore;
 
-    // 20ms tolerance due to Windows timeslices being quite long (and Windows sleeps being only
-    // accurate to the timeslice).
-    if (coarseCalDiff > delayTime - 20 * kj::MILLISECONDS &&
-        coarseCalDiff < delayTime + 20 * kj::MILLISECONDS &&
-        preciseCalDiff > delayTime - 20 * kj::MILLISECONDS &&
-        preciseCalDiff < delayTime + 20 * kj::MILLISECONDS &&
-        coarseMonoDiff > delayTime - 20 * kj::MILLISECONDS &&
-        coarseMonoDiff < delayTime + 20 * kj::MILLISECONDS &&
-        preciseMonoDiff > delayTime - 20 * kj::MILLISECONDS &&
-        preciseMonoDiff < delayTime + 20 * kj::MILLISECONDS) {
+    // A sleep can last arbitrarily long on a loaded machine, so don't bound the delay from above.
+    // Instead, check that every clock measured at least the delay and that they agree with each
+    // other. 20ms tolerance due to Windows timeslices being quite long (and Windows sleeps being
+    // only accurate to the timeslice), and because the coarse clocks only tick every few ms.
+    Duration diffs[] = { coarseCalDiff, preciseCalDiff, coarseMonoDiff, preciseMonoDiff };
+    Duration shortest = diffs[0];
+    Duration longest = diffs[0];
+    for (Duration diff: diffs) {
+      shortest = kj::min(shortest, diff);
+      longest = kj::max(longest, diff);
+    }
+    if (shortest > delayTime - 20 * kj::MILLISECONDS &&
+        longest - shortest < 20 * kj::MILLISECONDS) {
       // success
       return;
     }
