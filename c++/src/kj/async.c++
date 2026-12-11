@@ -2113,7 +2113,14 @@ void waitImpl(_::OwnPromiseNode&& node, _::ExceptionOrValue& result, WaitScope& 
           if (!loop.turn()) {
             // No events in the queue.  Wait for callback.
             return;
-          } else if (++counter > waitScope.busyPollInterval) {
+          }
+          if (doneEvent.fired || !loop.isRunnable()) {
+            // Skip polling if the awaited promise is already done or the queue is now empty:
+            // we are about to return or call wait() on the port right away, and wait() picks up
+            // anything poll() would have found.
+            return;
+          }
+          if (++counter > waitScope.busyPollInterval) {
             // Note: It's intentional that if busyPollInterval is kj::maxValue, we never poll.
             counter = 0;
             loop.poll();
