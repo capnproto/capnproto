@@ -368,6 +368,29 @@ private:
 
 // =======================================================================================
 
+namespace {
+
+kj::Promise<void> writeInlineBody(
+    kj::Own<kj::AsyncOutputStream> bodyStream, Data::Reader inlineBody) {
+  // Writes a body that arrived with the head of its response, and drops the stream. If the body
+  // is shorter than the promised size, dropping the stream reports the early end, as when a
+  // streamed body is cut short.
+
+  // Nothing is written for an empty body: the stream of a response that has no body does not
+  // take a write.
+  if (inlineBody.size() == 0) return kj::READY_NOW;
+
+  auto body = kj::heapArray<byte>(inlineBody);
+  // Keep a synchronous write exception in the promise that request() awaits.
+  auto write = kj::evalNow([&]() { return bodyStream->write(body.asPtr()); });
+  // Nothing waits for the result until request() returns, and the server may keep that running
+  // after it has responded. The write must not wait for it, so it is evaluated eagerly: it makes
+  // progress on its own, and the stream is dropped as soon as it is done.
+  return write.attach(kj::mv(bodyStream), kj::mv(body)).eagerlyEvaluate(nullptr);
+}
+
+}  // namespace
+
 class HttpOverCapnpFactory::ClientRequestContextImpl final
     : public capnp::HttpService::ClientRequestContext::Server {
 public:
@@ -399,6 +422,12 @@ public:
 
     auto bodyStream = kjResponse.send(rpcResponse.getStatusCode(), rpcResponse.getStatusText(),
         factory.capnpToKj(rpcResponse.getHeaders()), expectedSize);
+
+    if (rpcResponse.hasInlineBody()) {
+      // The whole body arrived with the head.
+      responsePumpTask = writeInlineBody(kj::mv(bodyStream), rpcResponse.getInlineBody());
+      return kj::READY_NOW;
+    }
 
     auto results = context.getResults(MessageSize { 16, 1 });
     if (hasBody) {
@@ -606,6 +635,8 @@ public:
     auto metadata = rpcRequest.initRequest();
     setHttpMethod(metadata, method);
     metadata.setUrl(url);
+    // Reading a response does not depend on the level, so this is the same at every level.
+    metadata.setMaxResponseForm(capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY);
     metadata.adoptHeaders(factory.headersToCapnp(
         headers, Orphanage::getForMessageContaining(metadata)));
 
@@ -814,6 +845,261 @@ kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(capnp::HttpService::Cli
 
 // =======================================================================================
 
+namespace {
+
+using StartResponseRequest =
+    Request<capnp::HttpService::ClientRequestContext::StartResponseParams,
+            capnp::HttpService::ClientRequestContext::StartResponseResults>;
+
+template <typename T>
+void dontWaitForRpc(kj::Promise<T> promise) {
+  // When we call clientContext.startResponse(), we really don't want to actually wait for
+  // the reply to this RPC, because in many cases we will call this, write a response body,
+  // and then immediately return from the HttpService::request() handler. At that point, we
+  // would like CapnpToKjHttpServiceAdapter::request() to be able to propagate this return
+  // immediately *without* waiting for a round trip to the client, so without waiting for
+  // `startResponse()` to finish. However, we also do not want to inadvertently cancel
+  // `startResponse()`, so we have to save the promise somewhere. Since this is an RPC that
+  // doesn't depend on the lifetime of any other object... we will just detach() it.
+
+  promise.detach([](kj::Exception&& e) {
+    if (e.getType() == kj::Exception::Type::FAILED) {
+      KJ_LOG(ERROR, e);
+    }
+  });
+}
+
+}  // namespace
+
+class HttpOverCapnpFactory::InlineResponseBody final: public ExplicitEndOutputStream {
+  // The body stream of a response that may be sent inside startResponse() (LEVEL_3).
+  //
+  // startResponse() is held back while the application writes the body. If the whole body has been
+  // written by the time the event loop goes idle, the call is sent with the body in it. Otherwise
+  // the call is sent as usual, and what was written so far, and everything after, goes through
+  // the ByteStream it returns. So the head of a response whose body is not ready at once is
+  // delayed by no more than the current batch of events.
+  //
+  // The client accepts startResponse() only until request() returns, so the call has to be sent
+  // before the Return is. Completing the body in write(), closing it with end(), or dropping the
+  // stream sends the call. If the body stays open when the loop goes idle, the idle task sends
+  // it. Relying on stream destruction requires the service to be done with the stream by the
+  // time request() resolves, as kj::HttpServer does too: it treats a body that is unfinished
+  // then as abandoned. A service that resolves request() in the same batch of events as send(),
+  // while something else keeps this stream alive and unfinished, has its response dropped by the
+  // client.
+  //
+  // This stream does not implement tryPumpFrom(), so a ByteStream pumped into it is not
+  // path-shortened, also once the body is being streamed: every write is copied through here. That
+  // is cheap for bodies up to MAX_INLINE_BODY_SIZE, and the cost grows with that limit.
+  //
+  // For an inline body, end() only needs to send the response if it is still pending.
+  // After fallback, end() waits for the buffered bytes and forwards the close to the stream.
+  // Dropping the writer also lets the buffered bytes drain before dropping the stream.
+
+public:
+  InlineResponseBody(HttpOverCapnpFactory& factory, StartResponseRequest request,
+                     uint64_t expectedSize)
+      : factory(factory),
+        state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none }),
+        idleTask(kj::evalLast([this]() { startStreaming(); }).eagerlyEvaluate(nullptr)) {}
+
+  ~InlineResponseBody() noexcept(false) {
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        // Dropped with the body incomplete, before the loop went idle. Send what there is; the
+        // receiver sees a body that ends early, as it would with a stream.
+        sendInline(pending);
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        KJ_IF_SOME(p, streaming.prefixWrite) {
+          // The buffered writes already reported success. Keep the sink alive until the prefix
+          // write finishes. A later write or an explicit end() can observe its error. Dropping
+          // the writer discards that result.
+          p.addBranch().attach(kj::mv(streaming.sink)).detach([](kj::Exception&&) {});
+        }
+      }
+      KJ_CASE_ONEOF(done, Done) {}
+    }
+  }
+
+  kj::Promise<void> end() override {
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        sendInline(pending);
+        return kj::READY_NOW;
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        return endStream();
+      }
+      KJ_CASE_ONEOF(done, Done) {
+        return kj::READY_NOW;
+      }
+    }
+    KJ_UNREACHABLE;
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+      return writeToSink(streaming, buffer);
+    }
+    bufferPieces(kj::arrayPtr(buffer));
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+      return writeToSink(streaming, pieces);
+    }
+    bufferPieces(pieces);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override {
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        // Nothing has been sent yet, so no disconnect could have been noticed. If the body ends
+        // up being streamed, the sink reports it.
+        KJ_IF_SOME(d, pending.earlyDisconnect) {
+          return d.promise.addBranch();
+        }
+        auto paf = kj::newPromiseAndFulfiller<kj::Promise<void>>();
+        return pending.earlyDisconnect
+            .emplace(Disconnect { paf.promise.fork(), kj::mv(paf.fulfiller) })
+            .promise.addBranch();
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        return streaming.sink->whenWriteDisconnected();
+      }
+      KJ_CASE_ONEOF(done, Done) {
+        return kj::NEVER_DONE;
+      }
+    }
+    KJ_UNREACHABLE;
+  }
+
+private:
+  struct Disconnect {
+    kj::ForkedPromise<void> promise;
+    kj::Own<kj::PromiseFulfiller<kj::Promise<void>>> fulfiller;
+  };
+
+  struct Pending {
+    // startResponse() has not been sent. The body written so far is in `buffered`.
+
+    StartResponseRequest request;
+    uint64_t expectedSize;
+    kj::Vector<byte> buffered;
+    kj::Maybe<Disconnect> earlyDisconnect;  // set if whenWriteDisconnected() was called
+  };
+
+  struct Streaming {
+    // startResponse() was sent without the body, which goes to `sink`.
+
+    kj::Own<kj::AsyncOutputStream> sink;
+
+    kj::Maybe<kj::ForkedPromise<void>> prefixWrite;
+    // The write to `sink` of what was buffered while pending, if anything was. Later writes wait
+    // for it, and `sink` has to live until it is done.
+  };
+
+  struct Done {
+    // The response was sent with its body inline, or the sink was closed with end(). Nothing
+    // more can be written.
+  };
+
+  HttpOverCapnpFactory& factory;
+  kj::OneOf<Pending, Streaming, Done> state;
+
+  kj::Promise<void> idleTask;
+  // Starts streaming if the body is still pending when the event loop goes idle. Not part of
+  // `Pending`, so that the task can change the state without destroying itself.
+
+  void bufferPieces(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) {
+    // Handles a write made while nothing is being streamed. Throws, and keeps none of the
+    // pieces, if they would take the body past the declared size.
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        // Compare each piece with what is left of the allowance: a sum of the sizes could wrap.
+        uint64_t allowance = pending.expectedSize - pending.buffered.size();
+        for (auto piece: pieces) {
+          KJ_REQUIRE(piece.size() <= allowance,
+              "response body is longer than the size passed to send()");
+          allowance -= piece.size();
+        }
+        for (auto piece: pieces) pending.buffered.addAll(piece);
+        if (allowance == 0) sendInline(pending);
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        KJ_UNREACHABLE;
+      }
+      KJ_CASE_ONEOF(done, Done) {
+        for (auto piece: pieces) {
+          KJ_REQUIRE(piece.size() == 0,
+              "response body is longer than the size passed to send()");
+        }
+      }
+    }
+  }
+
+  void sendInline(Pending& pending) {
+    pending.request.getResponse().setInlineBody(pending.buffered.asPtr());
+    auto request = kj::mv(pending.request);
+    auto disconnect = kj::mv(pending.earlyDisconnect);
+    // The request has its own copy of the body, so this also frees the buffer.
+    state = Done();
+    idleTask = nullptr;
+    dontWaitForRpc(request.send());
+    KJ_IF_SOME(d, disconnect) {
+      d.fulfiller->fulfill(kj::NEVER_DONE);
+    }
+  }
+
+  void startStreaming() {
+    // Runs as `idleTask`, so the body is pending.
+    auto& pending = state.get<Pending>();
+    auto pipeline = pending.request.send();
+    auto sink = factory.streamFactory.capnpToKj(pipeline.getBody());
+    dontWaitForRpc(kj::mv(pipeline));
+    kj::Maybe<kj::ForkedPromise<void>> prefixWrite;
+    if (pending.buffered.size() > 0) {
+      // Later writes have to wait for this one: the caller was told the buffered writes were
+      // done, so it may already be writing again. The write can outlive this object, so it owns
+      // its bytes.
+      auto bytes = pending.buffered.releaseAsArray();
+      prefixWrite = sink->write(bytes.asPtr()).attach(kj::mv(bytes)).fork();
+    }
+    KJ_IF_SOME(d, pending.earlyDisconnect) {
+      d.fulfiller->fulfill(sink->whenWriteDisconnected());
+    }
+    state = Streaming { kj::mv(sink), kj::mv(prefixWrite) };
+  }
+
+  kj::Promise<void> endStream() {
+    KJ_IF_SOME(p, state.get<Streaming>().prefixWrite) {
+      co_await p.addBranch();
+    }
+    // The sink stays in `state` until here, so that dropping this promise and then the writer
+    // still lets the prefix drain.
+    KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+      auto sink = kj::mv(streaming.sink);
+      state = Done();
+      KJ_IF_SOME(explicitEnd, kj::dynamicDowncastIfAvailable<ExplicitEndOutputStream>(*sink)) {
+        co_await explicitEnd.end();
+      }
+    }
+  }
+
+  template <typename Buffers>
+  kj::Promise<void> writeToSink(Streaming& streaming, Buffers buffers) {
+    auto& sink = *streaming.sink;
+    KJ_IF_SOME(p, streaming.prefixWrite) {
+      return p.addBranch().then([&sink, buffers]() { return sink.write(buffers); });
+    }
+    return sink.write(buffers);
+  }
+};
+
 class HttpOverCapnpFactory::HttpServiceResponseImpl final
     : public kj::HttpService::Response {
 public:
@@ -824,6 +1110,7 @@ public:
         method(getHttpMethod(request)),
         url(request.getUrl()),
         headers(factory.capnpToKj(request.getHeaders())),
+        maxResponseForm(request.getMaxResponseForm()),
         clientContext(kj::mv(clientContext)) {
     KJ_DASSERT(method != kj::HttpMethod::CONNECT);
   }
@@ -850,6 +1137,14 @@ public:
     KJ_IF_SOME(s, expectedBodySize) {
       rpcResponse.getBodySize().setFixed(s);
       hasBody = s > 0;
+    }
+
+    KJ_IF_SOME(s, expectedBodySize) {
+      if (factory.peerOptimizationLevel >= LEVEL_3 &&
+          maxResponseForm >= capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY &&
+          s > 0 && s <= MAX_INLINE_BODY_SIZE) {
+        return kj::heap<InlineResponseBody>(factory, kj::mv(req), s);
+      }
     }
 
     if (hasBody) {
@@ -886,26 +1181,9 @@ public:
   kj::HttpMethod method;
   kj::StringPtr url;
   kj::HttpHeaders headers;
+  uint8_t maxResponseForm;  // the request's `HttpRequest.maxResponseForm`
   capnp::HttpService::ClientRequestContext::Client clientContext;
   bool responseSent = false;
-
-  template <typename T>
-  void dontWaitForRpc(kj::Promise<T> promise) {
-    // When we call clientContext.startResponse(), we really don't want to actually wait for
-    // the reply to this RPC, because in many cases we will call this, write a response body,
-    // and then immediately return from the HttpService::request() handler. At that point, we
-    // would like CapnpToKjHttpServiceAdapter::request() to be able to propagate this return
-    // immediately *without* waiting for a round trip to the client, so without waiting for
-    // `startResponse()` to finish. However, we also do not want to inadvertently cancel
-    // `startResponse()`, so we have to save the promise somewhere. Since this is an RPC that
-    // doesn't depend on the lifetime of any other object... we will just detach() it.
-
-    promise.detach([](kj::Exception&& e) {
-      if (e.getType() == kj::Exception::Type::FAILED) {
-        KJ_LOG(ERROR, e);
-      }
-    });
-  }
 };
 
 class HttpOverCapnpFactory::HttpOverCapnpConnectResponseImpl final :
