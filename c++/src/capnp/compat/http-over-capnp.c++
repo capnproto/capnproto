@@ -900,68 +900,82 @@ class HttpOverCapnpFactory::InlineResponseBody final: public ExplicitEndOutputSt
 public:
   InlineResponseBody(HttpOverCapnpFactory& factory, StartResponseRequest request,
                      uint64_t expectedSize)
-      : factory(factory), request(kj::mv(request)), expectedSize(expectedSize),
+      : factory(factory),
+        state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none }),
         idleTask(kj::evalLast([this]() { startStreaming(); }).eagerlyEvaluate(nullptr)) {}
 
   ~InlineResponseBody() noexcept(false) {
-    if (!sent) {
-      // Dropped with the body incomplete, before the loop went idle. Send what there is; the
-      // receiver sees a body that ends early, as it would with a stream.
-      sendInline();
-    } else KJ_IF_SOME(r, replay) {
-      // The buffered writes already reported success. Keep the stream alive until the prefix
-      // write finishes. A later write or an explicit end() can observe a replay error. Dropping
-      // the writer discards that result.
-      r.addBranch().attach(kj::mv(stream)).detach([](kj::Exception&&) {});
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        // Dropped with the body incomplete, before the loop went idle. Send what there is; the
+        // receiver sees a body that ends early, as it would with a stream.
+        sendInline(pending);
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        KJ_IF_SOME(p, streaming.prefixWrite) {
+          // The buffered writes already reported success. Keep the sink alive until the prefix
+          // write finishes. A later write or an explicit end() can observe its error. Dropping
+          // the writer discards that result.
+          p.addBranch().attach(kj::mv(streaming.sink)).detach([](kj::Exception&&) {});
+        }
+      }
+      KJ_CASE_ONEOF(done, Done) {}
     }
   }
 
   kj::Promise<void> end() override {
-    if (!sent) sendInline();
-    if (stream == kj::none) return kj::READY_NOW;
-    return endStream();
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        sendInline(pending);
+        return kj::READY_NOW;
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        return endStream();
+      }
+      KJ_CASE_ONEOF(done, Done) {
+        return kj::READY_NOW;
+      }
+    }
+    KJ_UNREACHABLE;
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
-    KJ_IF_SOME(s, stream) {
-      return writeToStream(*s, buffer);
+    KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+      return writeToSink(streaming, buffer);
     }
-    if (addsToBuffer(buffer.size())) {
-      buffered.addAll(buffer);
-      if (buffered.size() == expectedSize) sendInline();
-    }
+    bufferPieces(kj::arrayPtr(buffer));
     return kj::READY_NOW;
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
-    KJ_IF_SOME(s, stream) {
-      return writeToStream(*s, pieces);
+    KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+      return writeToSink(streaming, pieces);
     }
-    size_t size = 0;
-    for (auto piece: pieces) size += piece.size();
-    if (addsToBuffer(size)) {
-      for (auto piece: pieces) buffered.addAll(piece);
-      if (buffered.size() == expectedSize) sendInline();
-    }
+    bufferPieces(pieces);
     return kj::READY_NOW;
   }
 
   kj::Promise<void> whenWriteDisconnected() override {
-    KJ_IF_SOME(s, stream) {
-      return s->whenWriteDisconnected();
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        // Nothing has been sent yet, so no disconnect could have been noticed. If the body ends
+        // up being streamed, the sink reports it.
+        KJ_IF_SOME(d, pending.earlyDisconnect) {
+          return d.promise.addBranch();
+        }
+        auto paf = kj::newPromiseAndFulfiller<kj::Promise<void>>();
+        return pending.earlyDisconnect
+            .emplace(Disconnect { paf.promise.fork(), kj::mv(paf.fulfiller) })
+            .promise.addBranch();
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        return streaming.sink->whenWriteDisconnected();
+      }
+      KJ_CASE_ONEOF(done, Done) {
+        return kj::NEVER_DONE;
+      }
     }
-    if (sent) {
-      // The response was sent inline or the producer closed the fallback stream.
-      return kj::NEVER_DONE;
-    }
-    // Nothing has been sent yet, so no disconnect could have been noticed. If the body ends up
-    // being streamed, the stream reports it.
-    KJ_IF_SOME(d, disconnect) {
-      return d.promise.addBranch();
-    }
-    auto paf = kj::newPromiseAndFulfiller<kj::Promise<void>>();
-    return disconnect.emplace(Disconnect { paf.promise.fork(), kj::mv(paf.fulfiller) })
-        .promise.addBranch();
+    KJ_UNREACHABLE;
   }
 
 private:
@@ -970,70 +984,119 @@ private:
     kj::Own<kj::PromiseFulfiller<kj::Promise<void>>> fulfiller;
   };
 
-  HttpOverCapnpFactory& factory;
-  StartResponseRequest request;
-  bool sent = false;  // whether startResponse() has been sent
-  uint64_t expectedSize;
-  kj::Vector<byte> buffered;
-  kj::Maybe<kj::Own<kj::AsyncOutputStream>> stream;  // set once the body is being streamed
-  kj::Maybe<kj::ForkedPromise<void>> replay;  // the write of `buffered` to `stream`
-  kj::Maybe<Disconnect> disconnect;  // set if whenWriteDisconnected() was called before `sent`
-  kj::Promise<void> idleTask;
+  struct Pending {
+    // startResponse() has not been sent. The body written so far is in `buffered`.
 
-  bool addsToBuffer(size_t size) {
-    // Whether a write of `size` bytes, made while nothing is being streamed, adds anything to
-    // `buffered`. Throws if it would take the body past the declared size.
-    if (size == 0) return false;
-    KJ_REQUIRE(!sent && size <= expectedSize - buffered.size(),
-        "response body is longer than the size passed to send()");
-    return true;
+    StartResponseRequest request;
+    uint64_t expectedSize;
+    kj::Vector<byte> buffered;
+    kj::Maybe<Disconnect> earlyDisconnect;  // set if whenWriteDisconnected() was called
+  };
+
+  struct Streaming {
+    // startResponse() was sent without the body, which goes to `sink`.
+
+    kj::Own<kj::AsyncOutputStream> sink;
+
+    kj::Maybe<kj::ForkedPromise<void>> prefixWrite;
+    // The write to `sink` of what was buffered while pending, if anything was. Later writes wait
+    // for it, and `sink` has to live until it is done.
+  };
+
+  struct Done {
+    // The response was sent with its body inline, or the sink was closed with end(). Nothing
+    // more can be written.
+  };
+
+  HttpOverCapnpFactory& factory;
+  kj::OneOf<Pending, Streaming, Done> state;
+
+  kj::Promise<void> idleTask;
+  // Starts streaming if the body is still pending when the event loop goes idle. Not part of
+  // `Pending`, so that the task can change the state without destroying itself.
+
+  void bufferPieces(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) {
+    // Handles a write made while nothing is being streamed. Throws, and keeps none of the
+    // pieces, if they would take the body past the declared size.
+    KJ_SWITCH_ONEOF(state) {
+      KJ_CASE_ONEOF(pending, Pending) {
+        // Compare each piece with what is left of the allowance: a sum of the sizes could wrap.
+        uint64_t allowance = pending.expectedSize - pending.buffered.size();
+        for (auto piece: pieces) {
+          KJ_REQUIRE(piece.size() <= allowance,
+              "response body is longer than the size passed to send()");
+          allowance -= piece.size();
+        }
+        for (auto piece: pieces) pending.buffered.addAll(piece);
+        if (allowance == 0) sendInline(pending);
+      }
+      KJ_CASE_ONEOF(streaming, Streaming) {
+        KJ_UNREACHABLE;
+      }
+      KJ_CASE_ONEOF(done, Done) {
+        for (auto piece: pieces) {
+          KJ_REQUIRE(piece.size() == 0,
+              "response body is longer than the size passed to send()");
+        }
+      }
+    }
   }
 
-  void sendInline() {
-    sent = true;
-    request.getResponse().setInlineBody(buffered.asPtr());
-    dontWaitForRpc(request.send());
-    buffered = kj::Vector<byte>();
+  void sendInline(Pending& pending) {
+    pending.request.getResponse().setInlineBody(pending.buffered.asPtr());
+    auto request = kj::mv(pending.request);
+    auto disconnect = kj::mv(pending.earlyDisconnect);
+    // The request has its own copy of the body, so this also frees the buffer.
+    state = Done();
     idleTask = nullptr;
+    dontWaitForRpc(request.send());
     KJ_IF_SOME(d, disconnect) {
       d.fulfiller->fulfill(kj::NEVER_DONE);
     }
   }
 
   void startStreaming() {
-    sent = true;
-    auto pipeline = request.send();
-    auto& s = *stream.emplace(factory.streamFactory.capnpToKj(pipeline.getBody()));
+    // Runs as `idleTask`, so the body is pending.
+    auto& pending = state.get<Pending>();
+    auto pipeline = pending.request.send();
+    auto sink = factory.streamFactory.capnpToKj(pipeline.getBody());
     dontWaitForRpc(kj::mv(pipeline));
-    if (buffered.size() > 0) {
+    kj::Maybe<kj::ForkedPromise<void>> prefixWrite;
+    if (pending.buffered.size() > 0) {
       // Later writes have to wait for this one: the caller was told the buffered writes were
       // done, so it may already be writing again. The write can outlive this object, so it owns
       // its bytes.
-      replay = s.write(buffered.asPtr()).attach(kj::mv(buffered)).fork();
+      auto bytes = pending.buffered.releaseAsArray();
+      prefixWrite = sink->write(bytes.asPtr()).attach(kj::mv(bytes)).fork();
     }
-    KJ_IF_SOME(d, disconnect) {
-      d.fulfiller->fulfill(s.whenWriteDisconnected());
+    KJ_IF_SOME(d, pending.earlyDisconnect) {
+      d.fulfiller->fulfill(sink->whenWriteDisconnected());
     }
+    state = Streaming { kj::mv(sink), kj::mv(prefixWrite) };
   }
 
   kj::Promise<void> endStream() {
-    KJ_IF_SOME(r, replay) {
-      co_await r.addBranch();
-      replay = kj::none;
+    KJ_IF_SOME(p, state.get<Streaming>().prefixWrite) {
+      co_await p.addBranch();
     }
-    KJ_IF_SOME(s, kj::mv(stream)) {
-      KJ_IF_SOME(explicitEnd, kj::dynamicDowncastIfAvailable<ExplicitEndOutputStream>(*s)) {
+    // The sink stays in `state` until here, so that dropping this promise and then the writer
+    // still lets the prefix drain.
+    KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+      auto sink = kj::mv(streaming.sink);
+      state = Done();
+      KJ_IF_SOME(explicitEnd, kj::dynamicDowncastIfAvailable<ExplicitEndOutputStream>(*sink)) {
         co_await explicitEnd.end();
       }
     }
   }
 
   template <typename Buffers>
-  kj::Promise<void> writeToStream(kj::AsyncOutputStream& s, Buffers buffers) {
-    KJ_IF_SOME(r, replay) {
-      return r.addBranch().then([&s, buffers]() { return s.write(buffers); });
+  kj::Promise<void> writeToSink(Streaming& streaming, Buffers buffers) {
+    auto& sink = *streaming.sink;
+    KJ_IF_SOME(p, streaming.prefixWrite) {
+      return p.addBranch().then([&sink, buffers]() { return sink.write(buffers); });
     }
-    return s.write(buffers);
+    return sink.write(buffers);
   }
 };
 

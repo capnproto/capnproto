@@ -865,6 +865,16 @@ kj::Promise<void> writeTooLongInPieces(
   co_await body->write(pieces);
 }
 
+kj::Promise<void> writePiecesWhoseSizesWrap(
+    const kj::HttpHeaderTable& table, kj::HttpService::Response& response) {
+  // Declares six bytes and makes one write of two pieces whose sizes add up to zero in a size_t.
+  // The second piece has no such bytes behind it; the write has to fail without reading them.
+  auto body = response.send(200, "OK", kj::HttpHeaders(table), uint64_t(6));
+  auto first = "x"_kjb;
+  kj::ArrayPtr<const byte> pieces[] = { first, kj::arrayPtr(first.begin(), size_t(kj::maxValue)) };
+  co_await body->write(pieces);
+}
+
 kj::Promise<void> writeThenEmptyWrites(
     const kj::HttpHeaderTable& table, kj::HttpService::Response& response) {
   // Writes the whole body, and then writes that add nothing to it.
@@ -1045,6 +1055,15 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 rejects a body longer than the declared s
   // In one write of several pieces.
   {
     InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, writeTooLongInPieces);
+    KJ_EXPECT_THROW_MESSAGE(MESSAGE, test.done.wait(test.waitScope));
+    test.waitScope.poll();
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "");
+  }
+
+  // In one write of pieces whose sizes cannot be added up, as on a system where size_t is
+  // 32 bits.
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, writePiecesWhoseSizesWrap);
     KJ_EXPECT_THROW_MESSAGE(MESSAGE, test.done.wait(test.waitScope));
     test.waitScope.poll();
     KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "");
