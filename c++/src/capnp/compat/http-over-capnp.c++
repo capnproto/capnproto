@@ -368,6 +368,29 @@ private:
 
 // =======================================================================================
 
+namespace {
+
+kj::Promise<void> writeInlineBody(
+    kj::Own<kj::AsyncOutputStream> bodyStream, Data::Reader inlineBody) {
+  // Writes a body that arrived with the head of its response, and drops the stream. If the body
+  // is shorter than the promised size, dropping the stream reports the early end, as when a
+  // streamed body is cut short.
+
+  // Nothing is written for an empty body: the stream of a response that has no body does not
+  // take a write.
+  if (inlineBody.size() == 0) return kj::READY_NOW;
+
+  auto body = kj::heapArray<byte>(inlineBody);
+  // Keep a synchronous write exception in the promise that request() awaits.
+  auto write = kj::evalNow([&]() { return bodyStream->write(body.asPtr()); });
+  // Nothing waits for the result until request() returns, and the server may keep that running
+  // after it has responded. The write must not wait for it, so it is evaluated eagerly: it makes
+  // progress on its own, and the stream is dropped as soon as it is done.
+  return write.attach(kj::mv(bodyStream), kj::mv(body)).eagerlyEvaluate(nullptr);
+}
+
+}  // namespace
+
 class HttpOverCapnpFactory::ClientRequestContextImpl final
     : public capnp::HttpService::ClientRequestContext::Server {
 public:
@@ -402,7 +425,7 @@ public:
 
     if (rpcResponse.hasInlineBody()) {
       // The whole body arrived with the head.
-      writeInlineBody(kj::mv(bodyStream), rpcResponse.getInlineBody());
+      responsePumpTask = writeInlineBody(kj::mv(bodyStream), rpcResponse.getInlineBody());
       return kj::READY_NOW;
     }
 
@@ -534,24 +557,6 @@ private:
   kj::HttpService::Response& kjResponse;
   bool sentResponse = false;
   bool closingForOverload = false;
-
-  void writeInlineBody(kj::Own<kj::AsyncOutputStream> bodyStream, Data::Reader inlineBody) {
-    // Writes a body that arrived with the head of its response, and drops the stream. If the body
-    // is shorter than the promised size, dropping the stream reports the early end, as when a
-    // streamed body is cut short.
-
-    // Nothing is written for an empty body: the stream of a response that has no body does not
-    // take a write.
-    if (inlineBody.size() == 0) return;
-
-    auto body = kj::heapArray<byte>(inlineBody);
-    // Keep a synchronous write exception in the promise that request() awaits.
-    auto write = kj::evalNow([&]() { return bodyStream->write(body.asPtr()); });
-    // Nothing waits for `responsePumpTask` until request() returns, and the server may keep that
-    // running after it has responded. The write must not wait for it, so it is evaluated eagerly:
-    // it makes progress on its own, and the stream is dropped as soon as it is done.
-    responsePumpTask = write.attach(kj::mv(bodyStream), kj::mv(body)).eagerlyEvaluate(nullptr);
-  }
 
   kj::Promise<void> finishPumpInner() {
     KJ_IF_SOME(r, responsePumpTask) {
