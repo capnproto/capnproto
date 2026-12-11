@@ -2980,5 +2980,106 @@ KJ_TEST("Event arm methods - breadthFirstInsertPoint tracks correctly when head 
   KJ_EXPECT(log[2] == "C");
 }
 
+class BusyPollEventPort final: public EventPort {
+  // Records poll() and wait() calls in a shared log. wait() fulfills `fulfiller`, if set.
+
+public:
+  explicit BusyPollEventPort(Vector<StringPtr>& log): log(log) {}
+
+  bool wait() override {
+    log.add("wait");
+    KJ_IF_SOME(f, fulfiller) {
+      f->fulfill();
+      fulfiller = kj::none;
+    }
+    return false;
+  }
+  bool poll() override {
+    log.add("poll");
+    return false;
+  }
+
+  kj::Maybe<Own<PromiseFulfiller<void>>> fulfiller;
+
+private:
+  Vector<StringPtr>& log;
+};
+
+KJ_TEST("busy poll interval 0 polls between turns but not once the queue is empty") {
+  Vector<StringPtr> log;
+  BusyPollEventPort port(log);
+  EventLoop loop(port);
+  WaitScope waitScope(loop);
+  waitScope.setBusyPollInterval(0);
+
+  RecordingEvent a(log, "a");
+  RecordingEvent b(log, "b");
+  RecordingEvent c(log, "c");
+  a.armBreadthFirst();
+  b.armBreadthFirst();
+  c.armBreadthFirst();
+
+  auto paf = newPromiseAndFulfiller<void>();
+  port.fulfiller = kj::mv(paf.fulfiller);
+  paf.promise.wait(waitScope);
+
+  // No poll() after "c", which empties the queue, nor after the turn that completes the promise.
+  KJ_EXPECT(strArray(log, ",") == "a,poll,b,poll,c,wait", log);
+}
+
+KJ_TEST("busy poll interval N polls after N+1 turns unless the queue is empty") {
+  Vector<StringPtr> log;
+  BusyPollEventPort port(log);
+  EventLoop loop(port);
+  WaitScope waitScope(loop);
+  waitScope.setBusyPollInterval(2);
+
+  RecordingEvent a(log, "a");
+  RecordingEvent b(log, "b");
+  RecordingEvent c(log, "c");
+  RecordingEvent d(log, "d");
+  RecordingEvent e(log, "e");
+  RecordingEvent f(log, "f");
+  a.armBreadthFirst();
+  b.armBreadthFirst();
+  c.armBreadthFirst();
+  d.armBreadthFirst();
+  e.armBreadthFirst();
+  f.armBreadthFirst();
+
+  auto paf = newPromiseAndFulfiller<void>();
+  port.fulfiller = kj::mv(paf.fulfiller);
+  paf.promise.wait(waitScope);
+
+  // "c" is the third turn with work still queued, so poll() runs. "f" is the third turn after
+  // that, but it empties the queue, so the loop goes straight to wait().
+  KJ_EXPECT(strArray(log, ",") == "a,b,c,poll,d,e,f,wait", log);
+}
+
+KJ_TEST("busy poll is skipped on the turn that completes the awaited promise") {
+  Vector<StringPtr> log;
+  BusyPollEventPort port(log);
+  EventLoop loop(port);
+  WaitScope waitScope(loop);
+  waitScope.setBusyPollInterval(0);
+
+  auto paf = newPromiseAndFulfiller<void>();
+  RecordingEvent after(log, "after");
+  auto trigger = evalLater([&]() {
+    paf.fulfiller->fulfill();
+    after.armBreadthFirst();
+  }).eagerlyEvaluate(nullptr);
+
+  // `trigger` fulfills `paf` (arming `doneEvent` depth-first) and arms `after` breadth-first.
+  // One busy poll runs after `trigger`; then `doneEvent` fires while `after` is still queued,
+  // and wait() must return without a second poll().
+  paf.promise.wait(waitScope);
+  KJ_EXPECT(strArray(log, ",") == "poll", log);
+
+  // Drain `after` cleanly before waitScope goes away.
+  waitScope.poll();
+  KJ_EXPECT(strArray(log, ",") == "poll,after,poll", log);
+}
+
 }  // namespace
 }  // namespace kj
