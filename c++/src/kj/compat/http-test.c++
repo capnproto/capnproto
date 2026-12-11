@@ -9387,5 +9387,187 @@ KJ_TEST("Range header parsing") {
   }
 }
 
+class EagerHupIoStream final: public kj::AsyncIoStream {
+  // Wraps an AsyncIoStream and resolves whenWriteDisconnected() as soon as the server calls
+  // shutdownWrite() (simulating Linux raising EPOLLHUP on a socket whose peer has already
+  // half-closed), or when explicitly triggered via triggerWriteDisconnect().
+public:
+  EagerHupIoStream(kj::Own<kj::AsyncIoStream> inner, bool& shutdownWriteCalled)
+      : inner(kj::mv(inner)), shutdownWriteCalled(shutdownWriteCalled) {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    disconnectPromise = paf.promise.fork();
+    disconnectFulfiller = kj::mv(paf.fulfiller);
+  }
+
+  void triggerWriteDisconnect() {
+    disconnectFulfiller->fulfill();
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner->tryRead(buffer, minBytes, maxBytes);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    return inner->write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner->write(pieces);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return disconnectPromise.addBranch().exclusiveJoin(inner->whenWriteDisconnected());
+  }
+  void shutdownWrite() override {
+    shutdownWriteCalled = true;
+    inner->shutdownWrite();
+    disconnectFulfiller->fulfill();
+  }
+
+private:
+  kj::Own<kj::AsyncIoStream> inner;
+  kj::ForkedPromise<void> disconnectPromise = nullptr;
+  kj::Own<kj::PromiseFulfiller<void>> disconnectFulfiller;
+  bool& shutdownWriteCalled;
+};
+
+class PumpingWebSocketService final: public kj::HttpService {
+public:
+  PumpingWebSocketService(kj::HttpClient& upstream, bool& completedNormally)
+      : upstream(upstream), completedNormally(completedNormally) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
+                            const kj::HttpHeaders& headers,
+                            kj::AsyncInputStream& requestBody,
+                            Response& response) override {
+    auto upstreamResp = co_await upstream.openWebSocket(url, headers);
+    KJ_ASSERT(upstreamResp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto upstreamWs = kj::mv(upstreamResp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto downstreamWs = response.acceptWebSocket(*upstreamResp.headers);
+
+    auto up = downstreamWs->pumpTo(*upstreamWs);
+    auto down = upstreamWs->pumpTo(*downstreamWs);
+    co_await kj::joinPromises(kj::arr(kj::mv(up), kj::mv(down)));
+    downstreamWs = nullptr;
+    upstreamWs = nullptr;
+
+    // Yield after optimizedPumpTo() has called shutdownWrite() on the upgraded stream.
+    // On Linux, EPOLLHUP fires when both halves are shut down; HttpServer must not cancel us here.
+    co_await kj::yield();
+    completedNormally = true;
+  }
+
+private:
+  kj::HttpClient& upstream;
+  bool& completedNormally;
+};
+
+KJ_TEST("HttpServer WebSocket shutdownWrite does not cancel handler on EPOLLHUP") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  kj::HttpHeaderTable headerTable;
+  FakeEntropySource entropySource;
+  HttpClientSettings clientSettings;
+  clientSettings.entropySource = entropySource;
+
+  auto originDonePaf = kj::newPromiseAndFulfiller<void>();
+  class OriginService final: public kj::HttpService {
+  public:
+    OriginService(const kj::HttpHeaderTable& table, kj::Promise<void> donePromise)
+        : table(table), donePromise(kj::mv(donePromise)) {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+                              kj::AsyncInputStream&, Response& response) override {
+      auto ws = response.acceptWebSocket(kj::HttpHeaders(table));
+      auto msg = co_await ws->receive();
+      KJ_ASSERT(msg.is<kj::WebSocket::Close>());
+      co_await ws->close(1000, "bye"_kj);
+      ws->disconnect();
+      // Drain until client EOF so TwoWayPipe's lazy BlockedPumpFrom observes clientWs->disconnect().
+      co_await ws->receive().ignoreResult().catch_([](kj::Exception&&) {});
+      co_await donePromise;
+    }
+  private:
+    const kj::HttpHeaderTable& table;
+    kj::Promise<void> donePromise;
+  };
+
+  OriginService originService(headerTable, kj::mv(originDonePaf.promise));
+  kj::HttpServer originServer(timer, headerTable, originService);
+  auto originPipe = kj::newTwoWayPipe();
+  auto originListen = originServer.listenHttp(kj::mv(originPipe.ends[0]));
+  auto originClient = kj::newHttpClient(headerTable, *originPipe.ends[1], clientSettings);
+
+  bool completedNormally = false;
+  bool shutdownWriteCalled = false;
+  PumpingWebSocketService proxyService(*originClient, completedNormally);
+  kj::HttpServer frontServer(timer, headerTable, proxyService);
+  auto frontPipe = kj::newTwoWayPipe();
+  auto hupStream = kj::heap<EagerHupIoStream>(kj::mv(frontPipe.ends[0]), shutdownWriteCalled);
+  auto frontListen = frontServer.listenHttp(kj::mv(hupStream));
+  auto frontClient = kj::newHttpClient(headerTable, *frontPipe.ends[1], clientSettings);
+
+  auto resp = frontClient->openWebSocket("/ws", kj::HttpHeaders(headerTable)).wait(waitScope);
+  KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+  auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+
+  clientWs->close(1000, "done"_kj).wait(waitScope);
+  auto reply = clientWs->receive().wait(waitScope);
+  KJ_ASSERT(reply.is<kj::WebSocket::Close>());
+  KJ_EXPECT(reply.get<kj::WebSocket::Close>().code == 1000);
+
+  clientWs->disconnect();
+  frontListen.wait(waitScope);
+  clientWs = nullptr;
+  frontClient = nullptr;
+  originDonePaf.fulfiller->fulfill();
+  originClient = nullptr;
+  originListen.wait(waitScope);
+  KJ_EXPECT(shutdownWriteCalled);
+  KJ_EXPECT(completedNormally);
+}
+
+KJ_TEST("HttpServer WebSocket cancels handler on write disconnect before server shutdownWrite") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  kj::HttpHeaderTable headerTable;
+  FakeEntropySource entropySource;
+  HttpClientSettings clientSettings;
+  clientSettings.entropySource = entropySource;
+
+  bool canceled = false;
+  bool shutdownWriteCalled = false;
+  class WaitingService final: public kj::HttpService {
+  public:
+    WaitingService(const kj::HttpHeaderTable& table, bool& canceled)
+        : table(table), canceled(canceled) {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+                              kj::AsyncInputStream&, Response& response) override {
+      auto ws = response.acceptWebSocket(kj::HttpHeaders(table));
+      KJ_DEFER(canceled = true);
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
+  private:
+    const kj::HttpHeaderTable& table;
+    bool& canceled;
+  };
+
+  WaitingService service(headerTable, canceled);
+  kj::HttpServer server(timer, headerTable, service);
+  auto pipe = kj::newTwoWayPipe();
+  auto hupStream = kj::heap<EagerHupIoStream>(kj::mv(pipe.ends[0]), shutdownWriteCalled);
+  auto& hupRef = *hupStream;
+  auto listen = server.listenHttp(kj::mv(hupStream));
+  auto client = kj::newHttpClient(headerTable, *pipe.ends[1], clientSettings);
+
+  auto resp = client->openWebSocket("/ws", kj::HttpHeaders(headerTable)).wait(waitScope);
+  KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+  auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+
+  KJ_EXPECT(!canceled);
+  hupRef.triggerWriteDisconnect();
+  listen.wait(waitScope);
+  KJ_EXPECT(!shutdownWriteCalled);
+  KJ_EXPECT(canceled);
+}
+
 }  // namespace
 }  // namespace kj

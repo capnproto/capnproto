@@ -21,6 +21,7 @@
 
 #include "http-over-capnp.h"
 #include <capnp/message.h>
+#include <capnp/rpc-twoparty.h>
 #include <kj/test.h>
 
 #ifndef TEST_PEER_OPTIMIZATION_LEVEL
@@ -747,6 +748,7 @@ void runWebSocketOverloadTest(kj::HttpHeaderTable& headerTable,
                               kj::WaitScope& waitScope) {
   enum class Scenario { IDLE, PENDING_WRITE, CLOSED };
   for (auto scenario: {Scenario::IDLE, Scenario::PENDING_WRITE, Scenario::CLOSED}) {
+    KJ_CONTEXT(static_cast<int>(scenario));
     auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
     auto donePaf = kj::newPromiseAndFulfiller<void>();
 
@@ -765,10 +767,7 @@ void runWebSocketOverloadTest(kj::HttpHeaderTable& headerTable,
       KJ_EXPECT(!send.poll(waitScope));
       donePaf.fulfiller->reject(KJ_EXCEPTION(OVERLOADED, "backend overloaded"));
 
-      auto message = clientWs->receive().wait(waitScope);
-      KJ_ASSERT(message.is<kj::String>());
-      KJ_EXPECT(message.get<kj::String>() == "message before overload");
-      send.wait(waitScope);
+      KJ_EXPECT_THROW(DISCONNECTED, send.wait(waitScope));
       KJ_EXPECT_THROW(DISCONNECTED, clientWs->receive().wait(waitScope));
     } else if (scenario == Scenario::CLOSED) {
       auto close = serverWs->close(1234, "closed before overload"_kj);
@@ -1394,6 +1393,684 @@ KJ_TEST("HTTP-over-Cap'n-Proto Connect reports the outcome of startTls") {
   request.connection->shutdownWrite();
   expectEnd(*request.connection).wait(waitScope);
   listenTask.wait(waitScope);
+}
+
+KJ_TEST("HTTP-over-Cap'n Proto WebSocket LEVEL_2 and LEVEL_3 interoperability") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  struct LevelPair {
+    HttpOverCapnpFactory::OptimizationLevel clientLevel;
+    HttpOverCapnpFactory::OptimizationLevel serverLevel;
+  };
+  LevelPair pairs[] = {
+    { HttpOverCapnpFactory::LEVEL_3, HttpOverCapnpFactory::LEVEL_3 },
+    { HttpOverCapnpFactory::LEVEL_3, HttpOverCapnpFactory::LEVEL_2 },
+    { HttpOverCapnpFactory::LEVEL_2, HttpOverCapnpFactory::LEVEL_3 },
+  };
+
+  for (auto pair: pairs) {
+    KJ_CONTEXT(static_cast<int>(pair.clientLevel), static_cast<int>(pair.serverLevel));
+    ByteStreamFactory streamFactory1;
+    ByteStreamFactory streamFactory2;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    HttpOverCapnpFactory clientFactory(streamFactory1, tableBuilder, pair.clientLevel);
+    HttpOverCapnpFactory serverFactory(streamFactory2, tableBuilder, pair.serverLevel);
+    auto headerTable = tableBuilder.build();
+
+    for (auto testCase: {runWebSocketBasicTestCase, runWebSocketAbortTestCase}) {
+      auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+      auto donePaf = kj::newPromiseAndFulfiller<void>();
+
+      auto back = serverFactory.kjToCapnp(kj::heap<WebSocketAccepter>(
+          *headerTable, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)));
+      auto front = clientFactory.capnpToKj(kj::mv(back));
+      auto client = kj::newHttpClient(*front);
+
+      auto resp = client->openWebSocket("/ws", kj::HttpHeaders(*headerTable)).wait(waitScope);
+      KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+      auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+      auto serverWs = wsPaf.promise.wait(waitScope);
+
+      testCase(*clientWs, *serverWs, waitScope);
+    }
+
+    // Also check overload close (1013) at this level pair.
+    {
+      auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+      auto donePaf = kj::newPromiseAndFulfiller<void>();
+
+      auto back = serverFactory.kjToCapnp(kj::heap<WebSocketAccepter>(
+          *headerTable, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)));
+      auto front = clientFactory.capnpToKj(kj::mv(back));
+      auto client = kj::newHttpClient(*front);
+
+      auto resp = client->openWebSocket("/ws", kj::HttpHeaders(*headerTable)).wait(waitScope);
+      KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+      auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+      auto serverWs = wsPaf.promise.wait(waitScope);
+
+      donePaf.fulfiller->reject(KJ_EXCEPTION(OVERLOADED, "backend overloaded"));
+      auto message = clientWs->receive().wait(waitScope);
+      KJ_ASSERT(message.is<kj::WebSocket::Close>());
+      KJ_EXPECT(message.get<kj::WebSocket::Close>().code == 1013);
+      KJ_EXPECT(message.get<kj::WebSocket::Close>().reason == "Service overloaded; retry later.");
+    }
+  }
+}
+
+class WebSocketPassthroughService final: public kj::HttpService {
+  // Proxies an incoming WebSocket request to an upstream HttpClient using WebSocket::pumpTo().
+public:
+  WebSocketPassthroughService(kj::HttpClient& upstream) : upstream(upstream) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
+                            const kj::HttpHeaders& headers,
+                            kj::AsyncInputStream& requestBody,
+                            Response& response) override {
+    auto upstreamResp = co_await upstream.openWebSocket(url, headers);
+    KJ_ASSERT(upstreamResp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto upstreamWs = kj::mv(upstreamResp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto downstreamWs = response.acceptWebSocket(*upstreamResp.headers);
+
+    auto up = downstreamWs->pumpTo(*upstreamWs);
+    auto down = upstreamWs->pumpTo(*downstreamWs);
+    co_await kj::joinPromises(kj::arr(kj::mv(up), kj::mv(down)));
+  }
+
+private:
+  kj::HttpClient& upstream;
+};
+
+class TestEntropySource final: public kj::EntropySource {
+public:
+  void generate(kj::ArrayPtr<byte> buffer) override {
+    for (auto& b: buffer) {
+      b = static_cast<byte>(++counter);
+    }
+  }
+private:
+  uint8_t counter = 0;
+};
+
+KJ_TEST("HTTP-over-Cap'n Proto raw WebSocket pass-through >32 MiB") {
+  // End-to-end client -> HttpServer -> HttpOverCapnp -> proxy -> origin HttpServer, sending a
+  // message larger than WebSocket::SUGGESTED_MAX_MESSAGE_SIZE (32 MiB) in both directions.
+  // Only possible when raw byte-stream pumping (optimizedPumpTo) is engaged across the RPC hop.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  TestEntropySource entropy;
+  kj::HttpClientSettings clientSettings;
+  clientSettings.entropySource = entropy;
+
+  ByteStreamFactory clientStreamFactory;
+  ByteStreamFactory serverStreamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory clientFactory(
+      clientStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+  HttpOverCapnpFactory serverFactory(
+      serverStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+  auto table = tableBuilder.build();
+
+  // Origin server accepting WebSockets.
+  auto originWsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+  auto originDonePaf = kj::newPromiseAndFulfiller<void>();
+  WebSocketAccepter originService(
+      *table, kj::mv(originWsPaf.fulfiller), kj::mv(originDonePaf.promise));
+  kj::HttpServer originServer(timer, *table, originService);
+  auto originPipe = kj::newTwoWayPipe();
+  auto originListenTask = originServer.listenHttp(kj::mv(originPipe.ends[0]));
+  auto originClient = kj::newHttpClient(*table, *originPipe.ends[1], clientSettings);
+
+  // Proxy service behind HttpOverCapnp.
+  auto capnpService = serverFactory.kjToCapnp(
+      kj::heap<WebSocketPassthroughService>(*originClient));
+  auto ingressService = clientFactory.capnpToKj(kj::mv(capnpService));
+
+  // Front HttpServer talking to the external WebSocket client.
+  kj::HttpServer frontServer(timer, *table, *ingressService);
+  auto frontPipe = kj::newTwoWayPipe();
+  auto frontListenTask = frontServer.listenHttp(kj::mv(frontPipe.ends[0]));
+  auto frontClient = kj::newHttpClient(*table, *frontPipe.ends[1], clientSettings);
+
+  auto resp = frontClient->openWebSocket("/big", kj::HttpHeaders(*table)).wait(waitScope);
+  KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+  auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+  auto originWs = originWsPaf.promise.wait(waitScope);
+
+  // 33 MiB > SUGGESTED_MAX_MESSAGE_SIZE (32 MiB).
+  constexpr size_t BIG_SIZE = 33 * 1024 * 1024;
+  auto payload = kj::heapArray<byte>(BIG_SIZE);
+  for (size_t i = 0; i < BIG_SIZE; ++i) {
+    payload[i] = static_cast<byte>((i * 31) & 0xff);
+  }
+
+  // Client -> Origin (>32 MiB).
+  {
+    auto sendTask = clientWs->send(payload);
+    auto recvTask = originWs->receive(BIG_SIZE + 1024);
+    auto msg = recvTask.wait(waitScope);
+    sendTask.wait(waitScope);
+    KJ_ASSERT(msg.is<kj::Array<byte>>());
+    auto& received = msg.get<kj::Array<byte>>();
+    KJ_ASSERT(received.size() == BIG_SIZE);
+    KJ_EXPECT(memcmp(received.begin(), payload.begin(), BIG_SIZE) == 0);
+  }
+
+  // Origin -> Client (>32 MiB).
+  {
+    auto sendTask = originWs->send(payload);
+    auto recvTask = clientWs->receive(BIG_SIZE + 1024);
+    auto msg = recvTask.wait(waitScope);
+    sendTask.wait(waitScope);
+    KJ_ASSERT(msg.is<kj::Array<byte>>());
+    auto& received = msg.get<kj::Array<byte>>();
+    KJ_ASSERT(received.size() == BIG_SIZE);
+    KJ_EXPECT(memcmp(received.begin(), payload.begin(), BIG_SIZE) == 0);
+  }
+
+  // Clean close handshake.
+  auto clientClose = clientWs->close(1000, "done"_kj);
+  auto originCloseMsg = originWs->receive().wait(waitScope);
+  KJ_ASSERT(originCloseMsg.is<kj::WebSocket::Close>());
+  KJ_EXPECT(originCloseMsg.get<kj::WebSocket::Close>().code == 1000);
+  clientClose.wait(waitScope);
+
+  auto originClose = originWs->close(1000, "bye"_kj);
+  auto clientCloseMsg = clientWs->receive().wait(waitScope);
+  KJ_ASSERT(clientCloseMsg.is<kj::WebSocket::Close>());
+  KJ_EXPECT(clientCloseMsg.get<kj::WebSocket::Close>().code == 1000);
+  originClose.wait(waitScope);
+
+  originWs = nullptr;
+  clientWs = nullptr;
+  originDonePaf.fulfiller->fulfill();
+  frontListenTask.wait(waitScope);
+  originListenTask.wait(waitScope);
+}
+
+class CustomExtWebSocketAccepter final: public kj::HttpService {
+public:
+  CustomExtWebSocketAccepter(const kj::HttpHeaderTable& table,
+                             kj::HttpHeaderId extHeaderId,
+                             kj::Maybe<kj::StringPtr> responseExt,
+                             kj::Own<kj::PromiseFulfiller<kj::Own<kj::WebSocket>>> wsFulfiller,
+                             kj::Promise<void> donePromise)
+      : table(table), extHeaderId(extHeaderId), responseExt(responseExt),
+        wsFulfiller(kj::mv(wsFulfiller)), donePromise(kj::mv(donePromise)) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
+                            const kj::HttpHeaders& headers,
+                            kj::AsyncInputStream& requestBody,
+                            Response& response) override {
+    kj::HttpHeaders respHeaders(table);
+    KJ_IF_SOME(ext, responseExt) {
+      respHeaders.setPtr(extHeaderId, ext);
+    }
+    wsFulfiller->fulfill(response.acceptWebSocket(respHeaders));
+    return kj::mv(donePromise);
+  }
+
+private:
+  const kj::HttpHeaderTable& table;
+  kj::HttpHeaderId extHeaderId;
+  kj::Maybe<kj::StringPtr> responseExt;
+  kj::Own<kj::PromiseFulfiller<kj::Own<kj::WebSocket>>> wsFulfiller;
+  kj::Promise<void> donePromise;
+};
+
+KJ_TEST("HTTP-over-Cap'n Proto raw WebSocket permessage-deflate pass-through") {
+  // Tests permessage-deflate negotiation through HttpOverCapnp with MANUAL_COMPRESSION:
+  // 1) Agreed asymmetric parameters (client_no_context_takeover; server_max_window_bits=10)
+  // 2) Origin declines compression even though client offered it.
+  struct Case {
+    kj::StringPtr requestOffer;
+    kj::Maybe<kj::StringPtr> originAccept;
+    bool expectCompressedHeader;
+  };
+  Case cases[] = {
+    {
+      "permessage-deflate; client_no_context_takeover; server_max_window_bits=10"_kj,
+      kj::StringPtr("permessage-deflate; client_no_context_takeover; server_max_window_bits=10"_kj),
+      true,
+    },
+    {
+      "permessage-deflate"_kj,
+      kj::none,
+      false,
+    },
+  };
+
+  for (auto& testCase: cases) {
+    KJ_CONTEXT(testCase.requestOffer, testCase.expectCompressedHeader);
+    kj::EventLoop eventLoop;
+    kj::WaitScope waitScope(eventLoop);
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+
+    ByteStreamFactory clientStreamFactory;
+    ByteStreamFactory serverStreamFactory;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    auto extHeaderId = tableBuilder.add("Sec-WebSocket-Extensions"_kj);
+    HttpOverCapnpFactory clientFactory(
+        clientStreamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+    HttpOverCapnpFactory serverFactory(
+        serverStreamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+    auto table = tableBuilder.build();
+
+    kj::HttpServerSettings manualServerSettings;
+    manualServerSettings.webSocketCompressionMode = kj::HttpServerSettings::MANUAL_COMPRESSION;
+
+    kj::HttpClientSettings manualClientSettings;
+    TestEntropySource entropy;
+    manualClientSettings.entropySource = entropy;
+    manualClientSettings.webSocketCompressionMode = kj::HttpClientSettings::MANUAL_COMPRESSION;
+
+    auto originWsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto originDonePaf = kj::newPromiseAndFulfiller<void>();
+    CustomExtWebSocketAccepter originService(
+        *table, extHeaderId, testCase.originAccept,
+        kj::mv(originWsPaf.fulfiller), kj::mv(originDonePaf.promise));
+    kj::HttpServer originServer(timer, *table, originService, manualServerSettings);
+    auto originPipe = kj::newTwoWayPipe();
+    auto originListenTask = originServer.listenHttp(kj::mv(originPipe.ends[0]));
+    auto originClient = kj::newHttpClient(*table, *originPipe.ends[1], manualClientSettings);
+
+    auto capnpService = serverFactory.kjToCapnp(
+        kj::heap<WebSocketPassthroughService>(*originClient));
+    auto ingressService = clientFactory.capnpToKj(kj::mv(capnpService));
+
+    kj::HttpServer frontServer(timer, *table, *ingressService, manualServerSettings);
+    auto frontPipe = kj::newTwoWayPipe();
+    auto frontListenTask = frontServer.listenHttp(kj::mv(frontPipe.ends[0]));
+    auto frontClient = kj::newHttpClient(*table, *frontPipe.ends[1], manualClientSettings);
+
+    kj::HttpHeaders reqHeaders(*table);
+    reqHeaders.setPtr(extHeaderId, testCase.requestOffer);
+    auto resp = frontClient->openWebSocket("/deflate", reqHeaders).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    if (testCase.expectCompressedHeader) {
+      KJ_EXPECT(resp.headers->get(extHeaderId) != kj::none);
+    } else {
+      KJ_EXPECT(resp.headers->get(extHeaderId) == kj::none);
+    }
+
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto originWs = originWsPaf.promise.wait(waitScope);
+
+    // Highly compressible payload (exercises deflate when negotiated).
+    auto compressible = kj::heapString(64 * 1024);
+    compressible.asArray().fill('A');
+    kj::StringPtr text(compressible);
+
+    // Client -> Origin
+    {
+      auto sendTask = clientWs->send(text);
+      auto msg = originWs->receive().wait(waitScope);
+      sendTask.wait(waitScope);
+      KJ_ASSERT(msg.is<kj::String>());
+      KJ_EXPECT(msg.get<kj::String>() == text);
+    }
+
+    // Origin -> Client
+    {
+      auto sendTask = originWs->send(text);
+      auto msg = clientWs->receive().wait(waitScope);
+      sendTask.wait(waitScope);
+      KJ_ASSERT(msg.is<kj::String>());
+      KJ_EXPECT(msg.get<kj::String>() == text);
+    }
+
+    auto cClose = clientWs->close(1000, "ok"_kj);
+    KJ_ASSERT(originWs->receive().wait(waitScope).is<kj::WebSocket::Close>());
+    cClose.wait(waitScope);
+    auto oClose = originWs->close(1000, "ok"_kj);
+    KJ_ASSERT(clientWs->receive().wait(waitScope).is<kj::WebSocket::Close>());
+    oClose.wait(waitScope);
+
+    originWs = nullptr;
+    clientWs = nullptr;
+    originDonePaf.fulfiller->fulfill();
+    frontListenTask.wait(waitScope);
+    originListenTask.wait(waitScope);
+  }
+}
+
+class MidFrameOverloadServer final: public capnp::HttpService::Server {
+  // Calls startRawWebSocket, writes an incomplete RFC 6455 frame header+partial payload to `down`,
+  // then rejects request() with OVERLOADED to verify that no corrupt Close(1013) frame is injected.
+public:
+  MidFrameOverloadServer(ByteStreamFactory& streamFactory,
+                         kj::Own<kj::PromiseFulfiller<void>> wrotePartialFulfiller,
+                         kj::Promise<void> triggerOverload)
+      : streamFactory(streamFactory),
+        wrotePartialFulfiller(kj::mv(wrotePartialFulfiller)),
+        triggerOverload(kj::mv(triggerOverload)) {}
+
+  kj::Promise<void> request(RequestContext context) override {
+    auto ctx = context.getParams().getContext();
+    auto upPipe = kj::newOneWayPipe();
+    auto req = ctx.startRawWebSocketRequest();
+    req.setUp(streamFactory.kjToCapnp(kj::mv(upPipe.out)));
+    auto pipeline = req.send();
+    auto down = streamFactory.capnpToKjExplicitEnd(pipeline.getDown());
+
+    // Write a 10-byte text frame header + only 3 bytes of payload (incomplete frame).
+    static constexpr byte partialFrame[] = { 0x81, 0x0a, 'a', 'b', 'c' };
+    auto writePromise = down->write(kj::arrayPtr(partialFrame, sizeof(partialFrame)));
+    return writePromise.then([this, down = kj::mv(down), upIn = kj::mv(upPipe.in)]() mutable {
+      wrotePartialFulfiller->fulfill();
+      return kj::mv(triggerOverload).then([down = kj::mv(down), upIn = kj::mv(upIn)]()
+          -> kj::Promise<void> {
+        return KJ_EXCEPTION(OVERLOADED, "mid-frame overload");
+      });
+    });
+  }
+
+private:
+  ByteStreamFactory& streamFactory;
+  kj::Own<kj::PromiseFulfiller<void>> wrotePartialFulfiller;
+  kj::Promise<void> triggerOverload;
+};
+
+KJ_TEST("HTTP-over-Cap'n Proto raw WebSocket overload 1013 over HttpServer") {
+  // Exercises closeRawWebSocketForOverload() under real kj::HttpServer (WebSocketImpl
+  // optimizedPumpTo): IDLE -> Close(1013), CLOSED -> preserves prior Close, MID_FRAME -> abort.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  TestEntropySource entropy;
+  kj::HttpClientSettings clientSettings;
+  clientSettings.entropySource = entropy;
+
+  ByteStreamFactory clientStreamFactory;
+  ByteStreamFactory serverStreamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory clientFactory(
+      clientStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+  HttpOverCapnpFactory serverFactory(
+      serverStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+  auto table = tableBuilder.build();
+
+  // Case 1: IDLE after exchanging messages -> receives Close(1013).
+  {
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+    auto capnpService = serverFactory.kjToCapnp(kj::heap<WebSocketAccepter>(
+        *table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)));
+    auto ingressService = clientFactory.capnpToKj(kj::mv(capnpService));
+
+    kj::HttpServer server(timer, *table, *ingressService);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+    auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+    auto resp = client->openWebSocket("/ws", kj::HttpHeaders(*table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    // Exchange a message first to confirm frame tracking returns to a clean boundary.
+    auto sendTask = serverWs->send("hello"_kj);
+    auto msg = clientWs->receive().wait(waitScope);
+    sendTask.wait(waitScope);
+    KJ_ASSERT(msg.is<kj::String>());
+    KJ_EXPECT(msg.get<kj::String>() == "hello");
+
+    KJ_EXPECT_LOG(ERROR, "HttpService threw exception after generating a partial response");
+    donePaf.fulfiller->reject(KJ_EXCEPTION(OVERLOADED, "backend overloaded"));
+    auto closeMsg = clientWs->receive().wait(waitScope);
+    KJ_ASSERT(closeMsg.is<kj::WebSocket::Close>());
+    KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().code == 1013);
+    KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().reason == "Service overloaded; retry later.");
+
+    // HttpServer logs OVERLOADED via default error handler if connection stays; clean up.
+    clientWs = nullptr;
+    client = nullptr;
+    listenTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+  }
+
+  // Case 2: CLOSED -> peer already sent Close(1234), no duplicate 1013.
+  {
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+    auto capnpService = serverFactory.kjToCapnp(kj::heap<WebSocketAccepter>(
+        *table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)));
+    auto ingressService = clientFactory.capnpToKj(kj::mv(capnpService));
+
+    kj::HttpServer server(timer, *table, *ingressService);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+    auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+    auto resp = client->openWebSocket("/ws", kj::HttpHeaders(*table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    auto closeTask = serverWs->close(1234, "closed before overload"_kj);
+    auto closeMsg = clientWs->receive().wait(waitScope);
+    closeTask.wait(waitScope);
+    KJ_ASSERT(closeMsg.is<kj::WebSocket::Close>());
+    KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().code == 1234);
+    KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().reason == "closed before overload");
+
+    KJ_EXPECT_LOG(ERROR, "HttpService threw exception after generating a partial response");
+    donePaf.fulfiller->reject(KJ_EXCEPTION(OVERLOADED, "backend overloaded"));
+    KJ_EXPECT_THROW(DISCONNECTED, clientWs->receive().wait(waitScope));
+
+    clientWs = nullptr;
+    client = nullptr;
+    listenTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+  }
+
+  // Case 3: MID_FRAME -> partial frame written before OVERLOADED -> abort, no corrupt 1013.
+  {
+    auto wrotePartialPaf = kj::newPromiseAndFulfiller<void>();
+    auto triggerOverloadPaf = kj::newPromiseAndFulfiller<void>();
+    capnp::HttpService::Client capnpService = kj::heap<MidFrameOverloadServer>(
+        serverStreamFactory,
+        kj::mv(wrotePartialPaf.fulfiller),
+        kj::mv(triggerOverloadPaf.promise));
+    auto ingressService = clientFactory.capnpToKj(kj::mv(capnpService));
+
+    kj::HttpServer server(timer, *table, *ingressService);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+    auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+    auto resp = client->openWebSocket("/ws", kj::HttpHeaders(*table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+
+    // Start receiving so the partial frame drains through the pipe and the server write settles.
+    auto recvTask = clientWs->receive();
+    wrotePartialPaf.promise.wait(waitScope);
+    KJ_EXPECT_LOG(ERROR, "HttpService threw exception after generating a partial response");
+    triggerOverloadPaf.fulfiller->fulfill();
+    KJ_EXPECT_THROW(DISCONNECTED, recvTask.wait(waitScope));
+
+    clientWs = nullptr;
+    client = nullptr;
+    listenTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+  }
+}
+
+class TrackingPassthroughService final: public kj::HttpService {
+  // Like WebSocketPassthroughService, and records whether request() returned without throwing.
+public:
+  TrackingPassthroughService(kj::HttpClient& upstream, bool& returnedCleanly)
+      : upstream(upstream), returnedCleanly(returnedCleanly) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
+                            const kj::HttpHeaders& headers,
+                            kj::AsyncInputStream& requestBody,
+                            Response& response) override {
+    auto upstreamResp = co_await upstream.openWebSocket(url, headers);
+    KJ_ASSERT(upstreamResp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto upstreamWs = kj::mv(upstreamResp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto downstreamWs = response.acceptWebSocket(*upstreamResp.headers);
+
+    auto up = downstreamWs->pumpTo(*upstreamWs);
+    auto down = upstreamWs->pumpTo(*downstreamWs);
+    co_await kj::joinPromises(kj::arr(kj::mv(up), kj::mv(down)));
+    downstreamWs = nullptr;
+    upstreamWs = nullptr;
+    returnedCleanly = true;
+  }
+
+private:
+  kj::HttpClient& upstream;
+  bool& returnedCleanly;
+};
+
+KJ_TEST("HTTP-over-Cap'n Proto 2-hop RPC raw WebSocket close and abort") {
+  // Exercises client -> HttpServer -> RPC hop 1 -> proxy 1 -> RPC hop 2 -> proxy 2 -> origin
+  // HttpServer over real TwoPartyClient RPC pipes for:
+  // 1) client-initiated clean close
+  // 2) origin-initiated clean close
+  // 3) abnormal disconnect mid-stream (origin drops WebSocket without Close frame)
+  enum class Mode { CLIENT_CLOSE, ORIGIN_CLOSE, ORIGIN_ABORT };
+  for (auto mode: {Mode::CLIENT_CLOSE, Mode::ORIGIN_CLOSE, Mode::ORIGIN_ABORT}) {
+    KJ_CONTEXT(static_cast<int>(mode));
+    kj::EventLoop eventLoop;
+    kj::WaitScope waitScope(eventLoop);
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    TestEntropySource entropy;
+    kj::HttpClientSettings clientSettings;
+    clientSettings.entropySource = entropy;
+
+    ByteStreamFactory streamFactoryFront;
+    ByteStreamFactory streamFactoryMid;
+    ByteStreamFactory streamFactoryBack;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    HttpOverCapnpFactory factoryFront(
+        streamFactoryFront, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+    HttpOverCapnpFactory factoryMid(
+        streamFactoryMid, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+    HttpOverCapnpFactory factoryBack(
+        streamFactoryBack, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+    auto table = tableBuilder.build();
+
+    // Origin HttpServer.
+    auto originWsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto originDonePaf = kj::newPromiseAndFulfiller<void>();
+    WebSocketAccepter originService(
+        *table, kj::mv(originWsPaf.fulfiller), kj::mv(originDonePaf.promise));
+    kj::HttpServer originServer(timer, *table, originService);
+    auto originPipe = kj::newTwoWayPipe();
+    auto originListen = originServer.listenHttp(kj::mv(originPipe.ends[0]));
+    auto originClient = kj::newHttpClient(*table, *originPipe.ends[1], clientSettings);
+
+    // Hop 2 (mid -> back) over real TwoPartyClient RPC.
+    bool proxy2Clean = false;
+    auto hop2Pipe = kj::newTwoWayPipe();
+    capnp::TwoPartyClient hop2Server(*hop2Pipe.ends[1],
+        factoryBack.kjToCapnp(kj::heap<TrackingPassthroughService>(*originClient, proxy2Clean)),
+        rpc::twoparty::Side::SERVER);
+    capnp::TwoPartyClient hop2Client(*hop2Pipe.ends[0]);
+    auto midUpstreamService = factoryMid.capnpToKj(
+        hop2Client.bootstrap().castAs<capnp::HttpService>());
+    auto midUpstreamClient = kj::newHttpClient(*midUpstreamService);
+
+    // Hop 1 (front -> mid) over real TwoPartyClient RPC.
+    bool proxy1Clean = false;
+    auto hop1Pipe = kj::newTwoWayPipe();
+    capnp::TwoPartyClient hop1Server(*hop1Pipe.ends[1],
+        factoryMid.kjToCapnp(kj::heap<TrackingPassthroughService>(*midUpstreamClient, proxy1Clean)),
+        rpc::twoparty::Side::SERVER);
+    capnp::TwoPartyClient hop1Client(*hop1Pipe.ends[0]);
+    auto frontService = factoryFront.capnpToKj(
+        hop1Client.bootstrap().castAs<capnp::HttpService>());
+
+    // Front HttpServer.
+    kj::HttpServer frontServer(timer, *table, *frontService);
+    auto frontPipe = kj::newTwoWayPipe();
+    auto frontListen = frontServer.listenHttp(kj::mv(frontPipe.ends[0]));
+    auto frontClient = kj::newHttpClient(*table, *frontPipe.ends[1], clientSettings);
+
+    auto resp = frontClient->openWebSocket("/two-hop", kj::HttpHeaders(*table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto originWs = originWsPaf.promise.wait(waitScope);
+
+    // Exchange messages in both directions first.
+    {
+      auto s1 = clientWs->send("ping"_kj);
+      auto m1 = originWs->receive().wait(waitScope);
+      s1.wait(waitScope);
+      KJ_ASSERT(m1.is<kj::String>());
+      KJ_EXPECT(m1.get<kj::String>() == "ping");
+
+      auto s2 = originWs->send("pong"_kj);
+      auto m2 = clientWs->receive().wait(waitScope);
+      s2.wait(waitScope);
+      KJ_ASSERT(m2.is<kj::String>());
+      KJ_EXPECT(m2.get<kj::String>() == "pong");
+    }
+
+    if (mode == Mode::CLIENT_CLOSE) {
+      auto cClose = clientWs->close(1000, "client bye"_kj);
+      auto oMsg = originWs->receive().wait(waitScope);
+      cClose.wait(waitScope);
+      KJ_ASSERT(oMsg.is<kj::WebSocket::Close>());
+      KJ_EXPECT(oMsg.get<kj::WebSocket::Close>().code == 1000);
+
+      auto oClose = originWs->close(1000, "origin bye"_kj);
+      auto cMsg = clientWs->receive().wait(waitScope);
+      oClose.wait(waitScope);
+      KJ_ASSERT(cMsg.is<kj::WebSocket::Close>());
+      KJ_EXPECT(cMsg.get<kj::WebSocket::Close>().code == 1000);
+
+      originWs->disconnect();
+      clientWs->disconnect();
+      frontListen.wait(waitScope);
+      clientWs = nullptr;
+      frontClient = nullptr;
+      originWs = nullptr;
+      originDonePaf.fulfiller->fulfill();
+      originClient = nullptr;
+      originListen.wait(waitScope);
+      KJ_EXPECT(proxy1Clean);
+      KJ_EXPECT(proxy2Clean);
+    } else if (mode == Mode::ORIGIN_CLOSE) {
+      auto oClose = originWs->close(1001, "going away"_kj);
+      auto cMsg = clientWs->receive().wait(waitScope);
+      oClose.wait(waitScope);
+      KJ_ASSERT(cMsg.is<kj::WebSocket::Close>());
+      KJ_EXPECT(cMsg.get<kj::WebSocket::Close>().code == 1001);
+
+      auto cClose = clientWs->close(1001, "ack"_kj);
+      auto oMsg = originWs->receive().wait(waitScope);
+      cClose.wait(waitScope);
+      KJ_ASSERT(oMsg.is<kj::WebSocket::Close>());
+      KJ_EXPECT(oMsg.get<kj::WebSocket::Close>().code == 1001);
+
+      originWs->disconnect();
+      clientWs->disconnect();
+      frontListen.wait(waitScope);
+      clientWs = nullptr;
+      frontClient = nullptr;
+      originWs = nullptr;
+      originDonePaf.fulfiller->fulfill();
+      originClient = nullptr;
+      originListen.wait(waitScope);
+      KJ_EXPECT(proxy1Clean);
+      KJ_EXPECT(proxy2Clean);
+    } else {
+      // ORIGIN_ABORT: drop origin WebSocket without sending a Close frame.
+      originWs->abort();
+      originWs = nullptr;
+      originDonePaf.fulfiller->fulfill();
+      KJ_EXPECT_THROW(DISCONNECTED, clientWs->receive().wait(waitScope));
+
+      clientWs = nullptr;
+      frontClient = nullptr;
+      frontListen.catch_([](kj::Exception&&) {}).wait(waitScope);
+      originClient = nullptr;
+      originListen.catch_([](kj::Exception&&) {}).wait(waitScope);
+    }
+  }
 }
 
 }  // namespace

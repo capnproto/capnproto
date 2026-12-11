@@ -20,6 +20,7 @@
 // THE SOFTWARE.
 
 #include "http-over-capnp.h"
+#include <atomic>
 #include <kj/debug.h>
 #include <capnp/schema.h>
 #include <capnp/message.h>
@@ -28,6 +29,434 @@ namespace capnp {
 
 using kj::uint;
 using kj::byte;
+
+namespace {
+
+// Lightweight EntropySource used only for the client-side WebSocketImpl that wraps an internal
+// Cap'n Proto ByteStream tunnel. On the optimized pass-through path this is never invoked (only
+// its non-nullness signals client role to WebSocketImpl::tryPumpFrom). On the fallback path,
+// masking is purely internal to the ByteStream wire format and is immediately unmasked by the
+// peer's server-side WebSocketImpl.
+class InternalMaskEntropySource final: public kj::EntropySource {
+public:
+  InternalMaskEntropySource()
+      : state(nextSeed.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ull ^
+              reinterpret_cast<uintptr_t>(this)) {}
+
+  void generate(kj::ArrayPtr<byte> buffer) override {
+    size_t i = 0;
+    while (i < buffer.size()) {
+      uint64_t val = next();
+      size_t n = kj::min(sizeof(val), buffer.size() - i);
+      memcpy(buffer.begin() + i, &val, n);
+      i += n;
+    }
+  }
+
+private:
+  uint64_t next() {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+  }
+
+  uint64_t state;
+  static std::atomic<uint64_t> nextSeed;
+};
+
+std::atomic<uint64_t> InternalMaskEntropySource::nextSeed{1};
+
+// Computes the server-side CompressionParameters matching kj::HttpServer's MANUAL_COMPRESSION
+// negotiation of request and response `Sec-WebSocket-Extensions` headers.
+kj::Maybe<kj::CompressionParameters> negotiateManualCompression(
+    const kj::HttpHeaders& requestHeaders, const kj::HttpHeaders& responseHeaders) {
+  KJ_IF_SOME(value, responseHeaders.get(kj::HttpHeaderId::SEC_WEBSOCKET_EXTENSIONS)) {
+    KJ_IF_SOME(manualConfig, kj::_::tryParseExtensionOffers(value)) {
+      KJ_IF_SOME(requestOffers, requestHeaders.get(kj::HttpHeaderId::SEC_WEBSOCKET_EXTENSIONS)) {
+        return kj::_::tryParseAllExtensionOffers(requestOffers, manualConfig);
+      }
+    }
+  }
+  return kj::none;
+}
+
+// Converts server-side CompressionParameters to the matching client-side parameters so
+// WebSocketImpl::tryPumpFrom() sees compatible compression configurations.
+kj::CompressionParameters swapCompressionDirections(const kj::CompressionParameters& params) {
+  return {
+    .outboundNoContextTakeover = params.inboundNoContextTakeover,
+    .inboundNoContextTakeover = params.outboundNoContextTakeover,
+    .outboundMaxWindowBits = params.inboundMaxWindowBits,
+    .inboundMaxWindowBits = params.outboundMaxWindowBits,
+  };
+}
+
+// Combines an AsyncInputStream and an ExplicitEndOutputStream into a bidirectional AsyncIoStream
+// for kj::newWebSocket().
+class ByteStreamIoStream final: public kj::AsyncIoStream {
+public:
+  ByteStreamIoStream(kj::Own<kj::AsyncInputStream> inParam,
+                     kj::Own<ExplicitEndOutputStream> outParam,
+                     kj::Maybe<kj::Promise<bool>> downEndedWithClose,
+                     kj::Maybe<kj::Maybe<ByteStreamIoStream&>&> selfRef)
+      : in(kj::mv(inParam)), out(kj::mv(outParam)), selfRef(selfRef) {
+    KJ_IF_SOME(s, selfRef) {
+      s = *this;
+    }
+    KJ_IF_SOME(downClosed, downEndedWithClose) {
+      auto downFork = downClosed.then([this](bool cleanClose) {
+        downEndedCleanly = cleanClose;
+        return cleanClose;
+      }).fork();
+      downClosedTask = outCanceler.wrap(downFork.addBranch().ignoreResult())
+          .eagerlyEvaluate([](kj::Exception&&) {});
+      downClosedFork = kj::mv(downFork);
+      auto serverDonePaf = kj::newPromiseAndFulfiller<void>();
+      serverFinishedFulfiller = kj::mv(serverDonePaf.fulfiller);
+      serverFinishedFork = serverDonePaf.promise.fork();
+    }
+  }
+
+  ~ByteStreamIoStream() noexcept(false) {
+    KJ_IF_SOME(s, selfRef) {
+      s = kj::none;
+    }
+  }
+
+  void onServerFinished() {
+    KJ_IF_SOME(f, serverFinishedFulfiller) {
+      f->fulfill();
+    }
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    KJ_IF_SOME(i, in) {
+      return i->tryRead(buffer, minBytes, maxBytes);
+    } else {
+      return KJ_EXCEPTION(DISCONNECTED, "WebSocket read aborted");
+    }
+  }
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    KJ_IF_SOME(i, in) {
+      return i->tryReadSync(buffer, minBytes);
+    } else {
+      return kj::none;
+    }
+  }
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    KJ_IF_SOME(i, in) {
+      return i->tryGetLength();
+    } else {
+      return kj::none;
+    }
+  }
+
+  kj::Promise<uint64_t> pumpTo(kj::AsyncOutputStream& output, uint64_t amount) override {
+    KJ_IF_SOME(i, in) {
+      return i->pumpTo(output, amount);
+    } else {
+      return KJ_EXCEPTION(DISCONNECTED, "WebSocket read aborted");
+    }
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    KJ_IF_SOME(o, out) {
+      return o->write(buffer);
+    } else {
+      return KJ_EXCEPTION(DISCONNECTED, "WebSocket write shut down");
+    }
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    KJ_IF_SOME(o, out) {
+      return o->write(pieces);
+    } else {
+      return KJ_EXCEPTION(DISCONNECTED, "WebSocket write shut down");
+    }
+  }
+
+  kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(
+      kj::AsyncInputStream& input, uint64_t amount) override {
+    KJ_IF_SOME(o, out) {
+      KJ_IF_SOME(pump, o->tryPumpFrom(input, amount)) {
+        KJ_IF_SOME(downFork, downClosedFork) {
+          auto onLocalCleanClose = outCanceler.wrap(o->whenWriteDisconnected())
+              .then([down = downFork.addBranch()]() mutable {
+            return kj::mv(down);
+          }).then([](bool cleanClose) -> kj::Promise<uint64_t> {
+            if (cleanClose) {
+              return uint64_t(0);
+            }
+            return kj::NEVER_DONE;
+          }, [](kj::Exception&&) -> kj::Promise<uint64_t> {
+            return kj::NEVER_DONE;
+          });
+          auto onServerCleanClose = outCanceler.wrap(
+              KJ_ASSERT_NONNULL(serverFinishedFork).addBranch())
+              .then([down = downFork.addBranch()]() mutable {
+            return kj::mv(down);
+          }).then([](bool cleanClose) -> kj::Promise<uint64_t> {
+            if (cleanClose) {
+              return uint64_t(0);
+            }
+            return kj::NEVER_DONE;
+          }, [](kj::Exception&&) -> kj::Promise<uint64_t> {
+            return kj::NEVER_DONE;
+          });
+          auto onCleanClose = onLocalCleanClose.exclusiveJoin(kj::mv(onServerCleanClose));
+          return onCleanClose.exclusiveJoin(
+              pump.catch_([this](kj::Exception&& e) -> kj::Promise<uint64_t> {
+                if (downEndedCleanly && e.getType() == kj::Exception::Type::DISCONNECTED) {
+                  return uint64_t(0);
+                }
+                return kj::mv(e);
+              }));
+        }
+        return kj::mv(pump);
+      }
+      return kj::none;
+    } else {
+      return kj::none;
+    }
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override {
+    KJ_IF_SOME(downFork, downClosedFork) {
+      return outCanceler.wrap(downFork.addBranch()).then([](bool cleanClose) -> kj::Promise<void> {
+        if (cleanClose) {
+          // Peer closed cleanly after a complete Close frame; let tryPumpFrom() finish cleanly
+          // instead of aborting optimizedPumpTo() with a premature-disconnect error.
+          return kj::NEVER_DONE;
+        }
+        return kj::READY_NOW;
+      }, [](kj::Exception&&) -> kj::Promise<void> {
+        return kj::READY_NOW;
+      });
+    }
+    KJ_IF_SOME(o, out) {
+      return o->whenWriteDisconnected();
+    } else {
+      return kj::READY_NOW;
+    }
+  }
+
+  void shutdownWrite() override {
+    downClosedTask = kj::none;
+    outCanceler.cancel("WebSocket write shut down");
+    downClosedFork = kj::none;
+    serverFinishedFork = kj::none;
+    serverFinishedFulfiller = kj::none;
+    KJ_IF_SOME(o, out) {
+      auto owned = kj::mv(o);
+      out = kj::none;
+      if (!readAborted) {
+        auto endPromise = owned->end();
+        endPromise.attach(kj::mv(owned)).detach([](kj::Exception&&) {});
+      }
+    }
+  }
+
+  void abortRead() override {
+    readAborted = true;
+    in = kj::none;
+  }
+
+  void getsockopt(int level, int option, void* value, kj::uint* length) override {
+    KJ_UNIMPLEMENTED("ByteStreamIoStream does not support getsockopt");
+  }
+  void setsockopt(int level, int option, const void* value, kj::uint length) override {
+    KJ_UNIMPLEMENTED("ByteStreamIoStream does not support setsockopt");
+  }
+  void getsockname(struct sockaddr* addr, kj::uint* length) override {
+    KJ_UNIMPLEMENTED("ByteStreamIoStream does not support getsockname");
+  }
+  void getpeername(struct sockaddr* addr, kj::uint* length) override {
+    KJ_UNIMPLEMENTED("ByteStreamIoStream does not support getpeername");
+  }
+  kj::Maybe<int> getFd() const override { return kj::none; }
+
+private:
+  kj::Maybe<kj::Own<kj::AsyncInputStream>> in;
+  kj::Maybe<kj::Own<ExplicitEndOutputStream>> out;
+  kj::Maybe<kj::Maybe<ByteStreamIoStream&>&> selfRef;
+  // Declared after `out` so pending whenWriteDisconnected() watches are canceled before `out` is
+  // destroyed.
+  kj::Canceler outCanceler;
+  kj::Maybe<kj::ForkedPromise<bool>> downClosedFork;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> serverFinishedFulfiller;
+  kj::Maybe<kj::ForkedPromise<void>> serverFinishedFork;
+  kj::Maybe<kj::Promise<void>> downClosedTask;
+  bool downEndedCleanly = false;
+  bool readAborted = false;
+};
+
+// Tracks RFC 6455 frame boundaries across arbitrarily-chunked server->client writes in O(1) space
+// without buffering or inspecting payloads.
+class RawWebSocketFrameTracker {
+public:
+  void consume(kj::ArrayPtr<const byte> chunk) {
+    while (chunk.size() > 0) {
+      if (payloadRemaining > 0) {
+        size_t skip = kj::min(payloadRemaining, uint64_t(chunk.size()));
+        payloadRemaining -= skip;
+        chunk = chunk.slice(skip);
+        continue;
+      }
+
+      headerBuf[headerLen++] = chunk[0];
+      chunk = chunk.slice(1);
+      if (headerLen < 2) continue;
+
+      uint8_t opcode = headerBuf[0] & 0x0f;
+      bool masked = (headerBuf[1] & 0x80) != 0;
+      uint8_t len7 = headerBuf[1] & 0x7f;
+      size_t needed = 2 + (len7 == 126 ? 2 : (len7 == 127 ? 8 : 0)) + (masked ? 4 : 0);
+      if (headerLen < needed) continue;
+
+      if (opcode == 0x8) {
+        sawCloseFrame = true;
+      }
+
+      if (len7 < 126) {
+        payloadRemaining = len7;
+      } else if (len7 == 126) {
+        payloadRemaining = (uint64_t(headerBuf[2]) << 8) | headerBuf[3];
+      } else {
+        uint64_t len64 = 0;
+        for (size_t i = 0; i < 8; ++i) {
+          len64 = (len64 << 8) | headerBuf[2 + i];
+        }
+        payloadRemaining = len64;
+      }
+      headerLen = 0;
+    }
+  }
+
+  bool atFrameBoundary() const { return headerLen == 0 && payloadRemaining == 0; }
+  bool hasSeenClose() const { return sawCloseFrame; }
+
+private:
+  byte headerBuf[14] = {};
+  size_t headerLen = 0;
+  uint64_t payloadRemaining = 0;
+  bool sawCloseFrame = false;
+};
+
+// Wraps the server->client ByteStream returned by startRawWebSocket() so that an explicit client
+// abort propagates to the server's ByteStream::whenWriteDisconnected() across RPC boundaries via
+// shortenPath() rejection without affecting normal ByteStream behavior or clean closes.
+class AbortableByteStream final: public capnp::ByteStream::Server {
+public:
+  AbortableByteStream(capnp::ByteStream::Client inner, kj::Promise<void> abortPromise)
+      : inner(kj::mv(inner)),
+        abortPromise(abortPromise.then([inner = kj::cp(this->inner)]() mutable
+            -> capnp::Capability::Client {
+          return kj::mv(inner);
+        }).fork()) {}
+
+  kj::Maybe<kj::Promise<capnp::Capability::Client>> shortenPath() override {
+    return abortPromise.addBranch();
+  }
+
+  kj::Promise<void> write(WriteContext context) override {
+    auto req = inner.writeRequest(context.getParams().totalSize());
+    req.setBytes(context.getParams().getBytes());
+    return req.send();
+  }
+
+  kj::Promise<void> end(EndContext context) override {
+    return context.tailCall(inner.endRequest());
+  }
+
+  kj::Promise<void> getSubstream(GetSubstreamContext context) override {
+    auto req = inner.getSubstreamRequest();
+    auto params = context.getParams();
+    req.setLimit(params.getLimit());
+    req.setCallback(params.getCallback());
+    return context.tailCall(kj::mv(req));
+  }
+
+private:
+  capnp::ByteStream::Client inner;
+  kj::ForkedPromise<capnp::Capability::Client> abortPromise;
+};
+
+kj::Promise<void> pumpRawFallbackDownLoop(
+    kj::WebSocket& from, kj::WebSocket& to, bool& sendInProgress, bool& closed) {
+  struct SendGuard {
+    bool& flag;
+    explicit SendGuard(bool& flag) : flag(flag) { flag = true; }
+    ~SendGuard() { flag = false; }
+    KJ_DISALLOW_COPY_AND_MOVE(SendGuard);
+  };
+  try {
+    while (true) {
+      auto message = co_await from.receive();
+      KJ_SWITCH_ONEOF(message) {
+        KJ_CASE_ONEOF(text, kj::String) {
+          SendGuard guard(sendInProgress);
+          co_await to.send(text);
+        }
+        KJ_CASE_ONEOF(data, kj::Array<byte>) {
+          SendGuard guard(sendInProgress);
+          co_await to.send(data);
+        }
+        KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
+          SendGuard guard(sendInProgress);
+          co_await to.close(close.code, close.reason);
+          closed = true;
+          co_return;
+        }
+      }
+    }
+  } catch (...) {
+    kj::runCatchingExceptions([&to]() { to.disconnect(); });
+    throw;
+  }
+}
+
+kj::Promise<void> finishRawPump(kj::Maybe<kj::Promise<void>> up,
+                                kj::Maybe<kj::Promise<void>> down,
+                                kj::Maybe<ByteStreamIoStream&>& maybeRpcStream,
+                                kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& downAbortFulfiller) {
+  kj::Maybe<kj::Exception> downError;
+  KJ_IF_SOME(d, down) {
+    KJ_TRY {
+      co_await d;
+    } KJ_CATCH(e) {
+      downError = kj::mv(e);
+    }
+  }
+  if (downError == kj::none) {
+    KJ_IF_SOME(stream, maybeRpcStream) {
+      stream.onServerFinished();
+    }
+  }
+  kj::Maybe<kj::Exception> upError;
+  KJ_IF_SOME(u, up) {
+    KJ_TRY {
+      co_await u;
+    } KJ_CATCH(e) {
+      upError = kj::mv(e);
+    }
+  }
+  if (upError == kj::none && downError == kj::none) {
+    KJ_IF_SOME(f, downAbortFulfiller) {
+      f->fulfill();
+    }
+  }
+  KJ_IF_SOME(e, upError) {
+    kj::throwException(kj::mv(e));
+  }
+  KJ_IF_SOME(e, downError) {
+    kj::throwException(kj::mv(e));
+  }
+}
+
+}  // namespace
 
 // =======================================================================================
 
@@ -368,16 +797,146 @@ private:
 
 // =======================================================================================
 
+class HttpOverCapnpFactory::RawWebSocketDownStream final: public kj::AsyncOutputStream {
+public:
+  RawWebSocketDownStream(kj::Own<kj::AsyncOutputStream> inner,
+                         kj::Maybe<RawWebSocketDownStream&>& selfRef,
+                         kj::Own<kj::PromiseFulfiller<bool>> downClosedFulfiller)
+      : inner(kj::mv(inner)), selfRef(selfRef),
+        downClosedFulfiller(kj::mv(downClosedFulfiller)) {
+    selfRef = *this;
+  }
+
+  ~RawWebSocketDownStream() noexcept(false) {
+    bool cleanClose = !broken && activeWriteCount == 0 &&
+        tracker.hasSeenClose() && tracker.atFrameBoundary();
+    downClosedFulfiller->fulfill(kj::cp(cleanClose));
+    KJ_IF_SOME(s, selfRef) {
+      s = kj::none;
+    }
+  }
+
+  void cancel() {
+    selfRef = kj::none;
+    broken = true;
+    downClosedFulfiller->fulfill(false);
+    writeCanceler.cancel("WebSocket down stream closed");
+    inner = kj::none;
+  }
+
+  enum class OverloadCloseStatus { READY, WRITE_IN_PROGRESS, CLOSED };
+
+  OverloadCloseStatus prepareForOverloadClose() {
+    if (inner == kj::none) {
+      return OverloadCloseStatus::CLOSED;
+    }
+    if (broken || activeWriteCount > 0) {
+      broken = true;
+      return OverloadCloseStatus::WRITE_IN_PROGRESS;
+    }
+    if (tracker.hasSeenClose()) {
+      broken = true;
+      inner = kj::none;
+      return OverloadCloseStatus::CLOSED;
+    }
+    if (!tracker.atFrameBoundary()) {
+      broken = true;
+      inner = kj::none;
+      return OverloadCloseStatus::WRITE_IN_PROGRESS;
+    }
+    // Block any subsequent peer writes from interleaving with our overload Close frame.
+    broken = true;
+    return OverloadCloseStatus::READY;
+  }
+
+  kj::Promise<void> sendOverloadClose() {
+    static constexpr kj::StringPtr REASON = "Service overloaded; retry later."_kj;
+    static constexpr size_t PAYLOAD_LEN = 2 + REASON.size();
+    static_assert(PAYLOAD_LEN < 126);
+    auto frame = kj::heapArray<byte>(2 + PAYLOAD_LEN);
+    frame[0] = 0x88;  // FIN=1, opcode=CLOSE
+    frame[1] = static_cast<byte>(PAYLOAD_LEN);
+    frame[2] = static_cast<byte>(1013 >> 8);
+    frame[3] = static_cast<byte>(1013 & 0xff);
+    memcpy(frame.begin() + 4, REASON.begin(), REASON.size());
+
+    auto out = KJ_ASSERT_NONNULL(kj::mv(inner));
+    auto ptr = frame.asPtr();
+    // Dropping `out` when the write completes signals EOF to the pipe reader so the down pump
+    // shuts down cleanly.
+    return out->write(ptr).attach(kj::mv(out), kj::mv(frame));
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    if (broken || inner == kj::none) {
+      return KJ_EXCEPTION(DISCONNECTED, "WebSocket down stream closed");
+    }
+    tracker.consume(buffer);
+    return finishWrite(KJ_ASSERT_NONNULL(inner)->write(buffer));
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    if (broken || inner == kj::none) {
+      return KJ_EXCEPTION(DISCONNECTED, "WebSocket down stream closed");
+    }
+    for (auto piece: pieces) {
+      tracker.consume(piece);
+    }
+    return finishWrite(KJ_ASSERT_NONNULL(inner)->write(pieces));
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override {
+    KJ_IF_SOME(out, inner) {
+      return out->whenWriteDisconnected();
+    } else {
+      return kj::READY_NOW;
+    }
+  }
+
+private:
+  kj::Maybe<kj::Own<kj::AsyncOutputStream>> inner;
+  kj::Maybe<kj::Maybe<RawWebSocketDownStream&>&> selfRef;
+  kj::Own<kj::PromiseFulfiller<bool>> downClosedFulfiller;
+  kj::Canceler writeCanceler;
+  RawWebSocketFrameTracker tracker;
+  uint activeWriteCount = 0;
+  bool broken = false;
+
+  kj::Promise<void> finishWrite(kj::Promise<void> writePromise) {
+    ++activeWriteCount;
+    auto doneFlag = kj::heap<bool>(false);
+    bool& done = *doneFlag;
+    auto cleanup = kj::defer([this, doneFlag = kj::mv(doneFlag)]() {
+      --activeWriteCount;
+      if (!*doneFlag) broken = true;
+    });
+    return writeCanceler.wrap(kj::mv(writePromise))
+        .then([this, &done]() {
+      done = true;
+      if (!broken && tracker.hasSeenClose() && tracker.atFrameBoundary()) {
+        downClosedFulfiller->fulfill(true);
+      }
+    }).attach(kj::mv(cleanup));
+  }
+};
+
 class HttpOverCapnpFactory::ClientRequestContextImpl final
     : public capnp::HttpService::ClientRequestContext::Server {
 public:
   ClientRequestContextImpl(HttpOverCapnpFactory& factory,
+                           const kj::HttpHeaders& requestHeaders,
                            kj::HttpService::Response& kjResponse)
-      : factory(factory), kjResponse(kjResponse) {}
+      : factory(factory), requestHeaders(requestHeaders), kjResponse(kjResponse) {}
 
   ~ClientRequestContextImpl() noexcept(false) {
+    KJ_IF_SOME(f, downAbortFulfiller) {
+      f->fulfill();
+    }
     KJ_IF_SOME(ws, maybeWebSocket) {
       ws.cancel();
+    }
+    KJ_IF_SOME(rawDown, maybeRawDownStream) {
+      rawDown.cancel();
     }
   }
 
@@ -463,6 +1022,95 @@ public:
     return kj::READY_NOW;
   }
 
+  kj::Promise<void> startRawWebSocket(StartRawWebSocketContext context) override {
+    KJ_REQUIRE(!sentResponse, "already called startResponse() or startWebSocket()");
+    sentResponse = true;
+
+    auto params = context.getParams();
+    auto responseHeaders = factory.capnpToKj(params.getHeaders());
+    auto webSocket = kjResponse.acceptWebSocket(responseHeaders);
+
+    auto serverCompression = negotiateManualCompression(requestHeaders, responseHeaders);
+    auto clientCompression = serverCompression.map(swapCompressionDirections);
+
+    auto downPipe = kj::newOneWayPipe();
+    auto downClosedPaf = kj::newPromiseAndFulfiller<bool>();
+    auto downAbortPaf = kj::newPromiseAndFulfiller<void>();
+    downAbortFulfiller = kj::mv(downAbortPaf.fulfiller);
+    auto rawDownStream = kj::heap<RawWebSocketDownStream>(
+        kj::mv(downPipe.out), maybeRawDownStream, kj::mv(downClosedPaf.fulfiller));
+    auto results = context.getResults(MessageSize { 16, 1 });
+    results.setDown(kj::heap<AbortableByteStream>(
+        factory.streamFactory.kjToCapnp(kj::mv(rawDownStream)),
+        kj::mv(downAbortPaf.promise)));
+
+    auto upStream = factory.streamFactory.capnpToKjExplicitEnd(params.getUp());
+    auto rpcStream = kj::heap<ByteStreamIoStream>(
+        kj::mv(downPipe.in), kj::mv(upStream), kj::mv(downClosedPaf.promise), maybeRpcStream);
+    auto rpcSocket = kj::newWebSocket(
+        kj::mv(rpcStream), maskEntropy, kj::mv(clientCompression));
+
+    ownWebSocket = kj::mv(webSocket);
+    ownRpcWebSocket = kj::mv(rpcSocket);
+    auto& ws = *KJ_ASSERT_NONNULL(ownWebSocket);
+    auto& rpcWs = *KJ_ASSERT_NONNULL(ownRpcWebSocket);
+
+    // Client -> server pump. When the pump finishes cleanly (including message-level pumping,
+    // which stops after sending Close without calling disconnect()), shut down rpcWs's write side
+    // so the server's raw ByteStream sees EOF and any downstream optimizedPumpTo() completes.
+    responsePumpTask = ws.pumpTo(rpcWs)
+        .then([&rpcWs]() {
+      rpcWs.disconnect();
+    }).catch_([this, &ws, &rpcWs](kj::Exception&& e) -> kj::Promise<void> {
+      if (e.getType() == kj::Exception::Type::OVERLOADED) {
+        if (closingForOverload) {
+          return kj::mv(e);
+        }
+        return closeWebSocketForOverload()
+            .then([e = kj::mv(e)]() mutable -> kj::Promise<void> {
+          return kj::mv(e);
+        });
+      }
+      ws.abort();
+      rpcWs.abort();
+      KJ_IF_SOME(f, downAbortFulfiller) {
+        f->reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket aborted"));
+      }
+      return kj::mv(e);
+    });
+
+    // Server -> client pump. Use optimized pumping whenever the underlying kj::WebSocket supports
+    // it (both real WebSocketImpl raw byte-stream pumping and WebSocketPipe forwarding); otherwise
+    // fall back to a tracked message loop so closeWebSocketForOverload() knows whether a write or
+    // close is already in progress.
+    KJ_IF_SOME(optDownPump, ws.tryPumpFrom(rpcWs)) {
+      rawDownOptimized = true;
+      downPumpTask = optDownPump.catch_([this, &rpcWs](kj::Exception&& e) -> kj::Promise<void> {
+        if (!closingForOverload) {
+          rpcWs.abort();
+          KJ_IF_SOME(f, downAbortFulfiller) {
+            f->reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket aborted"));
+          }
+        }
+        return kj::mv(e);
+      });
+    } else {
+      rawDownOptimized = false;
+      downPumpTask = pumpRawFallbackDown(rpcWs, ws)
+          .catch_([this, &rpcWs](kj::Exception&& e) -> kj::Promise<void> {
+        if (!closingForOverload) {
+          rpcWs.abort();
+          KJ_IF_SOME(f, downAbortFulfiller) {
+            f->reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket aborted"));
+          }
+        }
+        return kj::mv(e);
+      });
+    }
+
+    return kj::READY_NOW;
+  }
+
   kj::Promise<void> finishPump() {
     if (sentResponse) {
       return finishPumpInner();
@@ -497,6 +1145,10 @@ public:
 
     closingForOverload = true;
     auto& webSocket = *KJ_ASSERT_NONNULL(ownWebSocket);
+    if (ownRpcWebSocket != kj::none) {
+      return closeRawWebSocketForOverload(webSocket);
+    }
+
     KJ_IF_SOME(adapter, maybeWebSocket) {
       switch (adapter.prepareForOverloadClose()) {
         case CapnpToKjWebSocketAdapter::OverloadCloseStatus::READY:
@@ -521,20 +1173,114 @@ public:
 
 private:
   HttpOverCapnpFactory& factory;
+  const kj::HttpHeaders& requestHeaders;
+  InternalMaskEntropySource maskEntropy;
+  kj::Maybe<ByteStreamIoStream&> maybeRpcStream;
   kj::Maybe<kj::Own<kj::WebSocket>> ownWebSocket;
+  kj::Maybe<kj::Own<kj::WebSocket>> ownRpcWebSocket;
   kj::Maybe<kj::Promise<void>> responsePumpTask;
+  kj::Maybe<kj::Promise<void>> downPumpTask;
   kj::Maybe<CapnpToKjWebSocketAdapter&> maybeWebSocket;
+  kj::Maybe<RawWebSocketDownStream&> maybeRawDownStream;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> downAbortFulfiller;
 
   kj::HttpService::Response& kjResponse;
   bool sentResponse = false;
   bool closingForOverload = false;
+  bool rawDownOptimized = false;
+  bool rawDownLoopSendInProgress = false;
+  bool rawDownLoopClosed = false;
+
+  kj::Promise<void> closeRawWebSocketForOverload(kj::WebSocket& webSocket) {
+    if (rawDownOptimized) {
+      KJ_IF_SOME(rawDown, maybeRawDownStream) {
+        switch (rawDown.prepareForOverloadClose()) {
+          case RawWebSocketDownStream::OverloadCloseStatus::READY:
+            return rawDown.sendOverloadClose()
+                .then([this]() { return finishDownPump(); })
+                .catch_([this, &webSocket](kj::Exception&&) {
+              downPumpTask = kj::none;
+              webSocket.abort();
+            });
+          case RawWebSocketDownStream::OverloadCloseStatus::WRITE_IN_PROGRESS:
+            rawDown.cancel();
+            downPumpTask = kj::none;
+            webSocket.abort();
+            return kj::READY_NOW;
+          case RawWebSocketDownStream::OverloadCloseStatus::CLOSED:
+            return finishDownPump().catch_([](kj::Exception&&) {});
+        }
+        KJ_UNREACHABLE;
+      } else {
+        // The peer already closed/ended `down`; let the down pump drain if still active.
+        return finishDownPump().catch_([](kj::Exception&&) {});
+      }
+    } else {
+      if (rawDownLoopClosed) {
+        return kj::READY_NOW;
+      }
+      if (rawDownLoopSendInProgress) {
+        webSocket.abort();
+        return kj::READY_NOW;
+      }
+      downPumpTask = kj::none;
+      KJ_IF_SOME(rawDown, maybeRawDownStream) {
+        rawDown.cancel();
+      }
+      rawDownLoopClosed = true;
+      return webSocket.close(1013, "Service overloaded; retry later.")
+          .catch_([&webSocket](kj::Exception&&) {
+        webSocket.abort();
+      });
+    }
+  }
+
+  kj::Promise<void> pumpRawFallbackDown(kj::WebSocket& from, kj::WebSocket& to) {
+    auto cancelPromise = to.whenAborted().then([&from]() -> kj::Promise<void> {
+      from.abort();
+      return KJ_EXCEPTION(DISCONNECTED,
+          "destination of WebSocket pump disconnected prematurely");
+    });
+
+    return pumpRawFallbackDownLoop(from, to, rawDownLoopSendInProgress, rawDownLoopClosed)
+        .exclusiveJoin(kj::mv(cancelPromise));
+  }
+
+  kj::Promise<void> finishDownPump() {
+    KJ_IF_SOME(d, downPumpTask) {
+      auto promise = kj::mv(d);
+      downPumpTask = kj::none;
+      return promise;
+    } else {
+      return kj::READY_NOW;
+    }
+  }
 
   kj::Promise<void> finishPumpInner() {
+    kj::Maybe<kj::Promise<void>> up;
     KJ_IF_SOME(r, responsePumpTask) {
-      auto promise = kj::mv(r);
+      up = kj::mv(r);
       // Null out the task so a second call can't await the moved-from (null) promise.
       responsePumpTask = kj::none;
-      return promise;
+    }
+    kj::Maybe<kj::Promise<void>> down;
+    KJ_IF_SOME(d, downPumpTask) {
+      down = kj::mv(d);
+      downPumpTask = kj::none;
+    }
+
+    if (ownRpcWebSocket != kj::none) {
+      return finishRawPump(kj::mv(up), kj::mv(down), maybeRpcStream, downAbortFulfiller);
+    }
+
+    KJ_IF_SOME(u, up) {
+      KJ_IF_SOME(d, down) {
+        return kj::joinPromises(kj::arr(kj::mv(u), kj::mv(d)));
+      } else {
+        return kj::mv(u);
+      }
+    } else KJ_IF_SOME(d, down) {
+      return kj::mv(d);
     } else {
       return kj::READY_NOW;
     }
@@ -627,7 +1373,7 @@ public:
       maybeRequestBody = requestBody;
     }
 
-    ClientRequestContextImpl context(factory, kjResponse);
+    ClientRequestContextImpl context(factory, headers, kjResponse);
     RevocableServer<capnp::HttpService::ClientRequestContext> revocableContext(context);
     KJ_DEFER({
       if (!context.hasSentResponse()) {
@@ -863,14 +1609,33 @@ public:
     }
   }
 
-  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& responseHeaders) override {
     KJ_REQUIRE(!responseSent, "already called send() or acceptWebSocket()");
     responseSent = true;
+
+    if (factory.peerOptimizationLevel >= LEVEL_3) {
+      auto req = clientContext.startRawWebSocketRequest();
+      req.adoptHeaders(factory.headersToCapnp(
+          responseHeaders, Orphanage::getForMessageContaining(
+              capnp::HttpService::ClientRequestContext::StartRawWebSocketParams::Builder(req))));
+
+      auto upPipe = kj::newOneWayPipe();
+      req.setUp(factory.streamFactory.kjToCapnp(kj::mv(upPipe.out)));
+
+      auto pipeline = req.send();
+      auto downStream = factory.streamFactory.capnpToKjExplicitEnd(pipeline.getDown());
+      dontWaitForRpc(kj::mv(pipeline));
+
+      auto compression = negotiateManualCompression(headers, responseHeaders);
+      auto ioStream = kj::heap<ByteStreamIoStream>(
+          kj::mv(upPipe.in), kj::mv(downStream), kj::none, kj::none);
+      return kj::newWebSocket(kj::mv(ioStream), kj::none, kj::mv(compression));
+    }
 
     auto req = clientContext.startWebSocketRequest();
 
     req.adoptHeaders(factory.headersToCapnp(
-        headers, Orphanage::getForMessageContaining(
+        responseHeaders, Orphanage::getForMessageContaining(
             capnp::HttpService::ClientRequestContext::StartWebSocketParams::Builder(req))));
 
     return connectWebSocket([&](capnp::WebSocket::Client upSocket) {
