@@ -42,6 +42,91 @@ typedef VatNetwork<rpc::twoparty::VatId, rpc::twoparty::ThirdPartyCompletion,
     rpc::twoparty::ThirdPartyToAwait, rpc::twoparty::ThirdPartyToContact, rpc::twoparty::JoinResult>
     TwoPartyVatNetworkBase;
 
+class WriteBatchTrigger {
+  // Decides when a connection writes the outgoing messages it has queued. For VatNetwork
+  // implementations that queue messages in order to write several at once, as TwoPartyVatNetwork
+  // does.
+  //
+  // Such a connection writes its queue once the event loop has nothing else queued, so that the
+  // messages sent in one burst of work take one write. A thread that stays busy therefore sends
+  // nothing until it has handled everything it has received, and meanwhile its peer has nothing
+  // to do: under load the two ends of a connection work in turn instead of at the same time.
+  //
+  // With a limit set (setLimit()), a queue is also written as soon as it holds `first` messages.
+  // Each time a connection's queue fills its limit doubles, up to `max`. The limit returns to
+  // `first` the next time the event loop's queue is empty, which is when a connection without a
+  // limit would have written, and which happens between two polls for I/O however busy the
+  // thread is. So within one such pass a connection that sends n messages makes about log(n)
+  // writes rather than n / `first`, and a connection that sends few is written early.
+  //
+  // To use: when a message joins an empty queue, schedule a write. Once any write in progress
+  // has finished, the scheduled write calls whenDue() with the size of the queue at that moment,
+  // and when the promise resolves it takes the whole queue, unless isHeld(). When a message joins
+  // a queue that is not empty, call queueGrew(). To abandon a scheduled write, drop its whenDue()
+  // promise. Before queuing a message sent with OutgoingRpcMessage::sendDeferred(), call hold().
+
+public:
+  WriteBatchTrigger() = default;
+  ~WriteBatchTrigger() noexcept(false);
+  KJ_DISALLOW_COPY_AND_MOVE(WriteBatchTrigger);
+
+  struct Limit {
+    uint first = 0;
+    // Messages that make a queue full to begin with. At least 1 if `max` is not zero.
+
+    uint max = 0;
+    // The most a queue's limit grows to. Zero, the default, means queues are written only when
+    // the event loop goes idle.
+  };
+
+  static void setLimit(Limit limit);
+  static Limit getLimit();
+  // Applies to the entire process, and to connections created before and afterwards alike. Not
+  // synchronized: call setLimit() before any other thread uses a WriteBatchTrigger.
+
+  kj::Promise<void> whenDue(size_t queued);
+  // Resolves when a queue that now holds `queued` messages should be written: at once if it is
+  // full, otherwise when it fills or the event loop's queue is empty.
+  //
+  // One promise per trigger watches the queue: if whenDue() is called while an earlier promise
+  // is pending, the earlier one resolves only when the event loop's queue is empty.
+
+  void queueGrew(size_t queued);
+  // The queue now holds `queued` messages. Makes a pending whenDue() promise resolve if that
+  // fills the queue. Has no effect once that promise has resolved or been dropped, until the
+  // next whenDue().
+
+  void hold();
+  // Until the event loop's queue is next empty, the queue is never full: whenDue() promises,
+  // pending and new, resolve only then.
+
+  bool isHeld() const { return held; }
+  // Whether hold() is in effect. A whenDue() promise may have resolved because the queue filled
+  // before hold() was called. So a write whose promise has resolved checks this before it takes
+  // the queue, and if it is true, waits for kj::yieldUntilQueueEmpty() first.
+
+private:
+  class FullWaiter;
+
+  uint grownLimit = 0;
+  // This connection's limit, if it has grown since it was last reset. Zero means `first`.
+
+  bool held = false;
+  bool resetPending = false;
+
+  kj::Maybe<FullWaiter&> waiter;
+  // The pending whenDue() promise, if it waits for the queue to fill.
+
+  kj::Promise<void> reset = nullptr;
+  // While `resetPending`, returns the limit to `first` and ends hold() when the event loop's
+  // queue is next empty.
+
+  size_t threshold() const;
+  void filled();
+  void resetWhenQueueEmpty();
+  void detachWaiter();
+};
+
 class TwoPartyVatNetwork: public TwoPartyVatNetworkBase,
                           private TwoPartyVatNetworkBase::Connection,
                           private RpcFlowController::WindowGetter {
@@ -131,6 +216,10 @@ private:
   kj::Canceler readCanceler;
   kj::Maybe<kj::Exception> readCancelReason;
   // Used to propagate write errors into (permanent) read errors.
+
+  WriteBatchTrigger writeBatchTrigger;
+  // Decides when `queuedMessages` are written. Declared before `previousWrite`, whose promise
+  // waits on it.
 
   kj::Maybe<kj::Promise<void>> previousWrite;
   // Resolves when the previous write completes.  This effectively serves as the write queue.

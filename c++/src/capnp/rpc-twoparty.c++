@@ -87,6 +87,111 @@ void TwoPartyVatNetwork::useAdaptiveFlowControl() {
   adaptiveFlowControlEnabled = true;
 }
 
+static WriteBatchTrigger::Limit writeBatchLimit;
+
+void WriteBatchTrigger::setLimit(Limit limit) {
+  KJ_REQUIRE(limit.max == 0 || (limit.first >= 1 && limit.first <= limit.max),
+      "invalid write batch limit", limit.first, limit.max);
+  writeBatchLimit = limit;
+}
+
+WriteBatchTrigger::Limit WriteBatchTrigger::getLimit() {
+  return writeBatchLimit;
+}
+
+class WriteBatchTrigger::FullWaiter {
+  // The adapter of a whenDue() promise that waits for the queue to fill. It is the trigger's
+  // waiter from when it is created until it is fulfilled, replaced or destroyed, so a promise
+  // that resolved another way or was dropped stops watching the queue by itself.
+  //
+  // The waiter refers to the trigger exactly while the trigger refers to it, so either may be
+  // destroyed first, at any time.
+
+public:
+  FullWaiter(kj::PromiseFulfiller<void>& fulfiller, WriteBatchTrigger& trigger)
+      : fulfiller(fulfiller), trigger(trigger) {
+    trigger.detachWaiter();
+    trigger.waiter = *this;
+  }
+  ~FullWaiter() noexcept(false) {
+    KJ_IF_SOME(t, trigger) {
+      t.waiter = kj::none;
+    }
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(FullWaiter);
+
+  void fulfill() { fulfiller.fulfill(); }
+  void detach() { trigger = kj::none; }
+
+private:
+  kj::PromiseFulfiller<void>& fulfiller;
+  kj::Maybe<WriteBatchTrigger&> trigger;
+};
+
+WriteBatchTrigger::~WriteBatchTrigger() noexcept(false) {
+  detachWaiter();
+}
+
+void WriteBatchTrigger::detachWaiter() {
+  KJ_IF_SOME(w, waiter) {
+    w.detach();
+    waiter = kj::none;
+  }
+}
+
+size_t WriteBatchTrigger::threshold() const {
+  return grownLimit == 0 ? writeBatchLimit.first : grownLimit;
+}
+
+void WriteBatchTrigger::filled() {
+  auto max = writeBatchLimit.max;
+  auto limit = kj::min(threshold(), max);
+  if (limit < max) {
+    grownLimit = limit > max / 2 ? max : limit * 2;
+    resetWhenQueueEmpty();
+  }
+}
+
+void WriteBatchTrigger::resetWhenQueueEmpty() {
+  if (!resetPending) {
+    resetPending = true;
+    reset = kj::evalLast([this]() {
+      grownLimit = 0;
+      held = false;
+      resetPending = false;
+    }).eagerlyEvaluate(nullptr);
+  }
+}
+
+void WriteBatchTrigger::hold() {
+  if (writeBatchLimit.max != 0) {
+    held = true;
+    detachWaiter();
+    resetWhenQueueEmpty();
+  }
+}
+
+kj::Promise<void> WriteBatchTrigger::whenDue(size_t queued) {
+  if (writeBatchLimit.max == 0 || held) {
+    return kj::yieldUntilQueueEmpty();
+  }
+  if (queued >= threshold()) {
+    filled();
+    return kj::READY_NOW;
+  }
+  return kj::yieldUntilQueueEmpty().exclusiveJoin(kj::newAdaptedPromise<void, FullWaiter>(*this));
+}
+
+void WriteBatchTrigger::queueGrew(size_t queued) {
+  KJ_IF_SOME(w, waiter) {
+    if (queued >= threshold()) {
+      w.fulfill();
+      detachWaiter();
+      filled();
+    }
+  }
+}
+
 MessageStream& TwoPartyVatNetwork::getStream() {
   KJ_SWITCH_ONEOF(stream) {
     KJ_CASE_ONEOF(s, MessageStream*) {
@@ -171,33 +276,32 @@ public:
     }
 
     // Instead of sending each new message as soon as possible, we attempt to batch together small
-    // messages by delaying when we send them using evalLast. This allows us to group together
-    // related small messages, reducing the number of syscalls we make.
+    // messages by delaying when we send them until the event loop goes idle or enough of them
+    // are waiting (see WriteBatchTrigger). This allows us to group together related small
+    // messages, reducing the number of syscalls we make.
     auto& previousWrite = KJ_ASSERT_NONNULL(network.previousWrite, "already shut down");
     bool alreadyPendingSend = !network.queuedMessages.empty();
     network.currentQueueSize += message.sizeInWords() * sizeof(word);
     network.queuedMessages.add(addRefToThis());
     if (alreadyPendingSend) {
-      // The first send sets up an evalLast that will clear out pendingMessages when it's sent.
-      // If pendingMessages is non-empty, then there must already be a callback waiting to send
+      // The first send sets up a delayed write that will clear out queuedMessages when it's sent.
+      // If queuedMessages is non-empty, then there must already be a callback waiting to send
       // them.
+      network.writeBatchTrigger.queueGrew(network.queuedMessages.size());
       return;
     }
 
-    // On the other hand, if pendingMessages was empty, then we should set up the delayed write.
+    // On the other hand, if queuedMessages was empty, then we should set up the delayed write.
     network.previousWrite = previousWrite.then([&network = network, sendTime]() {
-      return kj::evalLast([&network, sendTime]() -> kj::Promise<void> {
-        network.currentOutgoingMessageSendTime = sendTime;
-        // Swap out the connection's pending messages and write all of them together.
-        auto ownMessages = kj::mv(network.queuedMessages);
-        network.currentQueueSize = 0;
-        auto messages =
-          kj::heapArray<MessageAndFds>(ownMessages.size());
-        for (int i = 0; i < messages.size(); ++i) {
-          messages[i].segments = ownMessages[i]->message.getSegmentsForOutput();
-          messages[i].fds = ownMessages[i]->fds;
+      return network.writeBatchTrigger.whenDue(network.queuedMessages.size())
+          .then([&network, sendTime]() -> kj::Promise<void> {
+        if (network.writeBatchTrigger.isHeld()) {
+          // The queue filled, and then a message that must not be written early joined it.
+          return kj::yieldUntilQueueEmpty().then([&network, sendTime]() {
+            return writeQueuedMessages(network, sendTime);
+          });
         }
-        return network.getStream().writeMessages(messages).attach(kj::mv(ownMessages), kj::mv(messages));
+        return writeQueuedMessages(network, sendTime);
       }).catch_([&network](kj::Exception&& e) {
         // Since no one checks write failures, we need to propagate them into read failures,
         // otherwise we might get stuck sending all messages into a black hole and wondering why
@@ -211,6 +315,11 @@ public:
     }).eagerlyEvaluate(nullptr);
   }
 
+  void sendDeferred() override {
+    network.writeBatchTrigger.hold();
+    send();
+  }
+
   size_t sizeInWords() override {
     return message.sizeInWords();
   }
@@ -219,6 +328,20 @@ private:
   TwoPartyVatNetwork& network;
   MallocMessageBuilder message;
   kj::Array<int> fds;
+
+  static kj::Promise<void> writeQueuedMessages(TwoPartyVatNetwork& network, kj::TimePoint sendTime) {
+    network.currentOutgoingMessageSendTime = sendTime;
+    // Swap out the connection's pending messages and write all of them together.
+    auto ownMessages = kj::mv(network.queuedMessages);
+    network.currentQueueSize = 0;
+    auto messages =
+      kj::heapArray<MessageAndFds>(ownMessages.size());
+    for (int i = 0; i < messages.size(); ++i) {
+      messages[i].segments = ownMessages[i]->message.getSegmentsForOutput();
+      messages[i].fds = ownMessages[i]->fds;
+    }
+    return network.getStream().writeMessages(messages).attach(kj::mv(ownMessages), kj::mv(messages));
+  }
 };
 
 kj::Duration TwoPartyVatNetwork::getOutgoingMessageWaitTime() {

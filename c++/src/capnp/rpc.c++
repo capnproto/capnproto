@@ -3314,7 +3314,7 @@ private:
           // then we could set `noFinishNeeded`, but optimizing the error case doesn't seem that
           // important.)
 
-          message->send();
+          message->sendDeferred();
         }
       }
     }
