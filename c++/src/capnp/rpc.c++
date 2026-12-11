@@ -523,8 +523,11 @@ public:
       KJ_LOG(WARNING, "NOSENTRY RPC connection broken for non-DISCONNECTED reason.", exception);
     }
 
+    // Copy the file name: `exception` may own it (e.g. it was constructed with a kj::String
+    // file), and it will be destroyed before the clones of networkException are.
     kj::Exception networkException(kj::Exception::Type::DISCONNECTED,
-        exception.getFile(), exception.getLine(), kj::heapString(exception.getDescription()));
+        kj::str(exception.getFile()), exception.getLine(),
+        kj::heapString(exception.getDescription()));
 
     // Don't throw away the stack trace.
     if (exception.getRemoteTrace() != nullptr) {

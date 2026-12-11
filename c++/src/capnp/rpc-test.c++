@@ -2055,6 +2055,32 @@ KJ_TEST("disconnection exception retains details") {
   KJ_EXPECT(kj::str(detail.asChars()) == "foo");
 }
 
+KJ_TEST("disconnection exception does not borrow the file name of the original") {
+  TestContext context;
+
+  auto client = context.connect();
+
+  auto& clientConn = KJ_ASSERT_NONNULL(
+      context.alice.vatNetwork.getConnectionTo(context.bob.vatNetwork));
+  // An exception that owns its file name, as exceptions created from a kj::String do.
+  clientConn.disconnect(kj::Exception(kj::Exception::Type::FAILED,
+      kj::str("owned/file-name.c++"), 123, kj::str("a_disconnection_exception")));
+
+  kj::Maybe<kj::Exception> caughtExceptionMaybe{};
+  client.fooRequest().sendIgnoringResult()
+      .catch_([&caughtExceptionMaybe] (kj::Exception&& e) {
+    caughtExceptionMaybe = kj::mv(e);
+  }).wait(context.waitScope);
+
+  // By now the original exception has been destroyed. Cloning the DISCONNECTED exception must
+  // not read its file name.
+  auto caughtException = KJ_ASSERT_NONNULL(kj::mv(caughtExceptionMaybe));
+  auto copy = caughtException.clone();
+  KJ_EXPECT(copy.getType() == kj::Exception::Type::DISCONNECTED);
+  KJ_EXPECT(kj::StringPtr(copy.getFile()) == "owned/file-name.c++", copy.getFile());
+  KJ_EXPECT(copy.getLine() == 123);
+}
+
 KJ_TEST("when OutgoingRpcMessage::send() throws, we don't leak exports") {
   // When OutgoingRpcMessage::send() throws an exception on a Call message, we need to clean up
   // anything that had been added to the export table as part of the call. At one point this
