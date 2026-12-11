@@ -1623,7 +1623,8 @@ public:
 
   void setBusyPollInterval(uint count) { busyPollInterval = count; }
   // Set the maximum number of events to run in a row before calling poll() on the EventPort to
-  // check for new I/O.
+  // check for new I/O. The poll is skipped if the wait is already done or the queue is empty at
+  // that point, since the wait then either returns or calls wait() on the EventPort right away.
   //
   // This has no effect when used in a fiber.
 
