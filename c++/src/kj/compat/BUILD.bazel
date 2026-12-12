@@ -14,7 +14,6 @@ cc_library(
         "readiness-io.h",
         "tls.h",
     ],
-    include_prefix = "kj/compat",
     linkopts = select({
         "@platforms//os:windows": [
             "Crypt32.lib",
@@ -43,7 +42,6 @@ cc_library(
         "http.h",
         "url.h",
     ],
-    include_prefix = "kj/compat",
     visibility = ["//visibility:public"],
     deps = [
         "//src/kj:kj-async-core",
@@ -56,7 +54,6 @@ cc_library(
     name = "kj-gzip",
     srcs = ["gzip.c++"],
     hdrs = ["gzip.h"],
-    include_prefix = "kj/compat",
     visibility = ["//visibility:public"],
     deps = [
         "//src/kj:kj-async-core",
@@ -69,7 +66,6 @@ cc_library(
     name = "kj-brotli",
     srcs = ["brotli.c++"],
     hdrs = ["brotli.h"],
-    include_prefix = "kj/compat",
     target_compatible_with = select({
         "//src/kj:use_brotli": [],
         "//conditions:default": ["@platforms//:incompatible"],
@@ -86,7 +82,6 @@ cc_library(
 cc_library(
     name = "gtest",
     hdrs = ["gtest.h"],
-    include_prefix = "kj/compat",
     visibility = ["//visibility:public"],
     deps = ["//src/kj"],
 )
