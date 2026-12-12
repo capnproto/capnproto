@@ -2571,8 +2571,17 @@ public:
     KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed");
     KJ_REQUIRE(!inBody, "previous HTTP message body incomplete; can't write more messages");
     inBody = true;
+    // Aborting this message's body must not fail the responses to earlier messages.
+    bodyAbortCanceler.release();
 
     queueWrite(kj::mv(content));
+  }
+
+  template <typename T>
+  kj::Promise<T> failIfBodyAborted(kj::Promise<T> promise) {
+    // For the response to the message being written, which can't be answered properly once its
+    // body is aborted. abortBody() fails it with the abort reason.
+    return bodyAbortCanceler.wrap(kj::mv(promise));
   }
 
   void writeBodyData(kj::String content) {
@@ -2670,9 +2679,11 @@ public:
     }
   }
 
-  void abortBody() {
+  void abortBody(kj::Maybe<const kj::Exception&> reason = kj::none) {
     // Called if the application failed to write all expected body bytes. Called from
-    // ~HttpEntityBodyWriter(), so don't throw during unwind.
+    // ~HttpEntityBodyWriter(), so don't throw during unwind. `reason` is given when the body was
+    // aborted explicitly, rather than dropped before it was complete; a server may still answer a
+    // request whose body it didn't read.
     if (!inBody) {
       KJ_DTOR_FAIL_REQUIRE("abortBody() called outside of a message body");
       return;
@@ -2684,6 +2695,8 @@ public:
     writeQueue = KJ_EXCEPTION(FAILED,
         "previous HTTP message body incomplete; can't write more messages");
     writeQueueDrained = false;
+
+    KJ_IF_SOME(e, reason) bodyAbortCanceler.cancel(e);
   }
 
   kj::Promise<void> flush() {
@@ -2703,6 +2716,7 @@ private:
   kj::Promise<void> writeQueue = kj::READY_NOW;
   bool inBody = false;
   bool broken = false;
+  kj::Canceler bodyAbortCanceler;
 
   bool writeInProgress = false;
   // True if a write method has been called and has not completed successfully. In the case that
@@ -2736,6 +2750,28 @@ public:
   HttpEntityBodyWriter(HttpOutputStream& inner) {
     inner.setCurrentWrapper(weakInner);
   }
+  void abortWrite(kj::Exception&& exception) override {
+    // Marks the message broken, so the connection is closed rather than the body ended. Later
+    // operations on this stream fail with `exception`. So does a pump in progress: at once if
+    // this stream drives it, or the next time it writes to this stream.
+    if (finished || weakInner == kj::none) return;
+    auto& inner = getInner();
+    inner.unsetCurrentWrapper(weakInner);
+    finished = true;
+    abortReason = kj::mv(exception);
+    // Do not let a chunked writer's destructor finish an aborted body successfully.
+    inner.abortBody(KJ_ASSERT_NONNULL(abortReason));
+    // Stop the pumps this stream drives, which may write to the connection directly. Last, as
+    // destroying one might use this stream.
+    pumpCanceler.cancel(KJ_ASSERT_NONNULL(abortReason));
+  }
+
+  Promise<void> whenWriteDisconnected() override {
+    // Once aborted, writes can no longer succeed, which is the condition this reports.
+    if (abortReason != kj::none) return kj::READY_NOW;
+    return getInner().whenWriteDisconnected();
+  }
+
   ~HttpEntityBodyWriter() noexcept(false) {
     if (!finished) {
       KJ_IF_SOME(inner, weakInner) {
@@ -2753,6 +2789,8 @@ protected:
   HttpOutputStream& getInner() {
     KJ_IF_SOME(i, weakInner) {
       return i;
+    } else KJ_IF_SOME(e, abortReason) {
+      kj::throwException(e.clone());
     } else if (finished) {
       // This is a bug in the implementations in this file, not the app.
       KJ_FAIL_ASSERT("bug in KJ HTTP: tried to access inner stream after it had been released");
@@ -2770,9 +2808,27 @@ protected:
 
   inline bool alreadyDone() { return weakInner == kj::none; }
 
+  kj::Maybe<const kj::Exception&> getAbortReason() const { return abortReason; }
+
+  void throwIfAborted() {
+    // For checks that must come before any other error, so that an aborted body reports the
+    // abort reason.
+    KJ_IF_SOME(e, abortReason) {
+      kj::throwException(e.clone());
+    }
+  }
+
+  template <typename T>
+  Promise<T> cancelOnAbort(Promise<T> promise) {
+    // For pumps this stream drives, which would otherwise outlive an abort.
+    return pumpCanceler.wrap(kj::mv(promise));
+  }
+
 private:
   kj::Maybe<HttpOutputStream&> weakInner;
   bool finished = false;
+  kj::Maybe<kj::Exception> abortReason;
+  kj::Canceler pumpCanceler;
 };
 
 class HttpNullEntityWriter final: public kj::AsyncOutputStream {
@@ -2818,6 +2874,7 @@ public:
 
   Promise<void> write(ArrayPtr<const byte> buffer) override {
     if (buffer == nullptr) co_return;
+    throwIfAborted();
     KJ_REQUIRE(buffer.size() <= length, "overwrote Content-Length");
     length -= buffer.size();
 
@@ -2830,6 +2887,7 @@ public:
     for (auto& piece: pieces) size += piece.size();
 
     if (size == 0) co_return;
+    throwIfAborted();
     KJ_REQUIRE(size <= length, "overwrote Content-Length");
     length -= size;
 
@@ -2870,6 +2928,7 @@ public:
 
   Promise<uint64_t> pumpFrom(AsyncInputStream& input, uint64_t amount) {
     if (amount == 0) co_return 0;
+    throwIfAborted();
 
     bool overshot = amount > length;
     if (overshot) {
@@ -2890,7 +2949,8 @@ public:
     uint64_t actual = amount;
 
     if (amount != 0) {
-      actual = co_await getInner().pumpBodyFrom(input, amount);
+      actual = co_await cancelOnAbort(getInner().pumpBodyFrom(input, amount));
+      throwIfAborted();
       length += amount - actual;
       if (length == 0) doneWriting();
     }
@@ -2909,10 +2969,6 @@ public:
     }
 
     co_return actual;
-  }
-
-  Promise<void> whenWriteDisconnected() override {
-    return getInner().whenWriteDisconnected();
   }
 
 private:
@@ -2935,6 +2991,9 @@ public:
 
   Promise<void> write(ArrayPtr<const byte> buffer) override {
     if (buffer == nullptr) return kj::READY_NOW;  // can't encode zero-size chunk since it indicates EOF.
+    // Reject rather than throw: a pipe that delivers a pump's data by calling write() does not
+    // settle the pump if write() throws.
+    KJ_IF_SOME(e, getAbortReason()) return e.clone();
 
     auto header = kj::str(kj::hex(buffer.size()), "\r\n");
     auto parts = kj::heapArray<ArrayPtr<const byte>>(3);
@@ -2951,6 +3010,7 @@ public:
     for (auto& piece: pieces) size += piece.size();
 
     if (size == 0) return kj::READY_NOW;  // can't encode zero-size chunk since it indicates EOF.
+    KJ_IF_SOME(e, getAbortReason()) return e.clone();
 
     auto header = kj::str(kj::hex(size), "\r\n");
     auto partsBuilder = kj::heapArrayBuilder<ArrayPtr<const byte>>(pieces.size() + 2);
@@ -2997,31 +3057,35 @@ public:
   }
 
   Maybe<Promise<uint64_t>> tryPumpFrom(AsyncInputStream& input, uint64_t amount) override {
+    // Without this, an input of unknown length would fall back to a read loop that waits for
+    // input, or succeeds at EOF, before anything reports the abort.
+    KJ_IF_SOME(e, getAbortReason()) return Promise<uint64_t>(e.clone());
     KJ_IF_SOME(l, input.tryGetLength()) {
-      return pumpImpl(input, kj::min(amount, l));
+      auto length = kj::min(amount, l);
+      // An empty chunk would end the body.
+      if (length == 0) return constPromise<uint64_t, 0>();
+      return pumpImpl(input, length);
     } else {
       // Need to use naive read/write loop.
-      return kj::none;
+      return cancelOnAbort(kj::unoptimizedPumpTo(input, *this, amount));
     }
   }
 
   Promise<uint64_t> pumpImpl(AsyncInputStream& input, uint64_t length) {
     // Hey, we know exactly how large the input is, so we can write just one chunk.
     getInner().writeBodyData(kj::str(kj::hex(length), "\r\n"));
-    auto actual = co_await getInner().pumpBodyFrom(input, length);
+    auto actual = co_await cancelOnAbort(getInner().pumpBodyFrom(input, length));
+    throwIfAborted();
 
     if (actual < length) {
-      getInner().abortBody();
-      KJ_FAIL_REQUIRE(
+      auto exception = KJ_EXCEPTION(FAILED,
           "value returned by input.tryGetLength() was greater than actual bytes transferred");
+      abortWrite(exception.clone());
+      kj::throwException(kj::mv(exception));
     }
 
     getInner().writeBodyData(kj::str("\r\n"));
     co_return actual;
-  }
-
-  Promise<void> whenWriteDisconnected() override {
-    return getInner().whenWriteDisconnected();
   }
 };
 
@@ -5946,7 +6010,7 @@ public:
 
     auto id = ++counter;
 
-    auto responsePromise = httpInput.readResponseHeaders().then(
+    auto responsePromise = httpOutput.failIfBodyAborted(httpInput.readResponseHeaders().then(
         [this,method,id](HttpHeaders::ResponseOrProtocolError&& responseOrProtocolError)
             -> HttpClient::Response {
       KJ_SWITCH_ONEOF(responseOrProtocolError) {
@@ -5979,7 +6043,7 @@ public:
       }
 
       KJ_UNREACHABLE;
-    });
+    }));
 
     return { kj::mv(bodyStream), kj::mv(responsePromise) };
   }
@@ -6749,6 +6813,61 @@ private:
   kj::Own<kj::PausableReadAsyncIoStream> inner;
 };
 
+struct DeferredAbort: public kj::Refcounted {
+  kj::Maybe<kj::Exception> reason;
+};
+
+class AbortRecordingOutputStream final: public kj::AsyncOutputStream {
+  // Forwards to `inner`, and also records an abort in `abort`, which outlives this stream.
+public:
+  AbortRecordingOutputStream(kj::Own<kj::AsyncOutputStream> inner, kj::Rc<DeferredAbort> abort)
+      : inner(kj::mv(inner)), abort(kj::mv(abort)) {}
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    return inner->write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner->write(pieces);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const byte> buffer) override {
+    return inner->tryWriteSync(buffer);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner->tryWriteSync(pieces);
+  }
+  kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(
+      kj::AsyncInputStream& input, uint64_t amount) override {
+    return inner->tryPumpFrom(input, amount);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return inner->whenWriteDisconnected();
+  }
+  void abortWrite(kj::Exception&& exception) override {
+    if (abort->reason == kj::none) abort->reason = exception.clone();
+    inner->abortWrite(kj::mv(exception));
+  }
+
+private:
+  kj::Own<kj::AsyncOutputStream> inner;
+  kj::Rc<DeferredAbort> abort;
+};
+
+HttpClient::Request newDeferredRequest(kj::Promise<HttpClient::Request> promise) {
+  // Returns a request that stands in for the one `promise` produces. If the caller aborts the body
+  // and drops it before then, the real body is aborted as soon as it exists; dropping it would
+  // instead end it, sending what was written as the complete body.
+  auto abort = kj::rc<DeferredAbort>();
+  auto split = promise.then([abort = abort.addRef()](HttpClient::Request&& req) {
+    KJ_IF_SOME(e, abort->reason) req.body->abortWrite(e.clone());
+    return kj::tuple(kj::mv(req.body), kj::mv(req.response));
+  }).split();
+  return {
+    kj::heap<AbortRecordingOutputStream>(
+        newPromisedStream(kj::mv(kj::get<0>(split))), kj::mv(abort)),
+    kj::mv(kj::get<1>(split))
+  };
+}
+
 class PromiseNetworkAddressHttpClient final: public HttpClient {
   // An HttpClient which waits for a promise to resolve then forwards all calls to the promised
   // client.
@@ -6789,18 +6908,10 @@ public:
       // This gets complicated since request() returns a pair of a stream and a promise.
       auto urlCopy = kj::str(url);
       auto headersCopy = headers.clone();
-      auto combined = promise.addBranch().then(
-          [this,method,expectedBodySize,url=kj::mv(urlCopy), headers=kj::mv(headersCopy)]()
-          -> kj::Tuple<kj::Own<kj::AsyncOutputStream>, kj::Promise<Response>> {
-        auto req = KJ_ASSERT_NONNULL(client)->request(method, url, headers, expectedBodySize);
-        return kj::tuple(kj::mv(req.body), kj::mv(req.response));
-      });
-
-      auto split = combined.split();
-      return {
-        newPromisedStream(kj::mv(kj::get<0>(split))),
-        kj::mv(kj::get<1>(split))
-      };
+      return newDeferredRequest(promise.addBranch().then(
+          [this,method,expectedBodySize,url=kj::mv(urlCopy), headers=kj::mv(headersCopy)]() {
+        return KJ_ASSERT_NONNULL(client)->request(method, url, headers, expectedBodySize);
+      }));
     }
   }
 
@@ -7084,22 +7195,21 @@ public:
     auto urlCopy = kj::str(url);
     auto headersCopy = headers.clone();
 
-    auto combined = paf.promise
+    auto request = paf.promise
         .then([this,
                method,
                urlCopy = kj::mv(urlCopy),
                headersCopy = kj::mv(headersCopy),
-               expectedBodySize](ConnectionCounter&& counter) mutable {
+               expectedBodySize](ConnectionCounter&& counter) mutable -> Request {
       auto req = inner.request(method, urlCopy, headersCopy, expectedBodySize);
       auto promise = releaseSlotOnHeadersReceived
           ? releaseCounterOnHeaders(kj::mv(req.response), kj::mv(counter))
           : attachCounter(kj::mv(req.response), kj::mv(counter));
-      return kj::tuple(kj::mv(req.body), kj::mv(promise));
+      return { kj::mv(req.body), kj::mv(promise) };
     });
-    auto split = combined.split();
     pendingRequests.push(kj::mv(paf.fulfiller));
     fireCountChanged();
-    return { newPromisedStream(kj::mv(kj::get<0>(split))), kj::mv(kj::get<1>(split)) };
+    return newDeferredRequest(kj::mv(request));
   }
 
   kj::Promise<WebSocketResponse> openWebSocket(
@@ -7846,6 +7956,22 @@ kj::Own<HttpClient> newHttpClient(HttpService& service) {
 
 // =======================================================================================
 
+kj::Promise<void> pumpWholeBody(
+    kj::AsyncInputStream& input, kj::Own<kj::AsyncOutputStream> output) {
+  bool settled = false;
+  KJ_DEFER(if (!settled) {
+    output->abortWrite(KJ_EXCEPTION(DISCONNECTED, "HTTP body pump was canceled"));
+  });
+  KJ_TRY {
+    co_await input.pumpTo(*output);
+  } KJ_CATCH(exception) {
+    settled = true;
+    output->abortWrite(exception.clone());
+    kj::throwException(kj::mv(exception));
+  }
+  settled = true;
+}
+
 namespace {
 
 class HttpServiceAdapter final: public HttpService {
@@ -7859,16 +7985,15 @@ public:
       auto innerReq = client.request(method, url, headers, requestBody.tryGetLength());
 
       auto promises = kj::heapArrayBuilder<kj::Promise<void>>(2);
-      promises.add(requestBody.pumpTo(*innerReq.body).ignoreResult()
-          .attach(kj::mv(innerReq.body)).eagerlyEvaluate(nullptr));
+      promises.add(pumpWholeBody(requestBody, kj::mv(innerReq.body)).eagerlyEvaluate(nullptr));
 
       promises.add(innerReq.response
           .then([&response](HttpClient::Response&& innerResponse) {
         auto out = response.send(
             innerResponse.statusCode, innerResponse.statusText, *innerResponse.headers,
             innerResponse.body->tryGetLength());
-        auto promise = innerResponse.body->pumpTo(*out);
-        return promise.ignoreResult().attach(kj::mv(out), kj::mv(innerResponse.body));
+        auto& body = *innerResponse.body;
+        return pumpWholeBody(body, kj::mv(out)).attach(kj::mv(innerResponse.body));
       }));
 
       return kj::joinPromisesFailFast(promises.finish());
@@ -7887,8 +8012,8 @@ public:
             auto out = response.send(
                 innerResponse.statusCode, innerResponse.statusText, *innerResponse.headers,
                 body->tryGetLength());
-            auto promise = body->pumpTo(*out);
-            return promise.ignoreResult().attach(kj::mv(out), kj::mv(body));
+            auto& bodyRef = *body;
+            return pumpWholeBody(bodyRef, kj::mv(out)).attach(kj::mv(body));
           }
         }
         KJ_UNREACHABLE;
@@ -7950,9 +8075,8 @@ public:
         KJ_IF_SOME(errorBody, status.errorBody) {
           auto out = response.reject(status.statusCode, status.statusText, *status.headers,
               errorBody->tryGetLength());
-          return errorBody->pumpTo(*out).then([](uint64_t) -> kj::Promise<void> {
-            return kj::READY_NOW;
-          }).attach(kj::mv(out), kj::mv(errorBody));
+          auto& errorBodyRef = *errorBody;
+          return pumpWholeBody(errorBodyRef, kj::mv(out)).attach(kj::mv(errorBody));
         } else {
           response.reject(status.statusCode, status.statusText, *status.headers, (uint64_t)0);
           return kj::READY_NOW;

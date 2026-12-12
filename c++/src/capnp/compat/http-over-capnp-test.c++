@@ -21,6 +21,7 @@
 
 #include "http-over-capnp.h"
 #include <capnp/message.h>
+#include <capnp/rpc-twoparty.h>
 #include <kj/test.h>
 
 #ifndef TEST_PEER_OPTIMIZATION_LEVEL
@@ -1001,6 +1002,96 @@ KJ_TEST("HttpService isn't destroyed while call outstanding") {
   KJ_EXPECT(!destroyed);
 }
 
+class AbortingBodyService final: public kj::HttpService {
+  // Sends a chunked response, writes part of its body, then aborts the body.
+
+public:
+  explicit AbortingBodyService(const kj::HttpHeaderTable& headerTable)
+      : headerTable(headerTable) {}
+
+  kj::Promise<void> request(
+      kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, Response& response) override {
+    auto body = response.send(200, "OK", kj::HttpHeaders(headerTable));
+    co_await body->write("foo"_kjb);
+    body->abortWrite(KJ_EXCEPTION(DISCONNECTED, "origin went away mid-body"));
+  }
+
+private:
+  const kj::HttpHeaderTable& headerTable;
+};
+
+void runAbortedResponseBodyTest(kj::HttpHeaderTable& headerTable,
+    kj::HttpService& front, kj::WaitScope& waitScope) {
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto clientPipe = kj::newTwoWayPipe();
+  kj::HttpServer server(timer, headerTable, front);
+  auto listenTask = server.listenHttp(kj::mv(clientPipe.ends[1])).eagerlyEvaluate(nullptr);
+
+  clientPipe.ends[0]->write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"_kjb).wait(waitScope);
+
+  // The server must close the connection without the terminating chunk "0\r\n\r\n", so that the
+  // client can tell that the body is incomplete.
+  KJ_EXPECT(clientPipe.ends[0]->readAllText().wait(waitScope) ==
+      "HTTP/1.1 200 OK\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "\r\n"
+      "3\r\nfoo\r\n");
+  listenTask.wait(waitScope);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto aborted response body, no path shortening") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory streamFactory1;
+  ByteStreamFactory streamFactory2;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory factory1(streamFactory1, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  HttpOverCapnpFactory factory2(streamFactory2, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  auto headerTable = tableBuilder.build();
+
+  auto front = factory1.capnpToKj(
+      factory2.kjToCapnp(kj::heap<AbortingBodyService>(*headerTable)));
+  runAbortedResponseBodyTest(*headerTable, *front, waitScope);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto aborted response body, with path shortening") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory streamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory factory(streamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  auto headerTable = tableBuilder.build();
+
+  auto front = factory.capnpToKj(factory.kjToCapnp(kj::heap<AbortingBodyService>(*headerTable)));
+  runAbortedResponseBodyTest(*headerTable, *front, waitScope);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto aborted response body, over an RPC connection") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory clientStreamFactory;
+  ByteStreamFactory serverStreamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory clientFactory(
+      clientStreamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  HttpOverCapnpFactory serverFactory(
+      serverStreamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  auto headerTable = tableBuilder.build();
+
+  auto rpcPipe = kj::newTwoWayPipe();
+  capnp::TwoPartyClient serverRpc(*rpcPipe.ends[1],
+      serverFactory.kjToCapnp(kj::heap<AbortingBodyService>(*headerTable)),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient clientRpc(*rpcPipe.ends[0]);
+
+  auto front = clientFactory.capnpToKj(clientRpc.bootstrap().castAs<capnp::HttpService>());
+  runAbortedResponseBodyTest(*headerTable, *front, waitScope);
+}
+
 KJ_TEST("HTTP-over-Cap'n-Proto won't send CONNECT in request()") {
   kj::EventLoop eventLoop;
   kj::WaitScope waitScope(eventLoop);
@@ -1263,6 +1354,82 @@ KJ_TEST("HTTP-over-Cap'n-Proto Connect Reject") {
   }).attach(kj::mv(promise)).wait(waitScope);
 
   listenTask.wait(waitScope);
+}
+
+class UnsizedConnectRejectService final: public kj::HttpService {
+  // Rejects a CONNECT with an error body of unknown length.
+public:
+  UnsizedConnectRejectService(kj::HttpHeaderTable& headerTable)
+      : headerTable(headerTable) {}
+
+  kj::Promise<void> request(
+      kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, kj::HttpService::Response& response) override {
+    KJ_UNIMPLEMENTED("Regular HTTP requests are not implemented here.");
+  }
+
+  kj::Promise<void> connect(
+      kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& io,
+      kj::HttpService::ConnectResponse& response,
+      kj::HttpConnectSettings settings) override {
+    auto body = response.reject(500, "Internal Server Error", kj::HttpHeaders(headerTable));
+    co_await body->write("Error"_kjb);
+  }
+
+private:
+  kj::HttpHeaderTable& headerTable;
+};
+
+KJ_TEST("HTTP-over-Cap'n-Proto Connect Reject ends an error body of unknown length") {
+  // The error body is pumped by a task that the server's connect() owns, so it must finish
+  // before connect() returns, or the client would see the body as incomplete.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory clientStreamFactory;
+  ByteStreamFactory serverStreamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory clientFactory(
+      clientStreamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  HttpOverCapnpFactory serverFactory(
+      serverStreamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  auto headerTable = tableBuilder.build();
+
+  auto rpcPipe = kj::newTwoWayPipe();
+  capnp::TwoPartyClient serverRpc(*rpcPipe.ends[1],
+      serverFactory.kjToCapnp(kj::heap<UnsizedConnectRejectService>(*headerTable)),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient clientRpc(*rpcPipe.ends[0]);
+  auto front = clientFactory.capnpToKj(clientRpc.bootstrap().castAs<capnp::HttpService>());
+
+  struct ResponseImpl final: public kj::HttpService::ConnectResponse {
+    kj::Own<kj::PromiseFulfiller<kj::Own<kj::AsyncInputStream>>> fulfiller;
+    ResponseImpl(kj::Own<kj::PromiseFulfiller<kj::Own<kj::AsyncInputStream>>> fulfiller)
+      : fulfiller(kj::mv(fulfiller)) {}
+    void accept(uint statusCode, kj::StringPtr statusText, const kj::HttpHeaders& headers) override {
+      KJ_UNREACHABLE;
+    }
+
+    kj::Own<kj::AsyncOutputStream> reject(
+        uint statusCode,
+        kj::StringPtr statusText,
+        const kj::HttpHeaders& headers,
+        kj::Maybe<uint64_t> expectedBodySize) override {
+      KJ_EXPECT(expectedBodySize == kj::none);
+      auto pipe = kj::newOneWayPipe();
+      fulfiller->fulfill(kj::mv(pipe.in));
+      return kj::mv(pipe.out);
+    }
+  };
+
+  auto paf = kj::newPromiseAndFulfiller<kj::Own<kj::AsyncInputStream>>();
+  ResponseImpl response(kj::mv(paf.fulfiller));
+  auto io = kj::newTwoWayPipe();
+  auto promise = front->connect(
+      "https://example.org"_kj, kj::HttpHeaders(*headerTable), *io.ends[0], response, {});
+
+  auto body = paf.promise.wait(waitScope);
+  KJ_EXPECT(body->readAllText().wait(waitScope) == "Error");
 }
 
 kj::Promise<void> expectEnd(kj::AsyncInputStream& in) {

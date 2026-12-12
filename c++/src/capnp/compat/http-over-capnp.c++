@@ -404,9 +404,8 @@ public:
     if (hasBody) {
       auto pipe = kj::newOneWayPipe();
       results.setBody(factory.streamFactory.kjToCapnp(kj::mv(pipe.out)));
-      responsePumpTask = pipe.in->pumpTo(*bodyStream)
-          .ignoreResult()
-          .attach(kj::mv(bodyStream), kj::mv(pipe.in));
+      auto& in = *pipe.in;
+      responsePumpTask = kj::pumpWholeBody(in, kj::mv(bodyStream)).attach(kj::mv(pipe.in));
     }
     return kj::READY_NOW;
   }
@@ -1026,6 +1025,8 @@ public:
     auto pipe = kj::newTwoWayPipe();
 
     class EofDetector final: public kj::AsyncOutputStream {
+      // Deliberately doesn't forward abortWrite(): a tunnel's `up` stream is often closed by
+      // dropping it, which should still read as EOF.
     public:
       EofDetector(kj::Rc<kj::AsyncIoStream> inner)
           : inner(kj::mv(inner)) {}

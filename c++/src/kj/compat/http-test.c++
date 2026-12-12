@@ -5487,6 +5487,497 @@ KJ_TEST("HttpServer reads a chunked body after a head near the size limit") {
   }
 }
 
+KJ_TEST("HttpServer aborted chunked response must not send a terminating chunk") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  HttpHeaderTable table;
+  class AbortedResponseService final: public HttpService, public HttpServerErrorHandler {
+  public:
+    explicit AbortedResponseService(HttpHeaderTable& table): table(table) {}
+    kj::Promise<void> request(HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+        kj::AsyncInputStream& input, Response& response) override {
+      auto body = response.send(200, "OK", HttpHeaders(table), kj::none);
+      co_await body->write("prefix"_kjb);
+      body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+      body->abortWrite(KJ_EXCEPTION(FAILED, "repeated abort"));
+      body = nullptr;
+      kj::throwException(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+    }
+    kj::Promise<void> handleApplicationError(
+        kj::Exception exception, kj::Maybe<HttpService::Response&> response) override {
+      KJ_EXPECT(response == kj::none);
+      return kj::READY_NOW;
+    }
+  private:
+    HttpHeaderTable& table;
+  } service(table);
+  HttpServerSettings settings;
+  settings.errorHandler = service;
+  HttpServer server(timer, table, service, settings);
+  auto listening = server.listenHttp(kj::mv(pipe.ends[0]));
+  auto writing = pipe.ends[1]->write("GET / HTTP/1.1\r\nHost: synthetic\r\n\r\n"_kjb);
+  auto raw = pipe.ends[1]->readAllText().wait(waitScope);
+  KJ_EXPECT(raw.startsWith("HTTP/1.1 200 OK\r\n"));
+  KJ_EXPECT(raw.endsWith("6\r\nprefix\r\n"), raw);
+  KJ_EXPECT(!raw.endsWith("0\r\n\r\n"), raw);
+  writing.wait(waitScope);
+  listening.wait(waitScope);
+}
+
+KJ_TEST("HTTP entity body operations after abortWrite() fail with the abort reason") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(10)};
+  for (auto length: lengths) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newHttpClient(table, *pipe.ends[0]);
+    auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), length);
+    auto raw = pipe.ends[1]->readAllText();
+
+    req.body->write("foo"_kjb).wait(waitScope);
+    req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+
+    KJ_EXPECT_THROW_MESSAGE("synthetic body failure", req.body->write("bar"_kjb).wait(waitScope));
+    kj::ArrayPtr<const byte> pieces[] = {"b"_kjb, "ar"_kjb};
+    KJ_EXPECT_THROW_MESSAGE("synthetic body failure",
+        req.body->write(kj::arrayPtr(pieces)).wait(waitScope));
+    KJ_EXPECT(!req.body->tryWriteSync("bar"_kjb));
+    // Writes can no longer succeed, so the stream reports itself disconnected.
+    req.body->whenWriteDisconnected().wait(waitScope);
+
+    auto source = kj::newOneWayPipe(uint64_t(3));
+    auto sourceWrite = source.out->write("bar"_kjb);
+    KJ_EXPECT_THROW_MESSAGE("synthetic body failure",
+        source.in->pumpTo(*req.body).wait(waitScope));
+
+    req.body = nullptr;
+    { auto drop = kj::mv(req.response); }
+    client = nullptr;
+    pipe.ends[0] = nullptr;
+
+    auto text = raw.wait(waitScope);
+    if (length == kj::none) {
+      KJ_EXPECT(text == "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n", text);
+    } else {
+      KJ_EXPECT(text == "POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nfoo", text);
+    }
+  }
+}
+
+class ReadOnlyInput final: public kj::AsyncInputStream {
+  // Forwards reads but not pumpTo(), so that a pump from it goes through the output's
+  // tryPumpFrom(). A pipe's read end instead drives a pump with write() calls.
+public:
+  explicit ReadOnlyInput(kj::AsyncInputStream& inner): inner(inner) {}
+
+  Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner.tryRead(buffer, minBytes, maxBytes);
+  }
+  Maybe<uint64_t> tryGetLength() override { return inner.tryGetLength(); }
+
+private:
+  kj::AsyncInputStream& inner;
+};
+
+KJ_TEST("HTTP entity body abortWrite() during a pump fails the pump with the abort reason") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(6)};
+  for (auto length: lengths) {
+    for (auto sourceLength: lengths) {
+      for (bool readOnly: {false, true}) {
+        auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+        auto client = newHttpClient(table, *pipe.ends[0]);
+        auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), length);
+        auto raw = pipe.ends[1]->readAllText();
+
+        auto source =
+            sourceLength == kj::none ? kj::newOneWayPipe() : kj::newOneWayPipe(uint64_t(6));
+        ReadOnlyInput readOnlyInput(*source.in);
+        kj::AsyncInputStream& input = readOnlyInput;
+        auto pump = (readOnly ? input : *source.in).pumpTo(*req.body);
+        source.out->write("foo"_kjb).wait(waitScope);
+
+        req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+
+        if (readOnly) {
+          // The body drives this pump, so the abort stops it without waiting for input.
+          KJ_ASSERT(pump.poll(waitScope));
+          KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+          auto write = source.out->write("bar"_kjb);
+          KJ_EXPECT(!write.poll(waitScope));
+        } else {
+          // The pipe drives this pump with write() calls, so it fails at the next one, possibly
+          // synchronously.
+          kj::evalNow([&]() { return source.out->write("bar"_kjb); })
+              .then([]() {}, [](kj::Exception&& e) {
+            KJ_EXPECT(e.getDescription().contains("synthetic body failure"), e);
+          }).wait(waitScope);
+          KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+        }
+
+        req.body = nullptr;
+        { auto drop = kj::mv(req.response); }
+        client = nullptr;
+        pipe.ends[0] = nullptr;
+
+        auto text = raw.wait(waitScope);
+        KJ_EXPECT(!text.contains("bar") && !text.endsWith("0\r\n\r\n"), text);
+      }
+    }
+  }
+}
+
+KJ_TEST("HTTP entity body abortWrite() during a pump fails it even if the input ends early") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+  auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), uint64_t(6));
+  auto raw = pipe.ends[1]->readAllText();
+
+  auto source = kj::newOneWayPipe();
+  ReadOnlyInput input(*source.in);
+  auto pump = input.pumpTo(*req.body);
+  source.out->write("foo"_kjb).wait(waitScope);
+
+  req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+  source.out = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("synthetic body failure", pump.wait(waitScope));
+}
+
+KJ_TEST("HTTP chunked body pump after abortWrite() fails at once from an unknown-length input") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+  auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), kj::none);
+  req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+
+  // The input never produces data, so the pump fails only if it checks the abort first.
+  auto source = kj::newOneWayPipe();
+  ReadOnlyInput input(*source.in);
+  KJ_EXPECT_THROW_MESSAGE("synthetic body failure", input.pumpTo(*req.body).wait(waitScope));
+}
+
+KJ_TEST("HTTP chunked body pump from an empty input of known length leaves the body open") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+  auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), kj::none);
+
+  auto expected =
+      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n0\r\n\r\n"_kj;
+  auto buffer = kj::heapArray<char>(expected.size());
+  auto read = pipe.ends[1]->tryRead(buffer.begin(), buffer.size(), buffer.size());
+
+  // An empty chunk would be the terminating chunk, ending the body before "foo".
+  auto empty = kj::newOneWayPipe(uint64_t(0));
+  ReadOnlyInput input(*empty.in);
+  KJ_EXPECT(input.pumpTo(*req.body).wait(waitScope) == 0);
+  req.body->write("foo"_kjb).wait(waitScope);
+  req.body = nullptr;
+
+  KJ_EXPECT(read.wait(waitScope) == buffer.size());
+  auto text = kj::heapString(buffer.begin(), buffer.size());
+  KJ_EXPECT(text == expected, text);
+}
+
+KJ_TEST("HttpClient request body abortWrite() fails that request's response") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(6)};
+  for (auto length: lengths) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newHttpClient(table, *pipe.ends[0]);
+    auto raw = pipe.ends[1]->readAllText();
+
+    // An earlier request whose body is complete still waits for its response.
+    auto earlier = client->request(HttpMethod::GET, "/1", HttpHeaders(table));
+    auto req = client->request(HttpMethod::POST, "/2", HttpHeaders(table), length);
+    req.body->write("foo"_kjb).wait(waitScope);
+    req.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+
+    // The server never answers, so only the abort can settle the response.
+    KJ_ASSERT(req.response.poll(waitScope));
+    KJ_EXPECT_THROW_MESSAGE("synthetic body failure", req.response.wait(waitScope));
+    KJ_EXPECT(!earlier.response.poll(waitScope));
+  }
+}
+
+KJ_TEST("HttpClient queued request body aborted and dropped is not sent as complete") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto inner = newHttpClient(table, *pipe.ends[0]);
+  auto client = newConcurrencyLimitingHttpClient(*inner, 1, [](uint, uint) {});
+  auto raw = pipe.ends[1]->readAllText();
+
+  // The second request waits for the first, so its body doesn't exist yet when it is aborted.
+  auto first = client->request(HttpMethod::GET, "/1", HttpHeaders(table));
+  auto second = client->request(HttpMethod::POST, "/2", HttpHeaders(table), kj::none);
+  second.body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+  second.body = nullptr;
+
+  pipe.ends[1]->write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"_kjb).wait(waitScope);
+  { auto response = first.response.wait(waitScope); }
+  KJ_ASSERT(second.response.poll(waitScope));
+  KJ_EXPECT_THROW_MESSAGE("synthetic body failure", second.response.wait(waitScope));
+
+  client = nullptr;
+  inner = nullptr;
+  pipe.ends[0] = nullptr;
+  auto text = raw.wait(waitScope);
+  // The aborted request may not be sent at all, but must not end with a terminating chunk.
+  KJ_EXPECT(!text.contains("\r\n0\r\n\r\n"), text);
+}
+
+KJ_TEST("HttpClient chunked body pump from a stream shorter than its length aborts the body") {
+  class ShortStream final: public kj::AsyncInputStream {
+    // Claims six bytes but provides three.
+  public:
+    Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+      auto n = kj::min(body.size(), maxBytes);
+      memcpy(buffer, body.begin(), n);
+      body = body.slice(n);
+      return n;
+    }
+    Maybe<uint64_t> tryGetLength() override { return uint64_t(6); }
+
+  private:
+    kj::StringPtr body = "foo";
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+  auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table));
+  auto raw = pipe.ends[1]->readAllText();
+
+  ShortStream source;
+  KJ_EXPECT_THROW_MESSAGE("greater than actual bytes transferred",
+      source.pumpTo(*req.body).wait(waitScope));
+
+  // Destroying the aborted body must neither end it nor abort it a second time.
+  req.body = nullptr;
+  { auto drop = kj::mv(req.response); }
+  client = nullptr;
+  pipe.ends[0] = nullptr;
+
+  auto text = raw.wait(waitScope);
+  KJ_EXPECT(text == "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nfoo", text);
+}
+
+class AbortThenReturnService final: public HttpService {
+  // Sends a 200 response, writes `prefix` (if non-empty), aborts the body, and returns
+  // successfully.
+public:
+  AbortThenReturnService(HttpHeaderTable& table, kj::Maybe<uint64_t> length, kj::StringPtr prefix)
+      : table(table), length(length), prefix(prefix) {}
+
+  kj::Promise<void> request(HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+      kj::AsyncInputStream& input, Response& response) override {
+    ++requestCount;
+    auto body = response.send(200, "OK", HttpHeaders(table), length);
+    if (prefix.size() > 0) {
+      co_await body->write(prefix.asBytes());
+    }
+    body->abortWrite(KJ_EXCEPTION(FAILED, "synthetic body failure"));
+  }
+
+  uint requestCount = 0;
+
+private:
+  HttpHeaderTable& table;
+  kj::Maybe<uint64_t> length;
+  kj::StringPtr prefix;
+};
+
+KJ_TEST("HttpServer closes the connection when a service aborts its response body and returns") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable table;
+
+  kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(10)};
+  for (auto length: lengths) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    AbortThenReturnService service(table, length, "prefix");
+    HttpServer server(timer, table, service);
+    auto listening = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    // Pipeline a second request, which must not be served on the broken connection.
+    auto writing = pipe.ends[1]->write(
+        "GET / HTTP/1.1\r\nHost: synthetic\r\n\r\nGET / HTTP/1.1\r\nHost: synthetic\r\n\r\n"_kjb);
+    auto raw = pipe.ends[1]->readAllText().wait(waitScope);
+
+    KJ_EXPECT(raw.startsWith("HTTP/1.1 200 OK\r\n"), raw);
+    if (length == kj::none) {
+      KJ_EXPECT(raw.endsWith("\r\n\r\n6\r\nprefix\r\n"), raw);
+    } else {
+      KJ_EXPECT(raw.endsWith("Content-Length: 10\r\n\r\nprefix"), raw);
+    }
+    KJ_EXPECT(service.requestCount == 1);
+    writing.wait(waitScope);
+    listening.wait(waitScope);
+  }
+}
+
+KJ_TEST("HttpServer sends nothing when a service aborts its response before any body bytes") {
+  // abortBody() discards the queued response headers, so the client sees the connection close
+  // without a response, rather than a response that looks complete.
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable table;
+
+  kj::Maybe<uint64_t> lengths[] = {kj::none, uint64_t(10)};
+  for (auto length: lengths) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    AbortThenReturnService service(table, length, "");
+    HttpServer server(timer, table, service);
+    auto listening = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    auto writing = pipe.ends[1]->write("GET / HTTP/1.1\r\nHost: synthetic\r\n\r\n"_kjb);
+    auto raw = pipe.ends[1]->readAllText().wait(waitScope);
+    KJ_EXPECT(raw == "", raw);
+    writing.wait(waitScope);
+    listening.wait(waitScope);
+  }
+}
+
+class IgnoringErrorHandler final: public HttpServerErrorHandler {
+  // Accepts application errors without logging, and without sending an error response.
+public:
+  kj::Promise<void> handleApplicationError(
+      kj::Exception exception, kj::Maybe<HttpService::Response&> response) override {
+    ++errorCount;
+    return kj::READY_NOW;
+  }
+
+  uint errorCount = 0;
+};
+
+KJ_TEST("newHttpService() adapter does not end a response cleanly when the inner body fails") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable table;
+
+  auto originPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto innerClient = newHttpClient(table, *originPipe.ends[0]);
+  auto adapter = newHttpService(*innerClient);
+
+  IgnoringErrorHandler errorHandler;
+  HttpServerSettings settings;
+  settings.errorHandler = errorHandler;
+  HttpServer server(timer, table, *adapter, settings);
+  auto clientPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto listening = server.listenHttp(kj::mv(clientPipe.ends[0]));
+
+  auto writing = clientPipe.ends[1]->write("GET / HTTP/1.1\r\nHost: synthetic\r\n\r\n"_kjb);
+  auto raw = clientPipe.ends[1]->readAllText();
+
+  // The origin sends one chunk of a chunked response, then disconnects before the last chunk.
+  expectRead(*originPipe.ends[1], "GET / HTTP/1.1\r\nHost: synthetic\r\n\r\n").wait(waitScope);
+  originPipe.ends[1]->write(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nprefix\r\n"_kjb).wait(waitScope);
+  originPipe.ends[1] = nullptr;
+
+  auto text = raw.wait(waitScope);
+  KJ_EXPECT(text.startsWith("HTTP/1.1 200 OK\r\n"), text);
+  KJ_EXPECT(text.endsWith("\r\n\r\n6\r\nprefix\r\n"), text);
+  KJ_EXPECT(errorHandler.errorCount == 1);
+  writing.wait(waitScope);
+  listening.wait(waitScope);
+}
+
+KJ_TEST("newHttpService() adapter does not end a request body cleanly when the outer body fails") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable table;
+
+  auto originPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto innerClient = newHttpClient(table, *originPipe.ends[0]);
+  auto adapter = newHttpService(*innerClient);
+  auto originRaw = originPipe.ends[1]->readAllText();
+
+  IgnoringErrorHandler errorHandler;
+  HttpServerSettings settings;
+  settings.errorHandler = errorHandler;
+  HttpServer server(timer, table, *adapter, settings);
+  auto clientPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto listening = server.listenHttp(kj::mv(clientPipe.ends[0]));
+
+  // The client sends one chunk of a chunked request body, then stops sending before the last
+  // chunk.
+  clientPipe.ends[1]->write(
+      "POST / HTTP/1.1\r\nHost: synthetic\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n"_kjb)
+      .wait(waitScope);
+  clientPipe.ends[1]->shutdownWrite();
+  clientPipe.ends[1]->readAllText().wait(waitScope);
+  listening.wait(waitScope);
+  KJ_EXPECT(errorHandler.errorCount == 1);
+
+  // A truncated request must not leave the connection looking reusable, or the next request
+  // would flush a terminating chunk for it.
+  KJ_EXPECT_THROW_MESSAGE("previous request body has been fully written",
+      innerClient->request(HttpMethod::GET, "/", HttpHeaders(table)));
+
+  adapter = nullptr;
+  innerClient = nullptr;
+  originPipe.ends[0] = nullptr;
+  auto text = originRaw.wait(waitScope);
+  KJ_EXPECT(text.startsWith("POST / HTTP/1.1\r\n"), text);
+  KJ_EXPECT(text.endsWith("\r\n\r\n3\r\nfoo\r\n"), text);
+}
+
+KJ_TEST("newHttpService() adapter aborts the request body when the request is canceled") {
+  class UnusedResponse final: public HttpService::Response {
+  public:
+    kj::Own<kj::AsyncOutputStream> send(uint statusCode, kj::StringPtr statusText,
+        const HttpHeaders& headers, kj::Maybe<uint64_t> expectedBodySize) override {
+      KJ_FAIL_ASSERT("unexpected response");
+    }
+    kj::Own<WebSocket> acceptWebSocket(const HttpHeaders& headers) override {
+      KJ_FAIL_ASSERT("unexpected WebSocket");
+    }
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+
+  auto originPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  auto innerClient = newHttpClient(table, *originPipe.ends[0]);
+  auto adapter = newHttpService(*innerClient);
+  auto originRaw = originPipe.ends[1]->readAllText();
+
+  auto requestBody = kj::newOneWayPipe();
+  UnusedResponse response;
+  {
+    auto request = adapter->request(
+        HttpMethod::POST, "/", HttpHeaders(table), *requestBody.in, response);
+    requestBody.out->write("foo"_kjb).wait(waitScope);
+    // Dropping `request` cancels it while the request body is still being pumped.
+  }
+
+  KJ_EXPECT_THROW_MESSAGE("previous request body has been fully written",
+      innerClient->request(HttpMethod::GET, "/", HttpHeaders(table)));
+
+  adapter = nullptr;
+  innerClient = nullptr;
+  originPipe.ends[0] = nullptr;
+  auto text = originRaw.wait(waitScope);
+  KJ_EXPECT(text == "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n", text);
+}
+
 KJ_TEST("HttpServer rejects negative Content-Length") {
   KJ_HTTP_TEST_SETUP_IO;
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());

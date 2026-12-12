@@ -1272,6 +1272,10 @@ kj::Own<HttpClient> newHttpClient(HttpService& service);
 kj::Own<HttpService> newHttpService(HttpClient& client);
 // Adapts an HttpClient to an HttpService and vice versa.
 
+kj::Promise<void> pumpWholeBody(kj::AsyncInputStream& input, kj::Own<kj::AsyncOutputStream> output);
+// Pumps all of `input` to `output`, then drops `output`, which ends it. If the pump fails or is
+// canceled, aborts `output` first, so that an incomplete body is not sent as if it were complete.
+
 kj::Own<HttpInputStream> newHttpInputStream(
     kj::AsyncInputStream& input, const HttpHeaderTable& headerTable);
 // Create an HttpInputStream on top of the given stream. Normally applications would not call this
