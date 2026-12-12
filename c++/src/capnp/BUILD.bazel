@@ -64,7 +64,6 @@ cc_library(
         # `//src/capnp` and `//src/capnp/compat:std-iterator``.
         "//src/capnp/compat:std-iterator.h",
     ],
-    include_prefix = "capnp",
     visibility = ["//visibility:public"],
     deps = [
         "//src/kj:kj-async-core",
@@ -95,7 +94,6 @@ cc_library(
         "rpc-twoparty.capnp.h",
         "rpc-twoparty.h",
     ],
-    include_prefix = "capnp",
     visibility = ["//visibility:public"],
     deps = [
         ":capnp",
@@ -130,7 +128,6 @@ cc_library(
         "compiler/resolver.h",
         "compiler/type-id.h",
     ],
-    include_prefix = "capnp",
     linkopts = select({
         "@platforms//os:windows": ["Advapi32.lib"],
         "//conditions:default": [],
@@ -221,7 +218,6 @@ cc_capnp_library(
         "stream.capnp",
         ":testdata",
     ],
-    include_prefix = "capnp",
     src_prefix = "src",
 )
 
@@ -229,7 +225,6 @@ cc_library(
     name = "capnp-test",
     srcs = ["test-util.c++"],
     hdrs = ["test-util.h"],
-    include_prefix = "capnp",
     visibility = [":__subpackages__"],
     deps = [
         ":capnp-rpc",
