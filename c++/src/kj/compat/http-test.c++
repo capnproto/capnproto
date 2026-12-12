@@ -7684,6 +7684,48 @@ KJ_TEST("NetworkHttpClient connect impl") {
 }
 #endif
 
+class PipeNetworkAddress final: public kj::NetworkAddress {
+public:
+  kj::Maybe<kj::Own<kj::AsyncIoStream>> serverEnd;
+
+  kj::Promise<kj::Own<kj::AsyncIoStream>> connect() override {
+    auto pipe = kj::newTwoWayPipe();
+    serverEnd = kj::mv(pipe.ends[1]);
+    return kj::mv(pipe.ends[0]);
+  }
+  kj::Own<kj::ConnectionReceiver> listen() override { KJ_UNIMPLEMENTED("test"); }
+  kj::Own<kj::NetworkAddress> clone() override { KJ_UNIMPLEMENTED("test"); }
+  kj::String toString() override { return kj::str("pipe"); }
+};
+
+KJ_TEST("HttpClient connection pool drops connection with a request write still pending") {
+  // The server responds without reading the request, so the request headers are still being
+  // written when the response completes. Dropping the request and response bodies makes the pool
+  // discard the connection; the pending write must be destroyed before the stream it writes to.
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl clientTimer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable headerTable;
+  PipeNetworkAddress addr;
+
+  auto client = newHttpClient(clientTimer, headerTable, addr);
+  auto request = client->request(HttpMethod::GET, "/", HttpHeaders(headerTable));
+  waitScope.poll();
+
+  auto& server = *KJ_ASSERT_NONNULL(addr.serverEnd);
+  auto writeTask = server.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"_kjb)
+      .then([&server]() { server.shutdownWrite(); }).eagerlyEvaluate(nullptr);
+
+  auto response = request.response.wait(waitScope);
+  KJ_EXPECT(response.body->readAllText().wait(waitScope) == "hi");
+  writeTask.wait(waitScope);
+
+  // The server never reads the request, so the header write is still blocked here.
+  response.body = nullptr;
+  request.body = nullptr;
+  waitScope.poll();
+}
+
 #if KJ_HTTP_TEST_USE_OS_PIPE
 // TODO(someday): Implement mock kj::Network for userspace version of this test?
 KJ_TEST("HttpClient multi host") {
