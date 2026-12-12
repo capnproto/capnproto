@@ -2989,6 +2989,26 @@ Promise<void> yield() {
   return _::PromiseNode::to<Promise<void>>(_::OwnPromiseNode(&NODE));
 }
 
+Promise<void> yieldDepthFirst() {
+  class YieldDepthFirstPromiseNode final: public _::PromiseNode {
+  public:
+    void destroy() override {}
+
+    void onReady(_::Event* event) noexcept override {
+      if (event) event->armDepthFirst();
+    }
+    void get(_::ExceptionOrValue& output) noexcept override {
+      output.as<_::Void>() = _::Void();
+    }
+    void tracePromise(_::TraceBuilder& builder, bool stopAtNextEvent) override {
+      builder.add(reinterpret_cast<void*>(&kj::yieldDepthFirst));
+    }
+  };
+
+  static YieldDepthFirstPromiseNode NODE;
+  return _::PromiseNode::to<Promise<void>>(_::OwnPromiseNode(&NODE));
+}
+
 Promise<void> yieldUntilQueueEmpty() {
   class YieldUntilQueueEmptyPromiseNode final: public _::PromiseNode {
   public:

@@ -515,6 +515,57 @@ TEST(Async, Ordering) {
   EXPECT_EQ(11, counter);
 }
 
+TEST(Async, YieldDepthFirst) {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  struct ErrorHandlerImpl final: public kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& exception) override {
+      KJ_FAIL_EXPECT(exception);
+    }
+  };
+
+  ErrorHandlerImpl errorHandler;
+  TaskSet tasks(errorHandler);
+
+  int counter = 0;
+
+  tasks.add(evalLater([&]() {
+    EXPECT_EQ(0, counter++);
+
+    // A depth-first event armed earlier in the same turn (and its own depth-first continuation)
+    // runs before yieldDepthFirst().
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    tasks.add(paf.promise.then([&]() {
+      EXPECT_EQ(1, counter++);
+      auto innerPaf = kj::newPromiseAndFulfiller<void>();
+      tasks.add(innerPaf.promise.then([&]() {
+        EXPECT_EQ(2, counter++);
+      }));
+      innerPaf.fulfiller->fulfill();
+    }));
+    paf.fulfiller->fulfill();
+
+    // yieldDepthFirst() runs behind earlier depth-first events, but ahead of both already-queued
+    // events and newly-queued breadth-first events.
+    tasks.add(yieldDepthFirst().then([&]() {
+      EXPECT_EQ(3, counter++);
+    }));
+
+    tasks.add(yield().then([&]() {
+      EXPECT_EQ(5, counter++);
+    }));
+  }));
+
+  tasks.add(evalLater([&]() {
+    EXPECT_EQ(4, counter++);
+  }));
+
+  tasks.onEmpty().wait(waitScope);
+
+  EXPECT_EQ(6, counter);
+}
+
 TEST(Async, Fork) {
   EventLoop loop;
   WaitScope waitScope(loop);
