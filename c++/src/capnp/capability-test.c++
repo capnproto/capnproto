@@ -1431,6 +1431,117 @@ KJ_TEST("promise client doesn't forward a queued call whose promise was dropped"
   KJ_EXPECT(keptCall.wait(waitScope).getN() == 0);
 }
 
+KJ_TEST("promise client resolves a queued call's pipelined cap before forwarding the next call") {
+  // When a queued call produces a pipelined capability that is passed to a later queued call on
+  // the same promise client, the pipelined capability must already be resolved by the time the
+  // later call is forwarded.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  int callCount = 0;
+  auto leafClient = ClientHook::from(
+      test::TestInterface::Client(kj::heap<TestInterfaceImpl>(callCount)));
+
+  class ImmediatePipeline final: public PipelineHook {
+  public:
+    ImmediatePipeline(kj::Rc<ClientHook> cap): cap(kj::mv(cap)) {}
+    kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp>) override {
+      return cap.addRef();
+    }
+  private:
+    kj::Rc<ClientHook> cap;
+  };
+
+  class RecordingTarget final: public ClientHook {
+  public:
+    RecordingTarget(kj::Rc<ClientHook> leaf): leaf(kj::mv(leaf)) {}
+
+    Request<AnyPointer, AnyPointer> newCall(
+        uint64_t, uint16_t, kj::Maybe<MessageSize>, CallHints) override {
+      KJ_UNIMPLEMENTED();
+    }
+
+    VoidPromiseAndPipeline call(
+        uint64_t, uint16_t methodId, kj::Rc<CallContextHook> context, CallHints hints) override {
+      if (methodId == 5) {  // TestMoreStuff::getHeld
+        ++getHeldCount;
+        return {
+          hints.onlyPromisePipeline ? kj::Promise<void>(kj::NEVER_DONE) : kj::READY_NOW,
+          kj::rc<ImmediatePipeline>(leaf.addRef())
+        };
+      } else {  // TestMoreStuff::callFoo
+        auto cap = context->getParams().getAs<test::TestMoreStuff::CallFooParams>().getCap();
+        auto hook = ClientHook::from(kj::mv(cap));
+        while (true) {
+          KJ_IF_SOME(next, hook->getResolved()) {
+            hook = next.addRef();
+          } else {
+            break;
+          }
+        }
+        sawResolvedLeaf = (hook.get() == leaf.get());
+        context->getResults(MessageSize { 4, 0 })
+            .initAs<test::TestMoreStuff::CallFooResults>().setS("ok");
+        return { kj::READY_NOW, kj::none };
+      }
+    }
+
+    kj::Maybe<ClientHook&> getResolved() override { return kj::none; }
+    kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override { return kj::none; }
+    kj::Maybe<int> getFd() override { return kj::none; }
+
+    kj::Rc<ClientHook> leaf;
+    uint getHeldCount = 0;
+    bool sawResolvedLeaf = false;
+  };
+
+  // Chained QueuedClients with sendForPipeline(): the pipelined cap must be resolved before the
+  // next queued call is forwarded.
+  {
+    auto target = kj::rc<RecordingTarget>(leafClient.addRef());
+    auto outerPaf = kj::newPromiseAndFulfiller<test::TestMoreStuff::Client>();
+    auto innerPaf = kj::newPromiseAndFulfiller<test::TestMoreStuff::Client>();
+    test::TestMoreStuff::Client outer = kj::mv(outerPaf.promise);
+    test::TestMoreStuff::Client inner = kj::mv(innerPaf.promise);
+
+    auto pipelinedCap = outer.getHeldRequest().sendForPipeline().getCap();
+    auto callReq = outer.callFooRequest();
+    callReq.setCap(kj::mv(pipelinedCap));
+    auto callPromise = callReq.send();
+
+    outerPaf.fulfiller->fulfill(kj::mv(inner));
+    innerPaf.fulfiller->fulfill(test::TestMoreStuff::Client(target.addRef()));
+
+    KJ_EXPECT(callPromise.wait(waitScope).getS() == "ok");
+    KJ_EXPECT(target->getHeldCount == 1);
+    KJ_EXPECT(target->sawResolvedLeaf);
+  }
+
+  // Rejecting a promise client with multiple queued pipelined calls still drains the queue and
+  // propagates the rejection to whenMoreResolved() before and after settlement.
+  {
+    auto paf = kj::newPromiseAndFulfiller<test::TestMoreStuff::Client>();
+    test::TestMoreStuff::Client client = kj::mv(paf.promise);
+    auto hook = ClientHook::from(kj::cp(client));
+
+    auto before = KJ_ASSERT_NONNULL(hook->whenMoreResolved());
+    auto call1 = client.getHeldRequest().send();
+    auto pipelinedCap = call1.getCap();
+    auto call2 = client.getHeldRequest().send();
+
+    paf.fulfiller->reject(KJ_EXCEPTION(FAILED, "queued client rejected"));
+
+    KJ_EXPECT_THROW_MESSAGE("queued client rejected", before.wait(waitScope));
+    KJ_EXPECT_THROW_MESSAGE(
+        "queued client rejected", KJ_ASSERT_NONNULL(hook->whenMoreResolved()).wait(waitScope));
+    KJ_EXPECT_THROW_MESSAGE("queued client rejected", call1.wait(waitScope));
+    KJ_EXPECT_THROW_MESSAGE("queued client rejected", call2.wait(waitScope));
+    KJ_EXPECT_THROW_MESSAGE("queued client rejected",
+        pipelinedCap.fooRequest().send().wait(waitScope));
+  }
+}
+
 class ForwardingCallOrder final: public test::TestCallOrder::Server {
   // Forwards calls to `target`, and lets callers call `target` directly once `whenShortened`
   // resolves.

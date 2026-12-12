@@ -470,6 +470,13 @@ Promise<void> yield();
 // temporarily to serialize actions or schedule other actions for a later time using promise
 // continuations.
 
+Promise<void> yieldDepthFirst();
+// Like `yield()`, but arms its continuation depth-first (at the front of the event queue, after
+// any depth-first events already armed during the current turn, and ahead of breadth-first events
+// such as `evalLater()`). Because depth-first scheduling can starve the event loop, use `yield()`
+// unless you specifically need to run after immediate depth-first continuations and before
+// breadth-first events.
+
 Promise<void> yieldUntilQueueEmpty();
 // Like `evalLast()`, but without a function to be evaluated. Useful for yielding control until the
 // event queue is otherwise completely empty and the thread is about to check for new I/O events
