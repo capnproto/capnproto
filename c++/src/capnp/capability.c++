@@ -400,13 +400,12 @@ class QueuedClient final: public ClientHook {
 
 public:
   QueuedClient(kj::Promise<kj::Rc<ClientHook>>&& promiseParam)
-      : promise(promiseParam.then([this](kj::Rc<ClientHook>&& inner) {
-          resolve(kj::mv(inner));
-          return KJ_ASSERT_NONNULL(redirect).addRef();
-        }, [this](kj::Exception&& exception) -> kj::Rc<ClientHook> {
-          resolve(newBrokenCap(exception.clone()));
-          kj::throwFatalException(kj::mv(exception));
-        }).fork()) {}
+      : promise(promiseParam.fork()),
+        resolveOp(promise.addBranch().then([this](kj::Rc<ClientHook>&& inner) {
+          return resolve(kj::mv(inner));
+        }, [this](kj::Exception&& exception) {
+          return resolve(newBrokenCap(kj::mv(exception)));
+        }).eagerlyEvaluate(nullptr)) {}
 
   Request<AnyPointer, AnyPointer> newCall(
       uint64_t interfaceId, uint16_t methodId, kj::Maybe<MessageSize> sizeHint,
@@ -425,7 +424,7 @@ public:
   VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
                               kj::Rc<CallContextHook> context, CallHints hints) override {
     KJ_IF_SOME(r, redirect) {
-      // `redirect` is set in the same turn as every queued call is forwarded, so no earlier call
+      // `redirect` is set only after every queued call has been forwarded, so no earlier call
       // can still be waiting. Forwarding right away keeps this call in order with calls that
       // callers make directly on getResolved().
       return r->call(interfaceId, methodId, kj::mv(context), hints);
@@ -528,6 +527,8 @@ private:
       });
     }
 
+    bool hasPipeline() const { return !hints.noPromisePipelining; }
+
     kj::ListLink<QueuedCall> link;
 
   private:
@@ -543,17 +544,28 @@ private:
     CallHints hints;
   };
 
-  void resolve(kj::Rc<ClientHook> inner) {
-    // Forward every queued call, in order, and only then make the resolution visible, all in one
-    // turn. A call made while this runs (from code that one of the forwarded calls runs
-    // synchronously) joins the end of the queue and is forwarded here too. So once `redirect` is
-    // set, no call made through this client can still be waiting.
+  kj::Promise<void> resolve(kj::Rc<ClientHook> inner) {
+    // Forward queued calls in order, pausing depth-first after any call with a pipeline when more
+    // calls follow so its pipelined capabilities resolve before the next call is forwarded.
+    // Because `resolveOp` is the first branch of `promise`, all of its depth-first continuations
+    // finish and set `redirect` before any `whenMoreResolved()` branch runs, and before any queued
+    // call can return via `evalLater()`.
     while (!queue.empty()) {
       auto& call = queue.front();
       queue.remove(call);
+      if (call.hasPipeline() && !queue.empty()) {
+        auto paf = kj::newPromiseAndFulfiller<void>();
+        auto ready = paf.promise.eagerlyEvaluate(nullptr);
+        call.forward(*inner);
+        paf.fulfiller->fulfill();
+        return ready.then([this, inner = kj::mv(inner)]() mutable {
+          return resolve(kj::mv(inner));
+        });
+      }
       call.forward(*inner);
     }
     redirect = kj::mv(inner);
+    return kj::READY_NOW;
   }
 
   kj::Maybe<kj::Rc<ClientHook>> redirect;
@@ -565,15 +577,11 @@ private:
   // reference to this client, so the queue is empty whenever the client is destroyed.
 
   ClientHookPromiseFork promise;
-  // Resolves to the ClientHook we forward to, after calling resolve(). A fork is evaluated eagerly,
-  // so resolve() runs as soon as the original promise resolves, and the fork runs it before it
-  // releases any branch.
-  //
-  // whenMoreResolved() returns branches of this fork. They resolve *after* queued calls have been
-  // initiated (so that any calls made in the whenMoreResolved() handler are correctly delivered
-  // after calls made earlier), but *before* any queued calls return (because it might confuse the
-  // application if a queued call returns before the capability on which it was made resolves).
-  // Luckily, we know that queued calls will involve, at the very least, an eventLoop.evalLater.
+  // Resolves to the ClientHook we forward to. `resolveOp` is always its first branch, so every
+  // `whenMoreResolved()` branch runs after `resolveOp` drains `queue` and sets `redirect`, and
+  // before any queued call returns (which involves at least an `evalLater()`).
+
+  kj::Promise<void> resolveOp;
 };
 
 kj::Rc<ClientHook> QueuedPipeline::getPipelinedCap(kj::Array<PipelineOp>&& ops) {

@@ -1633,6 +1633,68 @@ KJ_TEST("RequireEmbargoWrapper shouldn't block CapabilityServerSet unwrap (RECEI
   KJ_EXPECT(&roundTripObj == ptr);
 }
 
+KJ_TEST("QueuedClient forwards sendForPipeline() result as receiverAnswer over loopback RPC") {
+  // When two calls are queued on a local promise client and the second passes a capability
+  // pipelined from the first's sendForPipeline() result, resolving the promise client must resolve
+  // the pipelined capability before forwarding the second call. Otherwise the second call exports
+  // it as a senderPromise instead of receiverAnswer; if the peer reflects the call back to us
+  // before seeing our Resolve, receiveCap() returns a RequireEmbargoWrapper around the bare
+  // PipelineClient (which never resolves for sendForPipeline()), so CapabilityServerSet fails to
+  // unwrap it.
+
+  TestContext context;
+
+  class LocalTarget final: public test::TestMoreStuff::Server {
+  public:
+    kj::Promise<void> getHeld(GetHeldContext context) override {
+      auto own = kj::heap<TestInterfaceImpl>(callCount);
+      lastPtr = own.get();
+      context.getResults().setCap(capSet.add(kj::mv(own)));
+      return kj::READY_NOW;
+    }
+
+    kj::Promise<void> callFoo(CallFooContext context) override {
+      auto cap = context.getParams().getCap();
+      return capSet.getLocalServer(cap)
+          .then([this, context, cap = kj::mv(cap)](
+              kj::Maybe<test::TestInterface::Server&> server) mutable {
+        KJ_IF_SOME(s, server) {
+          KJ_EXPECT(&s == lastPtr);
+          context.getResults().setS("unwrapped");
+        } else {
+          context.getResults().setS(kj::str("not local: ", cap.debugInfo()));
+        }
+      });
+    }
+
+    CapabilityServerSet<test::TestInterface> capSet;
+    TestInterfaceImpl* lastPtr = nullptr;
+    int callCount = 0;
+  };
+
+  auto bob = context.connect().getTestMoreStuffRequest().send().getCap();
+
+  // Send a local target to Bob to echo back, and use the pipelined result while Bob's Return is
+  // still in flight so calls go out to Bob and are reflected back to Alice.
+  auto echoReq = bob.echoRequest();
+  echoReq.setCap(kj::heap<LocalTarget>());
+  auto echoedTarget = echoReq.send().getCap().castAs<test::TestMoreStuff>();
+
+  // Queue getHeld().sendForPipeline() and callFoo(pipelinedCap) on a local promise client.
+  auto paf = kj::newPromiseAndFulfiller<test::TestMoreStuff::Client>();
+  test::TestMoreStuff::Client queued = kj::mv(paf.promise);
+
+  auto pipelinedCap = queued.getHeldRequest().sendForPipeline().getCap();
+  auto callReq = queued.callFooRequest();
+  callReq.setCap(kj::mv(pipelinedCap));
+  auto callPromise = callReq.send();
+
+  // Resolving `queued` forwards both calls to `echoedTarget`.
+  paf.fulfiller->fulfill(kj::mv(echoedTarget));
+
+  KJ_EXPECT(callPromise.wait(context.waitScope).getS() == "unwrapped");
+}
+
 KJ_TEST("RequireEmbargoWrapper has its intended effect (RECEIVER_HOSTED)") {
   // This test verifies that RequireEmbargoWrapper is used properly in the RECEIVER_HOSTED case of
   // receiveCap(). Commenting out the creation of the RequireEmbargoWrapper wrapper there should
