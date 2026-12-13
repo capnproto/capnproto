@@ -54,8 +54,9 @@ public:
   };
 
   enum OptimizationLevel {
-    // Clients at both levels call `HttpService.request()` and accept streamed or inline responses.
-    // A LEVEL_3 server may send an inline response if the request advertises support for it.
+    // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
+    // responses. A LEVEL_3 server may send an inline response or return one, if the request
+    // advertises support for it.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -72,13 +73,22 @@ public:
     // as `HttpResponse.inlineBody`, when the application has written all of it by the time the
     // event loop next goes idle. This saves the calls that otherwise stream the body.
     //
+    // When the request handler also finishes before the event loop goes idle, return the response
+    // as the result of request() rather than by calling startResponse(). This saves the call back
+    // to the client. It applies to a response whose body is sent inline and to one that has no
+    // body. If the handler is still running when the loop goes idle, the response is sent with
+    // startResponse(), so a handler that keeps working after responding does not hold its response
+    // back.
+    //
     // This level does not break compatibility with a peer that fills in its own requests: a
-    // server only sends such a response to a client whose request says that it reads one
-    // (`HttpRequest.maxResponseForm`), and answers every other client as at LEVEL_2. The clients
-    // that this class makes say so, and read such responses, at every level. The exception is an
-    // intermediary that copies the `HttpRequest` it received into a request of its own and
-    // implements `ClientRequestContext` itself: it passes the announcement on, so it has to read
-    // `inlineBody`, or clear the field, before a server behind it uses this level.
+    // server only uses a response form that the client's request says it reads
+    // (`HttpRequest.maxResponseForm`), answering a client that only reads inline bodies with
+    // startResponse(), and every other client as at LEVEL_2. The clients that this class makes say
+    // that they read a returned response, and do, at every level. The exception is an intermediary
+    // that copies the `HttpRequest` it received into a request of its own and implements
+    // `ClientRequestContext` itself: it passes the announcement on, so it has to read `inlineBody`
+    // and look for a response in the results of `request()`, or lower the field, before a server
+    // behind it uses this level.
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
@@ -112,6 +122,7 @@ public:
 
 private:
   class InlineResponseBody;
+  class ReturnedResponse;
 
   ByteStreamFactory& streamFactory;
   const kj::HttpHeaderTable& headerTable;

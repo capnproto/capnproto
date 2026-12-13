@@ -609,8 +609,8 @@ KJ_TEST("HTTP-over-Cap'n-Proto E2E, LEVEL_3 server and LEVEL_2 client") {
 }
 
 class TwoPartBodyService final: public kj::HttpService {
-  // Responds with a body of `declaredSize`, written as `first`, then (after `pause`, if any)
-  // `second`.
+  // Responds with a text/plain body of `declaredSize`, written as `first`, then (after `pause`,
+  // if any) `second`.
 
 public:
   TwoPartBodyService(const kj::HttpHeaderTable& headerTable, uint64_t declaredSize,
@@ -623,6 +623,7 @@ public:
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody, Response& response) override {
     kj::HttpHeaders responseHeaders(headerTable);
+    responseHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "text/plain");
     auto body = response.send(200, "OK", responseHeaders, declaredSize);
     co_await body->write(first.asBytes());
     KJ_IF_SOME(p, pause) {
@@ -711,7 +712,7 @@ private:
   ByteStreamFactory& streamFactory;
 };
 
-static constexpr uint8_t HIGHEST_RESPONSE_FORM = capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY;
+static constexpr uint8_t HIGHEST_RESPONSE_FORM = capnp::HttpRequest::RESPONSE_FORM_RETURNED;
 // What a client that reads every form of response announces in `HttpRequest.maxResponseForm`.
 
 struct InlineBodyTest {
@@ -728,6 +729,8 @@ struct InlineBodyTest {
   RecordingClientRequestContext* recorded = nullptr;
   capnp::HttpService::ClientRequestContext::Client context = nullptr;
   // Keeps `recorded` alive after the service has finished and dropped its reference.
+  kj::Maybe<capnp::Response<capnp::HttpService::RequestResults>> results;
+  // Set once `done` resolves.
   kj::Promise<void> done = nullptr;
 
   InlineBodyTest(HttpOverCapnpFactory::OptimizationLevel level, uint64_t declaredSize,
@@ -743,9 +746,21 @@ struct InlineBodyTest {
     start(kj::heap<TwoPartBodyService>(*headerTable, declaredSize, first, second, kj::mv(pause)));
   }
 
-  InlineBodyTest(HttpOverCapnpFactory::OptimizationLevel level, HandlerService::Handler handler)
-      : InlineBodyTest(level, HIGHEST_RESPONSE_FORM) {
-    start(kj::heap<HandlerService>(*headerTable, kj::mv(handler)));
+  InlineBodyTest(HttpOverCapnpFactory::OptimizationLevel level, HandlerService::Handler handler,
+                 capnp::HttpMethod method = capnp::HttpMethod::GET,
+                 uint8_t maxResponseForm = HIGHEST_RESPONSE_FORM)
+      : InlineBodyTest(level, maxResponseForm) {
+    start(kj::heap<HandlerService>(*headerTable, kj::mv(handler)), method);
+  }
+
+  kj::Maybe<capnp::HttpResponse::Reader> returnedResponse() {
+    // The response that came back as the result of request(), if `done` has resolved and one did.
+    KJ_IF_SOME(r, results) {
+      if (r.hasResponse()) {
+        return r.getResponse();
+      }
+    }
+    return kj::none;
   }
 
   kj::Promise<kj::String> readStreamedBody() {
@@ -761,7 +776,8 @@ private:
       : waitScope(eventLoop), factory(streamFactory, tableBuilder, level),
         headerTable(tableBuilder.build()), maxResponseForm(maxResponseForm) {}
 
-  void start(kj::Own<kj::HttpService> kjService) {
+  void start(kj::Own<kj::HttpService> kjService,
+             capnp::HttpMethod method = capnp::HttpMethod::GET) {
     auto service = factory.kjToCapnp(kj::mv(kjService));
     auto contextServer = kj::heap<RecordingClientRequestContext>(streamFactory);
     recorded = contextServer;
@@ -769,7 +785,7 @@ private:
 
     auto req = service.requestRequest();
     auto httpReq = req.initRequest();
-    httpReq.setMethod(capnp::HttpMethod::GET);
+    httpReq.setMethod(method);
     httpReq.setUrl("/");
     httpReq.getBodySize().setFixed(0);
     if (maxResponseForm != capnp::HttpRequest::RESPONSE_FORM_STREAMED) {
@@ -777,15 +793,22 @@ private:
       httpReq.setMaxResponseForm(maxResponseForm);
     }
     req.setContext(context);
-    done = req.send().ignoreResult().eagerlyEvaluate(nullptr);
+    done = req.send().then([this](capnp::Response<capnp::HttpService::RequestResults>&& r) {
+      results = kj::mv(r);
+    }).eagerlyEvaluate(nullptr);
   }
 };
 
 KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 sends a small body inside startResponse()") {
+  // With a client that announces inline bodies and no more, the response goes through
+  // startResponse() rather than the results of request().
+  constexpr uint8_t INLINE_ONLY = capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY;
+
   {
-    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", false);
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", false, INLINE_ONLY);
     test.done.wait(test.waitScope);
     test.waitScope.poll();
+    KJ_EXPECT(test.returnedResponse() == kj::none);
     KJ_ASSERT(test.recorded->started);
     KJ_EXPECT(test.recorded->declaredSize == 6);
     KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
@@ -793,18 +816,20 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 sends a small body inside startResponse()
 
   // Written in two pieces without waiting for anything in between.
   {
-    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foo", "bar", false);
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foo", "bar", false, INLINE_ONLY);
     test.done.wait(test.waitScope);
     test.waitScope.poll();
+    KJ_EXPECT(test.returnedResponse() == kj::none);
     KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
   }
 
   // The largest body that is sent inline.
   {
     auto limit = kj::str(kj::repeat('x', HttpOverCapnpFactory::MAX_INLINE_BODY_SIZE));
-    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, limit.size(), limit, "", false);
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, limit.size(), limit, "", false, INLINE_ONLY);
     test.done.wait(test.waitScope);
     test.waitScope.poll();
+    KJ_EXPECT(test.returnedResponse() == kj::none);
     KJ_EXPECT(test.recorded->declaredSize == limit.size());
     KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == limit);
   }
@@ -824,6 +849,7 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 streams a body that is not ready at once"
   test.resume->fulfill();
   test.done.wait(test.waitScope);
   KJ_EXPECT(body.wait(test.waitScope) == "foobar");
+  KJ_EXPECT(test.returnedResponse() == kj::none);
 }
 
 KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 reports a body that ends early") {
@@ -982,14 +1008,37 @@ KJ_TEST("HTTP-over-Cap'n-Proto streaming fallback preserves the end reply") {
 
 KJ_TEST("HTTP-over-Cap'n-Proto explicit close sends a buffered inline response") {
   for (auto suffix: { "bar"_kj, ""_kj }) {
-    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, [&](const kj::HttpHeaderTable& table,
-                                                          kj::HttpService::Response& response) {
+    auto expected = kj::str("foo", suffix);
+    auto handler = [suffix](const kj::HttpHeaderTable& table,
+                            kj::HttpService::Response& response) {
       return writeAndClose(table, response, kj::READY_NOW, suffix);
-    });
-    test.done.wait(test.waitScope);
-    test.waitScope.poll();
-    KJ_EXPECT(test.recorded->declaredSize == 6);
-    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == kj::str("foo", suffix));
+    };
+
+    {
+      InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, handler, capnp::HttpMethod::GET,
+          capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY);
+      test.done.wait(test.waitScope);
+      test.waitScope.poll();
+      KJ_EXPECT(test.returnedResponse() == kj::none);
+      KJ_EXPECT(test.recorded->declaredSize == 6);
+      KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == expected);
+    }
+
+    {
+      InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, handler);
+      test.done.wait(test.waitScope);
+      test.waitScope.poll();
+      if (expected.size() == 6) {
+        auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+        KJ_EXPECT(response.getBodySize().getFixed() == 6);
+        KJ_EXPECT(kj::str(response.getInlineBody().asChars()) == expected);
+        KJ_EXPECT(!test.recorded->started);
+      } else {
+        KJ_EXPECT(test.returnedResponse() == kj::none);
+        KJ_EXPECT(test.recorded->declaredSize == 6);
+        KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == expected);
+      }
+    }
   }
 }
 
@@ -1082,7 +1131,9 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 accepts an empty write after the body was
   InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, writeThenEmptyWrites);
   test.done.wait(test.waitScope);
   test.waitScope.poll();
-  KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+  auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+  KJ_EXPECT(kj::str(response.getInlineBody().asChars()) == "foobar");
+  KJ_EXPECT(!test.recorded->started);
 }
 
 KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 whenWriteDisconnected() asked before the body is sent") {
@@ -1108,7 +1159,9 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 whenWriteDisconnected() asked before the 
     });
     test.done.wait(test.waitScope);
     test.waitScope.poll();
-    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+    auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+    KJ_EXPECT(kj::str(response.getInlineBody().asChars()) == "foobar");
+    KJ_EXPECT(!test.recorded->started);
     KJ_EXPECT(!KJ_ASSERT_NONNULL(disconnected).poll(test.waitScope));
   }
 }
@@ -1190,25 +1243,41 @@ private:
 };
 
 KJ_TEST("HTTP-over-Cap'n-Proto request reports an inline response body write failure") {
-  kj::EventLoop eventLoop;
-  kj::WaitScope waitScope(eventLoop);
-  ByteStreamFactory clientStreams, serverStreams;
-  kj::HttpHeaderTable::Builder tableBuilder;
-  HttpOverCapnpFactory clientFactory(clientStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_2);
-  HttpOverCapnpFactory serverFactory(serverStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
-  auto headerTable = tableBuilder.build();
-  auto service = clientFactory.capnpToKj(serverFactory.kjToCapnp(
-      kj::heap<TwoPartBodyService>(*headerTable, 6, "foobar", "", kj::none)));
-  kj::HttpHeaders headers(*headerTable);
-  kj::NullStream requestBody;
-
   using WriteBehavior = RecordingResponse::WriteBehavior;
-  for (auto behavior: { WriteBehavior::REJECT, WriteBehavior::THROW }) {
-    RecordingResponse response;
-    response.writeBehavior = behavior;
-    auto done = service->request(kj::HttpMethod::GET, "/", headers, requestBody, response);
-    KJ_EXPECT_THROW_MESSAGE("response body write failed", done.wait(waitScope));
-    KJ_EXPECT(response.bodyDropped);
+  for (bool keepRunning: { false, true }) {
+    for (auto behavior: { WriteBehavior::REJECT, WriteBehavior::THROW }) {
+      KJ_CONTEXT(keepRunning, static_cast<int>(behavior));
+      kj::EventLoop eventLoop;
+      kj::WaitScope waitScope(eventLoop);
+      ByteStreamFactory clientStreams, serverStreams;
+      kj::HttpHeaderTable::Builder tableBuilder;
+      HttpOverCapnpFactory clientFactory(clientStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_2);
+      HttpOverCapnpFactory serverFactory(serverStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_3);
+      auto headerTable = tableBuilder.build();
+
+      kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> resume;
+      kj::Maybe<kj::Promise<void>> pause;
+      if (keepRunning) {
+        auto paf = kj::newPromiseAndFulfiller<void>();
+        pause = kj::mv(paf.promise);
+        resume = kj::mv(paf.fulfiller);
+      }
+      auto service = clientFactory.capnpToKj(serverFactory.kjToCapnp(
+          kj::heap<TwoPartBodyService>(*headerTable, 6, "foobar", "", kj::mv(pause))));
+      kj::HttpHeaders headers(*headerTable);
+      kj::NullStream requestBody;
+
+      RecordingResponse response;
+      response.writeBehavior = behavior;
+      auto done = service->request(kj::HttpMethod::GET, "/", headers, requestBody, response);
+      KJ_IF_SOME(r, resume) {
+        // Let the idle task send the response via startResponse() before the handler finishes.
+        KJ_EXPECT(!done.poll(waitScope));
+        r->fulfill();
+      }
+      KJ_EXPECT_THROW_MESSAGE("response body write failed", done.wait(waitScope));
+      KJ_EXPECT(response.bodyDropped);
+    }
   }
 }
 
@@ -1270,20 +1339,6 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 logs nothing if the write of buffered byt
   test.waitScope.poll();
 }
 
-KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 streams the body to a client that does not announce more") {
-  // A client that does not set `maxResponseForm` gets the head in startResponse() and the body
-  // through the stream that it returns, however small the body is.
-  InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", false,
-      capnp::HttpRequest::RESPONSE_FORM_STREAMED);
-  test.waitScope.poll();
-  KJ_ASSERT(test.recorded->started);
-  KJ_EXPECT(test.recorded->declaredSize == 6);
-  KJ_EXPECT(test.recorded->inlineBody == kj::none);
-  auto body = test.readStreamedBody();
-  test.done.wait(test.waitScope);
-  KJ_EXPECT(body.wait(test.waitScope) == "foobar");
-}
-
 class AnnouncementRecordingServer final: public capnp::HttpService::Server {
   // Records the `maxResponseForm` of the request it gets, and answers 204.
 
@@ -1324,6 +1379,383 @@ KJ_TEST("HTTP-over-Cap'n-Proto client announces the response forms it reads at e
     KJ_EXPECT(response.statusCode == 204);
     KJ_EXPECT(KJ_ASSERT_NONNULL(announced) == HIGHEST_RESPONSE_FORM);
   }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 returns a small response as the result of request()") {
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", false);
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+    KJ_EXPECT(response.getStatusCode() == 200);
+    KJ_EXPECT(response.getStatusText() == "OK");
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.factory.capnpToKj(response.getHeaders())
+        .get(kj::HttpHeaderId::CONTENT_TYPE)) == "text/plain");
+    KJ_EXPECT(response.getBodySize().getFixed() == 6);
+    KJ_EXPECT(kj::str(response.getInlineBody().asChars()) == "foobar");
+    KJ_EXPECT(!test.recorded->started);
+  }
+
+  // Written in two pieces without waiting for anything in between.
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foo", "bar", false);
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+    KJ_EXPECT(kj::str(response.getInlineBody().asChars()) == "foobar");
+    KJ_EXPECT(!test.recorded->started);
+  }
+
+  // The largest body that is returned.
+  {
+    auto limit = kj::str(kj::repeat('x', HttpOverCapnpFactory::MAX_INLINE_BODY_SIZE));
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, limit.size(), limit, "", false);
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+    KJ_EXPECT(response.getBodySize().getFixed() == limit.size());
+    KJ_EXPECT(kj::str(response.getInlineBody().asChars()) == limit);
+    KJ_EXPECT(!test.recorded->started);
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 returns a response without a body") {
+  struct BodilessResponse {
+    capnp::HttpMethod method;
+    uint statusCode;
+    kj::StringPtr statusText;
+    kj::Maybe<uint64_t> declaredSize;
+  };
+  const BodilessResponse bodilessResponses[] = {
+    { capnp::HttpMethod::GET, 204, "No Content"_kj, kj::none },
+    { capnp::HttpMethod::GET, 304, "Not Modified"_kj, kj::none },
+    { capnp::HttpMethod::GET, 200, "OK"_kj, uint64_t(0) },
+    { capnp::HttpMethod::HEAD, 200, "OK"_kj, uint64_t(6) },
+  };
+
+  for (auto& bodiless: bodilessResponses) {
+    KJ_CONTEXT(bodiless.statusCode, bodiless.method);
+    auto handler = [&bodiless](const kj::HttpHeaderTable& table,
+                               kj::HttpService::Response& response) -> kj::Promise<void> {
+      response.send(bodiless.statusCode, bodiless.statusText, kj::HttpHeaders(table),
+          bodiless.declaredSize);
+      return kj::READY_NOW;
+    };
+
+    {
+      InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, handler, bodiless.method);
+      test.done.wait(test.waitScope);
+      test.waitScope.poll();
+      auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+      KJ_EXPECT(response.getStatusCode() == bodiless.statusCode);
+      KJ_EXPECT(response.getStatusText() == bodiless.statusText);
+      KJ_EXPECT(response.getBodySize().getFixed() == 0);
+      KJ_EXPECT(!response.hasInlineBody());
+      KJ_EXPECT(!test.recorded->started);
+    }
+
+    // Below LEVEL_3 it is sent with startResponse().
+    {
+      InlineBodyTest test(HttpOverCapnpFactory::LEVEL_2, handler, bodiless.method);
+      test.done.wait(test.waitScope);
+      test.waitScope.poll();
+      KJ_EXPECT(test.returnedResponse() == kj::none);
+      KJ_ASSERT(test.recorded->started);
+      KJ_EXPECT(test.recorded->declaredSize == 0);
+      KJ_EXPECT(test.recorded->inlineBody == kj::none);
+    }
+  }
+
+  // A handler that keeps running does not hold such a response back either.
+  {
+    auto finish = kj::newPromiseAndFulfiller<void>();
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3,
+        [&finish](const kj::HttpHeaderTable& table, kj::HttpService::Response& response)
+            -> kj::Promise<void> {
+      response.send(204, "No Content", kj::HttpHeaders(table));
+      return kj::mv(finish.promise);
+    });
+    KJ_EXPECT(!test.done.poll(test.waitScope));
+    KJ_ASSERT(test.recorded->started);
+
+    finish.fulfiller->fulfill();
+    test.done.wait(test.waitScope);
+    KJ_EXPECT(test.returnedResponse() == kj::none);
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 calls startResponse() if the handler fails or is canceled") {
+  // In each case the response is complete and waiting for the handler when the handler ends
+  // without a result to put it in. RecordingClientRequestContext fails a second startResponse().
+
+  // The handler throws.
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3,
+        [](const kj::HttpHeaderTable& table, kj::HttpService::Response& response) {
+      return writeThenThrow(table, response, "foobar"_kj);
+    });
+    KJ_EXPECT_THROW_MESSAGE("test exception", test.done.wait(test.waitScope));
+    test.waitScope.poll();
+    KJ_ASSERT(test.recorded->started);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+  }
+
+  // The handler throws after a response without a body.
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3,
+        [](const kj::HttpHeaderTable& table, kj::HttpService::Response& response)
+            -> kj::Promise<void> {
+      response.send(204, "No Content", kj::HttpHeaders(table));
+      KJ_FAIL_REQUIRE("test exception");
+    });
+    KJ_EXPECT_THROW_MESSAGE("test exception", test.done.wait(test.waitScope));
+    test.waitScope.poll();
+    KJ_ASSERT(test.recorded->started);
+    KJ_EXPECT(test.recorded->inlineBody == kj::none);
+  }
+
+  // The call is canceled before the event loop goes idle.
+  {
+    auto reached = kj::newPromiseAndFulfiller<void>();
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3,
+        [&reached](const kj::HttpHeaderTable& table, kj::HttpService::Response& response) {
+      return writeThenHang(table, response, "foobar"_kj, *reached.fulfiller);
+    });
+    auto cancel = reached.promise.then([&test]() { test.done = nullptr; });
+    cancel.wait(test.waitScope);
+    test.waitScope.poll();
+    KJ_ASSERT(test.recorded->started);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 calls startResponse() if the handler keeps running") {
+  // The service writes the whole body, then waits before it returns.
+  InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", true);
+
+  // The event loop goes idle with the handler still running, so the response is not held for it.
+  KJ_EXPECT(!test.done.poll(test.waitScope));
+  KJ_ASSERT(test.recorded->started);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+
+  test.resume->fulfill();
+  test.done.wait(test.waitScope);
+  KJ_EXPECT(test.returnedResponse() == kj::none);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 sends a client no form of response it did not announce") {
+  auto noContent = [](const kj::HttpHeaderTable& table, kj::HttpService::Response& response)
+      -> kj::Promise<void> {
+    response.send(204, "No Content", kj::HttpHeaders(table));
+    return kj::READY_NOW;
+  };
+
+  // A client that does not set `maxResponseForm` gets the head in startResponse() and the body
+  // through the stream that it returns.
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", false,
+        capnp::HttpRequest::RESPONSE_FORM_STREAMED);
+    test.waitScope.poll();
+    KJ_ASSERT(test.recorded->started);
+    KJ_EXPECT(test.recorded->declaredSize == 6);
+    KJ_EXPECT(test.recorded->inlineBody == kj::none);
+    auto body = test.readStreamedBody();
+    test.done.wait(test.waitScope);
+    KJ_EXPECT(body.wait(test.waitScope) == "foobar");
+    KJ_EXPECT(test.returnedResponse() == kj::none);
+  }
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, noContent, capnp::HttpMethod::GET,
+        capnp::HttpRequest::RESPONSE_FORM_STREAMED);
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    KJ_EXPECT(test.returnedResponse() == kj::none);
+    KJ_ASSERT(test.recorded->started);
+    KJ_EXPECT(test.recorded->declaredSize == 0);
+  }
+
+  // A client that announces inline bodies and no more gets the body inside startResponse(), and
+  // no response in the results.
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", false,
+        capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY);
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    KJ_EXPECT(test.returnedResponse() == kj::none);
+    KJ_ASSERT(test.recorded->started);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+  }
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, noContent, capnp::HttpMethod::GET,
+        capnp::HttpRequest::RESPONSE_FORM_INLINE_BODY);
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    KJ_EXPECT(test.returnedResponse() == kj::none);
+    KJ_ASSERT(test.recorded->started);
+    KJ_EXPECT(test.recorded->declaredSize == 0);
+  }
+
+  // A client that announces a form this server does not know yet gets the highest form that the
+  // server does know.
+  {
+    InlineBodyTest test(HttpOverCapnpFactory::LEVEL_3, 6, "foobar", "", false, 255);
+    test.done.wait(test.waitScope);
+    test.waitScope.poll();
+    auto response = KJ_ASSERT_NONNULL(test.returnedResponse());
+    KJ_EXPECT(kj::str(response.getInlineBody().asChars()) == "foobar");
+    KJ_EXPECT(!test.recorded->started);
+  }
+}
+
+class ReturningServer final: public capnp::HttpService::Server {
+  // Answers request() with a response in the results, which `fill` fills in. Before that, it
+  // reads `readFirst` bytes of the request body, and leaves the rest unread. If
+  // `alsoStartResponse`, it sends the same response with startResponse() as well, which a server
+  // must not do.
+
+public:
+  typedef kj::Function<void(capnp::HttpResponse::Builder)> Fill;
+
+  ReturningServer(ByteStreamFactory& streamFactory, Fill fill, size_t readFirst = 0,
+                  bool alsoStartResponse = false)
+      : streamFactory(streamFactory), fill(kj::mv(fill)), readFirst(readFirst),
+        alsoStartResponse(alsoStartResponse) {}
+
+  kj::Promise<void> request(RequestContext context) override {
+    auto pipe = kj::newOneWayPipe();
+    auto requestBody = streamFactory.kjToCapnp(kj::mv(pipe.out));
+    PipelineBuilder<RequestResults> pipeline;
+    pipeline.setRequestBody(kj::cp(requestBody));
+    context.setPipeline(pipeline.build());
+    auto results = context.getResults();
+    results.setRequestBody(kj::mv(requestBody));
+
+    auto buffer = kj::heapArray<byte>(readFirst);
+    co_await pipe.in->read(buffer);
+
+    if (alsoStartResponse) {
+      auto req = context.getParams().getContext().startResponseRequest();
+      fill(req.initResponse());
+      co_await req.send();
+    }
+    fill(results.initResponse());
+  }
+
+private:
+  ByteStreamFactory& streamFactory;
+  Fill fill;
+  size_t readFirst;
+  bool alsoStartResponse;
+};
+
+struct ReturnedResponseClientTest {
+  // A LEVEL_2 client, as a kj::HttpClient, in front of a ReturningServer.
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope;
+  ByteStreamFactory streamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory factory;
+  kj::Own<kj::HttpHeaderTable> headerTable;
+  kj::Own<kj::HttpService> service;
+  kj::Own<kj::HttpClient> client;
+
+  explicit ReturnedResponseClientTest(ReturningServer::Fill fill, size_t readFirst = 0,
+                                      bool alsoStartResponse = false)
+      : waitScope(eventLoop), factory(streamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_2),
+        headerTable(tableBuilder.build()),
+        service(factory.capnpToKj(kj::heap<ReturningServer>(
+            streamFactory, kj::mv(fill), readFirst, alsoStartResponse))),
+        client(kj::newHttpClient(*service)) {}
+};
+
+void fillSmallResponse(capnp::HttpResponse::Builder response) {
+  response.setStatusCode(203);
+  response.setStatusText("Non-Authoritative Information");
+  auto header = response.initHeaders(1)[0].initCommon();
+  header.setName(capnp::CommonHeaderName::CONTENT_TYPE);
+  header.setValue("text/plain");
+  response.getBodySize().setFixed(6);
+  response.setInlineBody("foobar"_kjb);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client accepts a response in the results of request()") {
+  // The client's own level does not matter, and neither does how the server came to return one.
+
+  {
+    ReturnedResponseClientTest test(fillSmallResponse);
+    auto response = test.client->request(
+        kj::HttpMethod::GET, "/", kj::HttpHeaders(*test.headerTable)).response.wait(test.waitScope);
+    KJ_EXPECT(response.statusCode == 203);
+    KJ_EXPECT(response.statusText == "Non-Authoritative Information");
+    KJ_EXPECT(KJ_ASSERT_NONNULL(response.headers->get(kj::HttpHeaderId::CONTENT_TYPE))
+        == "text/plain");
+    KJ_EXPECT(KJ_ASSERT_NONNULL(response.body->tryGetLength()) == 6);
+    KJ_EXPECT(response.body->readAllText().wait(test.waitScope) == "foobar");
+  }
+
+  // The response arrives while the request body is still being sent: the client has sent half
+  // of it when the server answers.
+  {
+    ReturnedResponseClientTest test(fillSmallResponse, 3);
+    auto request = test.client->request(
+        kj::HttpMethod::POST, "/", kj::HttpHeaders(*test.headerTable), uint64_t(6));
+    auto write = request.body->write("foo"_kjb);
+    auto response = request.response.wait(test.waitScope);
+    KJ_EXPECT(response.statusCode == 203);
+    KJ_EXPECT(response.body->readAllText().wait(test.waitScope) == "foobar");
+  }
+
+  // A null `inlineBody` is an empty body, here one of unknown length.
+  {
+    ReturnedResponseClientTest test([](capnp::HttpResponse::Builder response) {
+      response.setStatusCode(200);
+      response.setStatusText("OK");
+    });
+    auto response = test.client->request(
+        kj::HttpMethod::GET, "/", kj::HttpHeaders(*test.headerTable)).response.wait(test.waitScope);
+    KJ_EXPECT(response.statusCode == 200);
+    KJ_EXPECT(response.body->tryGetLength() == kj::none);
+    KJ_EXPECT(response.body->readAllText().wait(test.waitScope) == "");
+  }
+
+  // A response without a body, as LEVEL_3 returns it.
+  {
+    ReturnedResponseClientTest test([](capnp::HttpResponse::Builder response) {
+      response.setStatusCode(204);
+      response.setStatusText("No Content");
+      response.getBodySize().setFixed(0);
+    });
+    auto response = test.client->request(
+        kj::HttpMethod::GET, "/", kj::HttpHeaders(*test.headerTable)).response.wait(test.waitScope);
+    KJ_EXPECT(response.statusCode == 204);
+    KJ_EXPECT(response.body->readAllText().wait(test.waitScope) == "");
+  }
+
+  // A body shorter than the declared size ended early, also when all of it is missing.
+  for (bool partly: { true, false }) {
+    KJ_CONTEXT(partly);
+    ReturnedResponseClientTest test([partly](capnp::HttpResponse::Builder response) {
+      response.setStatusCode(200);
+      response.setStatusText("OK");
+      response.getBodySize().setFixed(6);
+      if (partly) response.setInlineBody("foo"_kjb);
+    });
+    auto response = test.client->request(
+        kj::HttpMethod::GET, "/", kj::HttpHeaders(*test.headerTable)).response.wait(test.waitScope);
+    KJ_EXPECT(response.statusCode == 200);
+    KJ_EXPECT_THROW_MESSAGE("ended prematurely",
+        response.body->readAllText().wait(test.waitScope));
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client rejects a response both sent and returned") {
+  ReturnedResponseClientTest test(fillSmallResponse, 0, true);
+  auto response = test.client->request(
+      kj::HttpMethod::GET, "/", kj::HttpHeaders(*test.headerTable)).response.wait(test.waitScope);
+  KJ_EXPECT(response.statusCode == 203);
+  KJ_EXPECT_THROW_MESSAGE("already called startResponse() or startWebSocket()",
+      response.body->readAllText().wait(test.waitScope));
 }
 
 KJ_TEST("HTTP-over-Cap'n-Proto does not send inline bodies below LEVEL_3 or above the size limit") {
