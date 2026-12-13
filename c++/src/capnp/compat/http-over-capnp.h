@@ -54,9 +54,11 @@ public:
   };
 
   enum OptimizationLevel {
-    // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
-    // responses. A LEVEL_3 server may send an inline response or return one, if the request
-    // advertises support for it.
+    // Clients at every level call `HttpService.request()`, accept streamed, inline and returned
+    // responses, and implement `ClientRequestContext.startRawWebSocket()`. A LEVEL_3 server may
+    // send an inline response or return one, and a LEVEL_4 server may also use
+    // `startRawWebSocket()`, if the request advertises support for it. So LEVEL_3 and LEVEL_4 work
+    // with any peer.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -68,7 +70,7 @@ public:
     // Use request(). This is more efficient than startRequest() but won't work with old peers that
     // only implement startRequest().
 
-    LEVEL_3
+    LEVEL_3,
     // When serving a request, send a response body of known, small size inside startResponse(),
     // as `HttpResponse.inlineBody`, when the application has written all of it by the time the
     // event loop next goes idle. This saves the calls that otherwise stream the body.
@@ -89,6 +91,20 @@ public:
     // `ClientRequestContext` itself: it passes the announcement on, so it has to read `inlineBody`
     // and look for a response in the results of `request()`, or lower the field, before a server
     // behind it uses this level.
+
+    LEVEL_4
+    // As LEVEL_3, and use `ClientRequestContext.startRawWebSocket()` for WebSocket upgrades,
+    // carrying raw RFC 6455 frames over a pair of ByteStreams instead of per-message WebSocket
+    // RPCs. This enables zero-parse pass-through pumping, arbitrary message sizes, and extension
+    // pass-through.
+    //
+    // Like LEVEL_3, this level does not break compatibility with a peer that fills in its own
+    // requests: a server only calls `startRawWebSocket()` if the request sets
+    // `HttpRequest.supportsRawWebSocket`, falling back to `startWebSocket()` otherwise. The
+    // clients that this class makes set `supportsRawWebSocket` and implement `startRawWebSocket()`
+    // at every level. The exception is the same as at LEVEL_3: an intermediary that copies the
+    // `HttpRequest` it received and implements `ClientRequestContext` itself has to implement
+    // `startRawWebSocket()`, or clear the field, before a server behind it uses this level.
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
@@ -134,6 +150,7 @@ private:
 
   class CapnpToKjWebSocketAdapter;
   class KjToCapnpWebSocketAdapter;
+  class RawWebSocketDownStream;
 
   class ClientRequestContextImpl;
   class ConnectClientRequestContextImpl;
