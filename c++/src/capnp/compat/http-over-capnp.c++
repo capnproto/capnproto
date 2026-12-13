@@ -405,23 +405,8 @@ public:
   }
 
   kj::Promise<void> startResponse(StartResponseContext context) override {
-    KJ_REQUIRE(!sentResponse, "already called startResponse() or startWebSocket()");
-    sentResponse = true;
-
-    auto params = context.getParams();
-    auto rpcResponse = params.getResponse();
-
-    auto bodySize = rpcResponse.getBodySize();
-    kj::Maybe<uint64_t> expectedSize;
-    bool hasBody = true;
-    if (bodySize.isFixed()) {
-      auto size = bodySize.getFixed();
-      expectedSize = bodySize.getFixed();
-      hasBody = size > 0;
-    }
-
-    auto bodyStream = kjResponse.send(rpcResponse.getStatusCode(), rpcResponse.getStatusText(),
-        factory.capnpToKj(rpcResponse.getHeaders()), expectedSize);
+    auto rpcResponse = context.getParams().getResponse();
+    auto bodyStream = sendResponseHead(rpcResponse);
 
     if (rpcResponse.hasInlineBody()) {
       // The whole body arrived with the head.
@@ -429,6 +414,8 @@ public:
       return kj::READY_NOW;
     }
 
+    auto bodySize = rpcResponse.getBodySize();
+    bool hasBody = !bodySize.isFixed() || bodySize.getFixed() > 0;
     auto results = context.getResults(MessageSize { 16, 1 });
     if (hasBody) {
       auto pipe = kj::newOneWayPipe();
@@ -557,6 +544,20 @@ private:
   kj::HttpService::Response& kjResponse;
   bool sentResponse = false;
   bool closingForOverload = false;
+
+  kj::Own<kj::AsyncOutputStream> sendResponseHead(capnp::HttpResponse::Reader rpcResponse) {
+    KJ_REQUIRE(!sentResponse, "already called startResponse() or startWebSocket()");
+    sentResponse = true;
+
+    auto bodySize = rpcResponse.getBodySize();
+    kj::Maybe<uint64_t> expectedSize;
+    if (bodySize.isFixed()) {
+      expectedSize = bodySize.getFixed();
+    }
+
+    return kjResponse.send(rpcResponse.getStatusCode(), rpcResponse.getStatusText(),
+        factory.capnpToKj(rpcResponse.getHeaders()), expectedSize);
+  }
 
   kj::Promise<void> finishPumpInner() {
     KJ_IF_SOME(r, responsePumpTask) {
