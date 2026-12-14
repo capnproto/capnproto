@@ -3027,6 +3027,9 @@ public:
 
 // =======================================================================================
 
+kj::Promise<void> pumpWebSocketWithMaxSize(
+    WebSocket& from, WebSocket& to, size_t maxMessageSize);
+
 class WebSocketImpl final: public WebSocket, private WebSocketErrorHandler {
 public:
   WebSocketImpl(kj::Own<kj::AsyncIoStream> stream,
@@ -3035,10 +3038,12 @@ public:
                 kj::Maybe<WebSocketErrorHandler&> errorHandler = kj::none,
                 kj::Array<byte> buffer = kj::heapArray<byte>(4096),
                 kj::ArrayPtr<byte> leftover = nullptr,
-                kj::Maybe<kj::Promise<void>> waitBeforeSend = kj::none)
+                kj::Maybe<kj::Promise<void>> waitBeforeSend = kj::none,
+                kj::Maybe<size_t> maxFallbackPumpMessageSize = kj::none)
       : stream(kj::mv(stream)), maskKeyGenerator(maskKeyGenerator),
         compressionConfig(kj::mv(compressionConfigParam)),
         errorHandler(errorHandler.orDefault(*this)),
+        maxFallbackPumpMessageSize(maxFallbackPumpMessageSize),
         sendingControlMessage(kj::mv(waitBeforeSend)),
         recvBuffer(kj::mv(buffer)), recvData(leftover) {
 #if !KJ_HAS_ZLIB
@@ -3398,6 +3403,16 @@ public:
     } // for(;;) to handle ping/pong packets without recursion.
   }
 
+  kj::Promise<void> pumpTo(WebSocket& other) override {
+    KJ_IF_SOME(p, other.tryPumpFrom(*this)) {
+      return kj::mv(p);
+    } else {
+      return pumpWebSocketWithMaxSize(
+          *this, other,
+          maxFallbackPumpMessageSize.orDefault(WebSocket::SUGGESTED_MAX_MESSAGE_SIZE));
+    }
+  }
+
   kj::Maybe<kj::Promise<void>> tryPumpFrom(WebSocket& other) override {
     KJ_IF_SOME(optOther, kj::dynamicDowncastIfAvailable<WebSocketImpl>(other)) {
       if (canRawPumpFrom(optOther)) {
@@ -3419,9 +3434,16 @@ public:
         return optOther.optimizedPumpTo(*this);
       }
 
+      KJ_IF_SOME(limit, _::combineFallbackWebSocketMessageSize(
+          maxFallbackPumpMessageSize, optOther.maxFallbackPumpMessageSize)) {
+        return pumpWebSocketWithMaxSize(other, *this, limit);
+      }
       return kj::none;
     }
 
+    KJ_IF_SOME(limit, maxFallbackPumpMessageSize) {
+      return pumpWebSocketWithMaxSize(other, *this, limit);
+    }
     return kj::none;
   }
 
@@ -3902,6 +3924,7 @@ private:
   kj::Maybe<EntropySource&> maskKeyGenerator;
   kj::Maybe<CompressionParameters> compressionConfig;
   WebSocketErrorHandler& errorHandler;
+  kj::Maybe<size_t> maxFallbackPumpMessageSize;
 #if KJ_HAS_ZLIB
   kj::Maybe<ZlibContext> compressionContext;
   kj::Maybe<ZlibContext> decompressionContext;
@@ -4257,19 +4280,10 @@ kj::Own<WebSocket> upgradeToWebSocket(
                                  releasedBuffer.leftover, httpOutput.flush());
 }
 
-}  // namespace
-
-kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream,
-                                kj::Maybe<EntropySource&> maskKeyGenerator,
-                                kj::Maybe<CompressionParameters> compressionConfig,
-                                kj::Maybe<WebSocketErrorHandler&> errorHandler) {
-  return kj::heap<WebSocketImpl>(kj::mv(stream), maskKeyGenerator, kj::mv(compressionConfig), errorHandler);
-}
-
-static kj::Promise<void> pumpWebSocketLoop(WebSocket& from, WebSocket& to) {
+kj::Promise<void> pumpWebSocketLoop(WebSocket& from, WebSocket& to, size_t maxMessageSize) {
   try {
     while (true) {
-      auto message = co_await from.receive();
+      auto message = co_await from.receive(maxMessageSize);
       KJ_SWITCH_ONEOF(message) {
         KJ_CASE_ONEOF(text, kj::String) {
           co_await to.send(text);
@@ -4296,20 +4310,41 @@ static kj::Promise<void> pumpWebSocketLoop(WebSocket& from, WebSocket& to) {
   }
 }
 
+kj::Promise<void> pumpWebSocketWithMaxSize(
+    WebSocket& from, WebSocket& to, size_t maxMessageSize) {
+  return kj::evalNow([&from, &to, maxMessageSize]() {
+    auto cancelPromise = to.whenAborted().then([&from]() -> kj::Promise<void> {
+      from.abort();
+      return KJ_EXCEPTION(DISCONNECTED,
+          "destination of WebSocket pump disconnected prematurely");
+    });
+    return pumpWebSocketLoop(from, to, maxMessageSize).exclusiveJoin(kj::mv(cancelPromise));
+  });
+}
+
+}  // namespace
+
+kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream,
+                                kj::Maybe<EntropySource&> maskKeyGenerator,
+                                kj::Maybe<CompressionParameters> compressionConfig,
+                                kj::Maybe<WebSocketErrorHandler&> errorHandler) {
+  return kj::heap<WebSocketImpl>(kj::mv(stream), maskKeyGenerator, kj::mv(compressionConfig), errorHandler);
+}
+
+kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream, WebSocketSettings settings) {
+  return kj::heap<WebSocketImpl>(
+      kj::mv(stream), settings.maskEntropySource, kj::mv(settings.compressionConfig),
+      settings.errorHandler, kj::heapArray<byte>(4096), nullptr, kj::none,
+      settings.maxFallbackPumpMessageSize);
+}
+
 kj::Promise<void> WebSocket::pumpTo(WebSocket& other) {
   KJ_IF_SOME(p, other.tryPumpFrom(*this)) {
     // Yay, optimized pump!
     return kj::mv(p);
   } else {
     // Fall back to default implementation.
-    return kj::evalNow([&]() {
-      auto cancelPromise = other.whenAborted().then([this]() -> kj::Promise<void> {
-        this->abort();
-        return KJ_EXCEPTION(DISCONNECTED,
-            "destination of WebSocket pump disconnected prematurely");
-      });
-      return pumpWebSocketLoop(*this, other).exclusiveJoin(kj::mv(cancelPromise));
-    });
+    return pumpWebSocketWithMaxSize(*this, other, WebSocket::SUGGESTED_MAX_MESSAGE_SIZE);
   }
 }
 

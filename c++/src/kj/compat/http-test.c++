@@ -9717,5 +9717,224 @@ KJ_TEST("HttpServer WebSocket cancels handler on write disconnect before server 
   KJ_EXPECT(canceled);
 }
 
+class DelegatingWebSocketWrapper final: public WebSocket {
+  // Matches forwarding wrappers (e.g. DelayedCloseWebSocket, metrics/abortable wrappers) whose
+  // `tryPumpFrom()` bounces back to `other.pumpTo(*inner)`.
+public:
+  explicit DelegatingWebSocketWrapper(kj::Own<WebSocket> inner) : inner(kj::mv(inner)) {}
+
+  kj::Promise<void> send(kj::ArrayPtr<const byte> message) override { return inner->send(message); }
+  kj::Promise<void> send(kj::ArrayPtr<const char> message) override { return inner->send(message); }
+  kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
+    return inner->close(code, reason);
+  }
+  void disconnect() override { inner->disconnect(); }
+  void abort() override { inner->abort(); }
+  kj::Promise<void> whenAborted() override { return inner->whenAborted(); }
+  kj::Promise<Message> receive(size_t maxSize) override { return inner->receive(maxSize); }
+  kj::Promise<void> pumpTo(WebSocket& other) override { return inner->pumpTo(other); }
+  kj::Maybe<kj::Promise<void>> tryPumpFrom(WebSocket& other) override {
+    return other.pumpTo(*inner);
+  }
+  uint64_t sentByteCount() override { return inner->sentByteCount(); }
+  uint64_t receivedByteCount() override { return inner->receivedByteCount(); }
+  kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext ctx) override {
+    return inner->getPreferredExtensions(ctx);
+  }
+
+private:
+  kj::Own<WebSocket> inner;
+};
+
+#if KJ_HAS_ZLIB
+KJ_TEST("WebSocketSettings maxFallbackPumpMessageSize applies through delegating wrappers") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  // Mismatched compression forces message-level fallback pumping in both directions; a 2-layer
+  // delegating wrapper chain must still enforce the configured 64 KiB budget instead of 32 MiB.
+  constexpr size_t LIMIT = 64 * 1024;
+  auto okPayload = kj::heapArray<byte>(LIMIT / 2);
+  okPayload.asPtr().fill(byte(0x21));
+  auto bigPayload = kj::heapArray<byte>(LIMIT * 2);
+  bigPayload.asPtr().fill(byte(0x42));
+
+  // Part 1: Budget enforced in both directions through 2-layer delegating wrapper chain.
+  for (bool clientToServer: {true, false}) {
+    KJ_CONTEXT(clientToServer);
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy, CompressionParameters{});
+    auto leftServerRaw = kj::newWebSocket(kj::mv(leftPipe.ends[1]), kj::none, CompressionParameters{});
+    auto leftServer = kj::heap<DelegatingWebSocketWrapper>(
+        kj::heap<DelegatingWebSocketWrapper>(kj::mv(leftServerRaw)));
+
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maskEntropySource = entropy,
+      .maxFallbackPumpMessageSize = LIMIT,
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[1]), kj::none);
+
+    auto up = leftServer->pumpTo(*rightClient).eagerlyEvaluate(nullptr);
+    auto down = rightClient->pumpTo(*leftServer).eagerlyEvaluate(nullptr);
+
+    if (clientToServer) {
+      auto sendOk = leftClient->send(okPayload).eagerlyEvaluate(nullptr);
+      auto recvOk = rightServer->receive(LIMIT * 4).wait(waitScope);
+      sendOk.wait(waitScope);
+      KJ_ASSERT(recvOk.is<kj::Array<byte>>());
+      KJ_EXPECT(recvOk.get<kj::Array<byte>>().size() == okPayload.size());
+
+      auto closeTask = leftClient->receive();
+      auto sendBig = leftClient->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto closeMsg = closeTask.wait(waitScope);
+      KJ_ASSERT(closeMsg.is<WebSocket::Close>());
+      KJ_EXPECT(closeMsg.get<WebSocket::Close>().code == 1009);
+      sendBig.catch_([](kj::Exception&&) {}).wait(waitScope);
+      KJ_EXPECT_THROW(DISCONNECTED, rightServer->receive(LIMIT * 4).wait(waitScope));
+    } else {
+      auto sendOk = rightServer->send(okPayload).eagerlyEvaluate(nullptr);
+      auto recvOk = leftClient->receive(LIMIT * 4).wait(waitScope);
+      sendOk.wait(waitScope);
+      KJ_ASSERT(recvOk.is<kj::Array<byte>>());
+      KJ_EXPECT(recvOk.get<kj::Array<byte>>().size() == okPayload.size());
+
+      auto closeTask = rightServer->receive();
+      auto sendBig = rightServer->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto closeMsg = closeTask.wait(waitScope);
+      KJ_ASSERT(closeMsg.is<WebSocket::Close>());
+      KJ_EXPECT(closeMsg.get<WebSocket::Close>().code == 1009);
+      KJ_EXPECT_THROW(DISCONNECTED, leftClient->receive(LIMIT * 4).wait(waitScope));
+      // rightClient rejected bigPayload on header inspection without draining its 128 KiB body.
+      sendBig = nullptr;
+    }
+
+    leftClient->abort();
+    rightServer->abort();
+    up.catch_([](kj::Exception&&) {}).wait(waitScope);
+    down.catch_([](kj::Exception&&) {}).wait(waitScope);
+  }
+
+  // Part 2: Matched compression still takes raw byte-stream optimization through the wrapper chain
+  // and passes messages larger than `maxFallbackPumpMessageSize`.
+  {
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy, CompressionParameters{});
+    auto leftServerRaw = kj::newWebSocket(kj::mv(leftPipe.ends[1]), kj::none, CompressionParameters{});
+    auto leftServer = kj::heap<DelegatingWebSocketWrapper>(
+        kj::heap<DelegatingWebSocketWrapper>(kj::mv(leftServerRaw)));
+
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maskEntropySource = entropy,
+      .compressionConfig = CompressionParameters{},
+      .maxFallbackPumpMessageSize = LIMIT,
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[1]), kj::none, CompressionParameters{});
+
+    auto up = leftServer->pumpTo(*rightClient).eagerlyEvaluate(nullptr);
+    auto down = rightClient->pumpTo(*leftServer).eagerlyEvaluate(nullptr);
+
+    // Both directions exceed LIMIT (128 KiB > 64 KiB) without triggering Close(1009).
+    {
+      auto sendUp = leftClient->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto recvUp = rightServer->receive(LIMIT * 4).wait(waitScope);
+      sendUp.wait(waitScope);
+      KJ_ASSERT(recvUp.is<kj::Array<byte>>());
+      KJ_EXPECT(recvUp.get<kj::Array<byte>>().size() == bigPayload.size());
+
+      auto sendDown = rightServer->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto recvDown = leftClient->receive(LIMIT * 4).wait(waitScope);
+      sendDown.wait(waitScope);
+      KJ_ASSERT(recvDown.is<kj::Array<byte>>());
+      KJ_EXPECT(recvDown.get<kj::Array<byte>>().size() == bigPayload.size());
+    }
+
+    leftClient->disconnect();
+    rightServer->disconnect();
+    up.wait(waitScope);
+    down.wait(waitScope);
+  }
+}
+#endif  // KJ_HAS_ZLIB
+
+KJ_TEST("combineFallbackWebSocketMessageSize distinguishes explicit limits from unset") {
+  constexpr size_t DEFAULT_CAP = WebSocket::SUGGESTED_MAX_MESSAGE_SIZE;  // 32 MiB
+  constexpr size_t LARGE_CAP = 64 * 1024 * 1024;
+  constexpr size_t SMALL_CAP = 64 * 1024;
+
+  // Explicit 32 MiB vs explicit 64 MiB: smaller explicit cap wins in both argument orders.
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(DEFAULT_CAP, LARGE_CAP) == DEFAULT_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(LARGE_CAP, DEFAULT_CAP) == DEFAULT_CAP);
+
+  // Unset vs explicit 64 MiB: explicit budget wins in both argument orders.
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(kj::none, LARGE_CAP) == LARGE_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(LARGE_CAP, kj::none) == LARGE_CAP);
+
+  // Explicit smaller cap vs explicit larger cap, and both unset.
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(SMALL_CAP, DEFAULT_CAP) == SMALL_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(DEFAULT_CAP, SMALL_CAP) == SMALL_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(kj::none, kj::none) == kj::none);
+
+  // Integration with small payloads: an explicit smaller budget beats a peer's larger explicit
+  // budget, whereas an ordinary newWebSocket() (unset) yields to the peer's explicit budget.
+  // Two server-side sockets cannot raw-pump (same masking role), exercising fallback without zlib.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  auto payload = kj::heapArray<byte>(32 * 1024);
+  payload.asPtr().fill(byte(0x55));
+
+  // Case 1: explicit 16 KiB on one side vs explicit 64 KiB on the other -> 16 KiB wins.
+  for (bool smallOnSource: {true, false}) {
+    KJ_CONTEXT(smallOnSource);
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy);
+    auto leftServer = kj::newWebSocket(kj::mv(leftPipe.ends[1]), WebSocketSettings {
+      .maxFallbackPumpMessageSize = size_t(smallOnSource ? 16 * 1024 : 64 * 1024),
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maxFallbackPumpMessageSize = size_t(smallOnSource ? 64 * 1024 : 16 * 1024),
+    });
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[1]), entropy);
+
+    auto pump = leftServer->pumpTo(*rightServer).eagerlyEvaluate(nullptr);
+    auto sendTask = leftClient->send(payload).eagerlyEvaluate(nullptr);
+    auto closeMsg = leftClient->receive().wait(waitScope);
+    KJ_ASSERT(closeMsg.is<WebSocket::Close>());
+    KJ_EXPECT(closeMsg.get<WebSocket::Close>().code == 1009);
+    KJ_EXPECT_THROW(FAILED, pump.wait(waitScope));
+    kj::runCatchingExceptions([&]() { sendTask.wait(waitScope); });
+  }
+
+  // Case 2: ordinary newWebSocket() leaves budget unset, so a peer's explicit cap takes effect;
+  // raw fast path (compatible roles & compression) ignores the fallback budget completely.
+  {
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy);
+    auto leftServer = kj::newWebSocket(kj::mv(leftPipe.ends[1]), kj::none);  // unset
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maskEntropySource = entropy,
+      .maxFallbackPumpMessageSize = size_t(16 * 1024),  // ignored on raw fast path
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[1]), kj::none);
+
+    auto up = leftServer->pumpTo(*rightClient).eagerlyEvaluate(nullptr);
+    auto sendTask = leftClient->send(payload).eagerlyEvaluate(nullptr);
+    auto msg = rightServer->receive(64 * 1024).wait(waitScope);
+    sendTask.wait(waitScope);
+    KJ_ASSERT(msg.is<kj::Array<byte>>());
+    KJ_EXPECT(msg.get<kj::Array<byte>>().size() == payload.size());
+    leftClient->disconnect();
+    up.wait(waitScope);
+  }
+}
+
 }  // namespace
 }  // namespace kj

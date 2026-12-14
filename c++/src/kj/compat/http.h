@@ -1286,10 +1286,31 @@ kj::Own<HttpInputStream> newHttpInputStream(
 // HttpInputStream is destroyed, some data read from `input` may be lost, so it's not possible to
 // continue reading from `input` in a reliable way.
 
+struct WebSocketSettings {
+  kj::Maybe<EntropySource&> maskEntropySource = kj::none;
+  // Cryptographically-random frame mask generator. Servers must leave this null; clients must
+  // provide one. See `newWebSocket()`.
+
+  kj::Maybe<CompressionParameters> compressionConfig = kj::none;
+  // Optional RFC 7692 permessage-deflate configuration negotiated during the WebSocket handshake.
+
+  kj::Maybe<WebSocketErrorHandler&> errorHandler = kj::none;
+  // Optional error handler allowing callers to throw custom exceptions for WebSocket protocol
+  // errors.
+
+  kj::Maybe<size_t> maxFallbackPumpMessageSize = kj::none;
+  // Optional maximum message size when `pumpTo()` or `tryPumpFrom()` falls back to message-level
+  // forwarding (for example, when compression settings differ between two WebSockets). When unset
+  // on both sides, fallback pumping uses `WebSocket::SUGGESTED_MAX_MESSAGE_SIZE`. When set on both
+  // sides, the smaller explicit limit wins. Raw byte-stream pumping between compatible WebSockets
+  // is unaffected and has no message size limit.
+};
+
 kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream,
                                 kj::Maybe<EntropySource&> maskEntropySource,
                                 kj::Maybe<CompressionParameters> compressionConfig = kj::none,
                                 kj::Maybe<WebSocketErrorHandler&> errorHandler = kj::none);
+kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream, WebSocketSettings settings);
 // Create a new WebSocket on top of the given stream. It is assumed that the HTTP -> WebSocket
 // upgrade handshake has already occurred (or is not needed), and messages can immediately be
 // sent and received on the stream. Normally applications would not call this directly.
@@ -1688,6 +1709,19 @@ kj::String generateExtensionResponse(const CompressionParameters& parameters);
 kj::OneOf<CompressionParameters, kj::Exception> tryParseExtensionAgreement(
     const Maybe<CompressionParameters>& clientOffer,
     StringPtr agreedParameters);
+
+inline kj::Maybe<size_t> combineFallbackWebSocketMessageSize(
+    kj::Maybe<size_t> a, kj::Maybe<size_t> b) {
+  KJ_IF_SOME(va, a) {
+    KJ_IF_SOME(vb, b) {
+      return kj::min(va, vb);
+    } else {
+      return va;
+    }
+  } else {
+    return b;
+  }
+}
 
 }; // namespace _ (private)
 
