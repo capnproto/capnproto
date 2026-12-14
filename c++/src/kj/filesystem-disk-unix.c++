@@ -46,6 +46,7 @@
 #include "vector.h"
 #include "miniposix.h"
 #include <algorithm>
+#include <atomic>
 
 #if __linux__
 #include <syscall.h>
@@ -927,13 +928,15 @@ public:
       KJ_FAIL_REQUIRE("can't replace self");
     }
 
-    static uint counter = 0;
+    // Atomic because const Directory methods may be called concurrently from multiple threads.
+    static std::atomic<uint> counter(0);
     static const pid_t pid = getpid();
     String pathPrefix;
     if (finalName.size() > 1) {
       pathPrefix = kj::str(finalName.parent(), '/');
     }
-    auto path = kj::str(pathPrefix, HIDDEN_PREFIX, pid, '.', counter++, '.',
+    auto path = kj::str(pathPrefix, HIDDEN_PREFIX, pid, '.',
+                        counter.fetch_add(1, std::memory_order_relaxed), '.',
                         finalName.basename()[0], ".partial");
 
     KJ_SYSCALL_HANDLE_ERRORS(tryCreate(path)) {
