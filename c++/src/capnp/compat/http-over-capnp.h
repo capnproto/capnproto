@@ -24,6 +24,7 @@
 
 #include <capnp/compat/http-over-capnp.capnp.h>
 #include <kj/compat/http.h>
+#include <kj/function.h>
 #include <kj/map.h>
 #include "byte-stream.h"
 
@@ -53,9 +54,9 @@ public:
   };
 
   enum OptimizationLevel {
-    // Specifies the protocol optimization level supported by the remote peer. Setting this higher
-    // will improve efficiency but breaks compatibility with older peers that don't implement newer
-    // levels.
+    // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
+    // responses. A LEVEL_3 server may send an inline response or return one, if the request
+    // advertises support for it.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -63,10 +64,35 @@ public:
     // LEVEL_2, then your clients will have to stick to Cap'n Proto 1.x until those servers are all
     // updated.
 
-    LEVEL_2
+    LEVEL_2,
     // Use request(). This is more efficient than startRequest() but won't work with old peers that
     // only implement startRequest().
+
+    LEVEL_3
+    // When serving a request, send a response body of known, small size inside startResponse(),
+    // as `HttpResponse.inlineBody`, when the application has written all of it by the time the
+    // event loop next goes idle. This saves the calls that otherwise stream the body.
+    //
+    // When the request handler also finishes before the event loop goes idle, return the response
+    // as the result of request() rather than by calling startResponse(). This saves the call back
+    // to the client. It applies to a response whose body is sent inline and to one that has no
+    // body. If the handler is still running when the loop goes idle, the response is sent with
+    // startResponse(), so a handler that keeps working after responding does not hold its response
+    // back.
+    //
+    // This level does not break compatibility with a peer that fills in its own requests: a
+    // server only uses a response form that the client's request says it reads
+    // (`HttpRequest.maxResponseForm`), answering a client that only reads inline bodies with
+    // startResponse(), and every other client as at LEVEL_2. The clients that this class makes say
+    // that they read a returned response, and do, at every level. The exception is an intermediary
+    // that copies the `HttpRequest` it received into a request of its own and implements
+    // `ClientRequestContext` itself: it passes the announcement on, so it has to read `inlineBody`
+    // and look for a response in the results of `request()`, or lower the field, before a server
+    // behind it uses this level.
   };
+
+  static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
+  // The largest response body that LEVEL_3 sends inline.
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);
@@ -82,7 +108,22 @@ public:
   kj::HttpHeaders capnpToKj(capnp::List<capnp::HttpHeader>::Reader capnpHeaders) const;
   // Returned headers may alias into `capnpHeaders`.
 
+  static kj::Own<kj::WebSocket> connectWebSocket(
+      kj::FunctionParam<capnp::WebSocket::Client(capnp::WebSocket::Client)> exchange);
+  // Returns a WebSocket whose peer is reached over Cap'n Proto, for protocols that pass WebSocket
+  // capabilities outside of an HttpService request.
+  //
+  // Calls `exchange` once, before returning, with the capability that the peer calls to send
+  // messages to the returned WebSocket. `exchange` returns the capability that the returned
+  // WebSocket calls to send messages to the peer, which may be a promise, such as a pipelined
+  // result of the call that passes the first capability. An HttpService request's WebSockets are
+  // connected the same way, so a pump between the returned WebSocket and another one that
+  // HttpOverCapnpFactory made shortens the path.
+
 private:
+  class InlineResponseBody;
+  class ReturnedResponse;
+
   ByteStreamFactory& streamFactory;
   const kj::HttpHeaderTable& headerTable;
   OptimizationLevel peerOptimizationLevel;
@@ -106,6 +147,18 @@ private:
   capnp::Orphan<capnp::List<capnp::HttpHeader>> headersToCapnp(
       const kj::HttpHeaders& headers, capnp::Orphanage orphanage);
 };
+
+capnp::HttpMethod httpMethodToCapnp(const kj::HttpMethod& method);
+// Converts `method` for a capnp `HttpMethod` field. Returns `HttpMethod::OTHER` when
+// `method.known()` is `OTHER`, in which case `method.name()` must be sent alongside it (as in
+// `HttpRequest.methodName`). Throws for CONNECT, which has no capnp::HttpMethod.
+
+kj::HttpMethod httpMethodFromCapnp(capnp::HttpMethod method, capnp::Text::Reader methodName);
+// Inverse of httpMethodToCapnp(). `methodName` is only used if `method` is `OTHER`. Throws if
+// `method` is not recognized, or if `methodName` is not a valid method name or names CONNECT.
+
+void setHttpMethod(capnp::HttpRequest::Builder request, const kj::HttpMethod& method);
+kj::HttpMethod getHttpMethod(capnp::HttpRequest::Reader request);
 
 }  // namespace capnp
 

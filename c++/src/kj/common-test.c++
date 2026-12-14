@@ -378,6 +378,106 @@ TEST(Common, CanConvert) {
   static_assert(!canConvert<const void*, void*>(), "failure");
 }
 
+struct CfBase { virtual ~CfBase() noexcept(false) {} };
+struct CfDerived: public CfBase {};
+struct CfPrivateDerived: private CfBase {};
+struct CfExplicit { explicit CfExplicit(int) {} };
+struct CfAggregate { int a; };
+struct CfThrowingDtor { CfThrowingDtor(int) {} ~CfThrowingDtor() noexcept(false) {} };
+
+KJ_TEST("ConstructibleFrom uses direct-initialization semantics") {
+  // Ordinary conversions.
+  static_assert(_::ConstructibleFrom<int, int>);
+  static_assert(_::ConstructibleFrom<int, long>);
+  static_assert(_::ConstructibleFrom<long, int&>);
+  static_assert(_::ConstructibleFrom<int&, int&>);
+  static_assert(_::ConstructibleFrom<const int&, int&>);
+  static_assert(_::ConstructibleFrom<const int&, long>);
+  static_assert(_::ConstructibleFrom<int&&, int>);
+  static_assert(_::ConstructibleFrom<CfBase*, CfDerived*>);
+  static_assert(_::ConstructibleFrom<CfBase&, CfDerived&>);
+  static_assert(_::ConstructibleFrom<const void*, int*>);
+  static_assert(_::ConstructibleFrom<CfExplicit, int>);
+  static_assert(_::ConstructibleFrom<CfAggregate, CfAggregate&>);
+  static_assert(_::ConstructibleFrom<CfThrowingDtor, int>);
+
+  // Conversions only a C-style cast would perform.
+  static_assert(!_::ConstructibleFrom<int&, const int&>);          // const_cast
+  static_assert(!_::ConstructibleFrom<int*, const int*>);          // const_cast
+  static_assert(!_::ConstructibleFrom<int&, long&>);               // reinterpret_cast
+  static_assert(!_::ConstructibleFrom<long, int*>);                // reinterpret_cast
+  static_assert(!_::ConstructibleFrom<void*, int>);                // reinterpret_cast
+  static_assert(!_::ConstructibleFrom<CfDerived*, CfBase*>);       // static_cast downcast
+  static_assert(!_::ConstructibleFrom<CfDerived&, CfBase&>);       // static_cast downcast
+  static_assert(!_::ConstructibleFrom<CfBase*, CfPrivateDerived*>);  // inaccessible base
+  static_assert(!_::ConstructibleFrom<int&, int>);
+  static_assert(!_::ConstructibleFrom<int&&, int&>);
+
+  // Constraints built on ConstructibleFrom reject these as well.
+  static_assert(!canConvert<CfBase*, _::NullableValue<CfDerived*>>());
+  static_assert(!_::ConstructibleFrom<_::NullableValue<CfDerived*>, CfBase*>);
+  static_assert(_::ConstructibleFrom<_::NullableValue<CfBase*>, CfDerived*>);
+  static_assert(!_::NoThrowConstructibleFrom<int&, const int&>);
+  static_assert(!_::NoThrowConstructibleFrom<CfDerived*, CfBase*>);
+}
+
+KJ_TEST("ImplicitlyConstructibleFrom excludes explicit conversions") {
+  struct ImplicitConstructor {
+    ImplicitConstructor(int);
+  };
+  struct ExplicitConstructor {
+    explicit ExplicitConstructor(int);
+  };
+  struct ImplicitConversion {
+    operator int() const;
+  };
+  struct ExplicitConversion {
+    explicit operator int() const;
+  };
+  struct MutableConversion {
+    operator int() &;
+  };
+  struct ImmovableConversion {
+    KJ_DISALLOW_COPY_AND_MOVE(ImmovableConversion);
+    operator int() &&;
+  };
+  struct MoveOnly {
+    MoveOnly() = default;
+    KJ_DISALLOW_COPY(MoveOnly);
+    MoveOnly(MoveOnly&&) = default;
+  };
+  struct PrivateConstructor {
+  private:
+    PrivateConstructor(int);
+  };
+
+  static_assert(_::ConstructibleFrom<ImplicitConstructor, int>);
+  static_assert(_::ImplicitlyConstructibleFrom<ImplicitConstructor, int>);
+  static_assert(_::ConstructibleFrom<ExplicitConstructor, int>);
+  static_assert(!_::ImplicitlyConstructibleFrom<ExplicitConstructor, int>);
+  static_assert(_::ConstructibleFrom<int, ImplicitConversion>);
+  static_assert(_::ImplicitlyConstructibleFrom<int, ImplicitConversion>);
+  static_assert(_::ConstructibleFrom<int, ExplicitConversion>);
+  static_assert(!_::ImplicitlyConstructibleFrom<int, ExplicitConversion>);
+
+  // Direct initialization can invoke a converting constructor and an implicit conversion
+  // operator, but an implicit conversion sequence cannot contain both.
+  static_assert(_::ConstructibleFrom<ImplicitConstructor, ImplicitConversion>);
+  static_assert(!_::ImplicitlyConstructibleFrom<ImplicitConstructor, ImplicitConversion>);
+
+  static_assert(_::ImplicitlyConstructibleFrom<int, MutableConversion&>);
+  static_assert(!_::ImplicitlyConstructibleFrom<int, const MutableConversion&>);
+  static_assert(!_::ImplicitlyConstructibleFrom<int, MutableConversion>);
+  static_assert(_::ImplicitlyConstructibleFrom<int, ImmovableConversion>);
+  static_assert(_::ImplicitlyConstructibleFrom<MoveOnly, MoveOnly>);
+  static_assert(!_::ImplicitlyConstructibleFrom<MoveOnly, MoveOnly&>);
+  static_assert(!_::ImplicitlyConstructibleFrom<MoveOnly, const MoveOnly&>);
+  static_assert(!_::ImplicitlyConstructibleFrom<PrivateConstructor, int>);
+  static_assert(_::ImplicitlyConstructibleFrom<const int&, int&>);
+  static_assert(!_::ImplicitlyConstructibleFrom<int&, const int&>);
+  static_assert(!_::ImplicitlyConstructibleFrom<void*, int>);
+}
+
 KJ_TEST("isNoThrowMoveConstructible") {
   static_assert(_::NoThrowConstructibleFrom<int, int>);
 
@@ -1132,7 +1232,7 @@ KJ_TEST("memzero<T>()") {
 
   // memzero works on statically-sized arrays
   ZeroTest arr[256];
-  memset(arr, 0xff, 256 * sizeof(ZeroTest));
+  kj::asBytes(arr).fill(0xff);
   memzero(arr);
   for (auto& t: arr) {
     KJ_EXPECT(t.pi == 0);
@@ -1257,6 +1357,34 @@ KJ_TEST("kj::cp() invokes implicit constructor") {
     auto aCopy = kj::cp(a);
     (void)aCopy;
   }
+}
+
+KJ_TEST("KJ_IREQUIRE failure") {
+  auto check = [](auto&& func, int line, kj::StringPtr description) {
+    KJ_IF_SOME(e, kj::runCatchingExceptions(func)) {
+      KJ_EXPECT(e.getType() == kj::Exception::Type::FAILED);
+      // Not "kj/common-test.c++": MSVC's __FILE__ uses backslashes.
+      KJ_EXPECT(kj::StringPtr(e.getFile()).endsWith("common-test.c++"), e.getFile());
+      KJ_EXPECT(e.getLine() == line, e.getLine(), line);
+      KJ_EXPECT(e.getDescription() == description, e.getDescription(), description);
+    } else {
+      KJ_FAIL_EXPECT("didn't throw", line);
+    }
+  };
+
+  size_t a = 1, b = 2, c = 3;
+  bool no = false;
+  check([&]() { KJ_IREQUIRE(no); }, __LINE__, "expected no");
+  check([&]() { KJ_IREQUIRE(a == 2, "a must be two"); }, __LINE__,
+        "expected a == 2; a must be two");
+  check([&]() { KJ_IREQUIRE(a > b, "out of order", a); }, __LINE__,
+        "expected a > b; out of order; a = 1");
+  check([&]() { KJ_IREQUIRE(a > b, "out of order", a, b); }, __LINE__,
+        "expected a > b; out of order; a = 1; b = 2");
+  check([&]() { KJ_IREQUIRE(a + b != c, "sum", a, b, c); }, __LINE__,
+        "expected a + b != c; sum; a = 1; b = 2; c = 3");
+  check([&]() { KJ_IREQUIRE(strcmp("a\"b", "c") == 0, "quoted \"x\""); }, __LINE__,
+        "expected strcmp(\"a\\\"b\", \"c\") == 0; quoted \"x\"");
 }
 
 }  // namespace

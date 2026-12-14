@@ -26,6 +26,7 @@
 #include "arena.h"
 #include <kj/refcount.h>
 #include <kj/debug.h>
+#include <kj/list.h>
 #include <kj/vector.h>
 #include "generated-header-support.h"
 
@@ -44,14 +45,14 @@ void setGlobalBrokenCapFactoryForLayoutCpp(BrokenCapFactory& factory);
 
 namespace {
 
-static kj::Own<ClientHook> newNullCap();
+static kj::Rc<ClientHook> newNullCap();
 
 class BrokenCapFactoryImpl: public _::BrokenCapFactory {
 public:
-  kj::Own<ClientHook> newBrokenCap(kj::StringPtr description) override {
+  kj::Rc<ClientHook> newBrokenCap(kj::StringPtr description) override {
     return capnp::newBrokenCap(description);
   }
-  kj::Own<ClientHook> newNullCap() override {
+  kj::Rc<ClientHook> newNullCap() override {
     return capnp::newNullCap();
   }
 };
@@ -77,7 +78,7 @@ kj::Promise<kj::Maybe<int>> Capability::Client::getFd() {
   if (fd != kj::none) {
     return fd;
   } else KJ_IF_SOME(promise, hook->whenMoreResolved()) {
-    return promise.attach(hook->addRef()).then([](kj::Own<ClientHook> newHook) {
+    return promise.attach(hook.addRef()).then([](kj::Rc<ClientHook> newHook) {
       return Client(kj::mv(newHook)).getFd();
     });
   } else {
@@ -122,7 +123,7 @@ ResponseHook::~ResponseHook() noexcept(false) {}
 
 kj::Promise<void> ClientHook::whenResolved() {
   KJ_IF_SOME(promise, whenMoreResolved()) {
-    return promise.then([](kj::Own<ClientHook>&& resolution) {
+    return promise.then([](kj::Rc<ClientHook>&& resolution) {
       return resolution->whenResolved();
     });
   } else {
@@ -131,7 +132,7 @@ kj::Promise<void> ClientHook::whenResolved() {
 }
 
 kj::Promise<void> Capability::Client::whenResolved() {
-  return hook->whenResolved().attach(hook->addRef());
+  return hook->whenResolved().attach(hook.addRef());
 }
 
 // =======================================================================================
@@ -152,9 +153,9 @@ public:
   MallocMessageBuilder message;
 };
 
-class LocalCallContext final: public CallContextHook, public ResponseHook, public kj::Refcounted {
+class LocalCallContext final: public CallContextHook, public ResponseHook {
 public:
-  LocalCallContext(kj::Own<MallocMessageBuilder>&& request, kj::Own<ClientHook> clientRef,
+  LocalCallContext(kj::Own<MallocMessageBuilder>&& request, kj::Rc<ClientHook> clientRef,
                    ClientHook::CallHints hints, bool isStreaming)
       : request(kj::mv(request)), clientRef(kj::mv(clientRef)), hints(hints),
         isStreaming(isStreaming) {}
@@ -177,7 +178,7 @@ public:
     }
     return responseBuilder;
   }
-  void setPipeline(kj::Own<PipelineHook>&& pipeline) override {
+  void setPipeline(kj::Rc<PipelineHook> pipeline) override {
     KJ_IF_SOME(f, tailCallPipelineFulfiller) {
       f->fulfill(AnyPointer::Pipeline(kj::mv(pipeline)));
     }
@@ -201,7 +202,7 @@ public:
 
     if (isStreaming) {
       auto promise = request->sendStreaming();
-      return { kj::mv(promise), getDisabledPipeline() };
+      return { kj::mv(promise), kj::none };
     } else {
       auto promise = request->send();
 
@@ -217,14 +218,11 @@ public:
     tailCallPipelineFulfiller = kj::mv(paf.fulfiller);
     return kj::mv(paf.promise);
   }
-  kj::Own<CallContextHook> addRef() override {
-    return kj::addRef(*this);
-  }
 
   kj::Maybe<kj::Own<MallocMessageBuilder>> request;
   kj::Maybe<Response<AnyPointer>> response;
   AnyPointer::Builder responseBuilder = nullptr;  // only valid if `response` is non-null
-  kj::Own<ClientHook> clientRef;
+  kj::Rc<ClientHook> clientRef;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<AnyPointer::Pipeline>>> tailCallPipelineFulfiller;
   ClientHook::CallHints hints;
   bool isStreaming;
@@ -234,7 +232,7 @@ class LocalRequest final: public RequestHook {
 public:
   inline LocalRequest(uint64_t interfaceId, uint16_t methodId,
                       kj::Maybe<MessageSize> sizeHint, ClientHook::CallHints hints,
-                      kj::Own<ClientHook> client)
+                      kj::Rc<ClientHook> client)
       : message(kj::heap<MallocMessageBuilder>(firstSegmentSize(sizeHint))),
         interfaceId(interfaceId), methodId(methodId), hints(hints), client(kj::mv(client)) {}
 
@@ -257,9 +255,9 @@ public:
 
     hints.onlyPromisePipeline = true;
     bool isStreaming = false;
-    auto context = kj::refcounted<LocalCallContext>(
-        kj::mv(message), client->addRef(), hints, isStreaming);
-    auto vpap = client->call(interfaceId, methodId, kj::addRef(*context), hints);
+    auto context = kj::rc<LocalCallContext>(
+        kj::mv(message), client.addRef(), hints, isStreaming);
+    auto vpap = client->call(interfaceId, methodId, kj::mv(context), hints);
     return AnyPointer::Pipeline(kj::mv(vpap.pipeline));
   }
 
@@ -269,13 +267,13 @@ private:
   uint64_t interfaceId;
   uint16_t methodId;
   ClientHook::CallHints hints;
-  kj::Own<ClientHook> client;
+  kj::Rc<ClientHook> client;
 
   RemotePromise<AnyPointer> sendImpl(bool isStreaming) {
     KJ_REQUIRE(message.get() != nullptr, "Already called send() on this request.");
 
-    auto context = kj::refcounted<LocalCallContext>(kj::mv(message), client->addRef(), hints, isStreaming);
-    auto promiseAndPipeline = client->call(interfaceId, methodId, kj::addRef(*context), hints);
+    auto context = kj::rc<LocalCallContext>(kj::mv(message), client.addRef(), hints, isStreaming);
+    auto promiseAndPipeline = client->call(interfaceId, methodId, context.addRef(), hints);
 
     // Now the other branch returns the response from the context.
     auto promise = promiseAndPipeline.promise.then([context=kj::mv(context)]() mutable {
@@ -292,7 +290,7 @@ private:
         //   we'd have to add refcounting to all ResponseHook implementations.
         context->releaseParams();      // The call is done so params can definitely be dropped.
         context->clientRef = nullptr;  // Definitely not using the client cap anymore either.
-        return Response<AnyPointer>(reader, kj::mv(context));
+        return Response<AnyPointer>(reader, context.toOwn());
       } else {
         return kj::mv(KJ_ASSERT_NONNULL(context->response));
       }
@@ -310,24 +308,30 @@ private:
 // These classes handle pipelining in the case where calls need to be queued in-memory until some
 // local operation completes.
 
-class QueuedPipeline final: public PipelineHook, public kj::Refcounted {
+static kj::Exception noPipelineException() {
+  return KJ_EXCEPTION(FAILED,
+      "caller specified noPromisePipelining hint, but then tried to pipeline");
+}
+
+class QueuedPipeline final: public PipelineHook {
   // A PipelineHook which simply queues calls while waiting for a PipelineHook to which to forward
   // them.
 
 public:
-  QueuedPipeline(kj::Promise<kj::Own<PipelineHook>>&& promiseParam)
+  QueuedPipeline(kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>>&& promiseParam)
       : promise(promiseParam.fork()),
-        selfResolutionOp(promise.addBranch().then([this](kj::Own<PipelineHook>&& inner) {
-          redirect = kj::mv(inner);
+        selfResolutionOp(promise.addBranch().then(
+            [this](kj::Maybe<kj::Rc<PipelineHook>> inner) {
+          KJ_IF_SOME(i, inner) {
+            redirect = kj::mv(i);
+          } else {
+            redirect = newBrokenPipeline(noPipelineException());
+          }
         }, [this](kj::Exception&& exception) {
           redirect = newBrokenPipeline(kj::mv(exception));
         }).eagerlyEvaluate(nullptr)) {}
 
-  kj::Own<PipelineHook> addRef() override {
-    return kj::addRef(*this);
-  }
-
-  kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+  kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
     auto copy = kj::heapArrayBuilder<PipelineOp>(ops.size());
     for (auto& op: ops) {
       copy.add(op);
@@ -335,18 +339,18 @@ public:
     return getPipelinedCap(copy.finish());
   }
 
-  kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override;
+  kj::Rc<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override;
 
 private:
-  kj::ForkedPromise<kj::Own<PipelineHook>> promise;
+  kj::ForkedPromise<kj::Maybe<kj::Rc<PipelineHook>>> promise;
 
-  kj::Maybe<kj::Own<PipelineHook>> redirect;
+  kj::Maybe<kj::Rc<PipelineHook>> redirect;
   // Once the promise resolves, this will become non-null and point to the underlying object.
 
   kj::Promise<void> selfResolutionOp;
   // Represents the operation which will set `redirect` when possible.
 
-  kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>> clientMap;
+  kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>> clientMap;
   // If the same pipelined cap is requested twice, we have to return the same object. This is
   // necessary because each ClientHook we create is a QueuedClient which queues up calls. If we
   // return a new one each time, there will be several queues, and ordering of calls will be lost
@@ -390,59 +394,69 @@ private:
   // enqueued on QR1, and so the method calls are delivered in the correct order.
 };
 
-class QueuedClient final: public ClientHook, public kj::Refcounted {
+class QueuedClient final: public ClientHook {
   // A ClientHook which simply queues calls while waiting for a ClientHook to which to forward
   // them.
 
 public:
-  QueuedClient(kj::Promise<kj::Own<ClientHook>>&& promiseParam)
-      : promise(promiseParam.fork()),
-        selfResolutionOp(promise.addBranch().then([this](kj::Own<ClientHook>&& inner) {
-          redirect = kj::mv(inner);
-        }, [this](kj::Exception&& exception) {
-          redirect = newBrokenCap(kj::mv(exception));
-        }).eagerlyEvaluate(nullptr)),
-        promiseForCallForwarding(promise.addBranch().fork()),
-        promiseForClientResolution(promise.addBranch().fork()) {}
+  QueuedClient(kj::Promise<kj::Rc<ClientHook>>&& promiseParam)
+      : promise(promiseParam.then([this](kj::Rc<ClientHook>&& inner) {
+          resolve(kj::mv(inner));
+          return KJ_ASSERT_NONNULL(redirect).addRef();
+        }, [this](kj::Exception&& exception) -> kj::Rc<ClientHook> {
+          resolve(newBrokenCap(exception.clone()));
+          kj::throwFatalException(kj::mv(exception));
+        }).fork()) {}
 
   Request<AnyPointer, AnyPointer> newCall(
       uint64_t interfaceId, uint16_t methodId, kj::Maybe<MessageSize> sizeHint,
       CallHints hints) override {
+    KJ_IF_SOME(r, redirect) {
+      // Like call(), new calls go directly to the resolution once we have one.
+      return r->newCall(interfaceId, methodId, sizeHint, hints);
+    }
+
     auto hook = kj::heap<LocalRequest>(
-        interfaceId, methodId, sizeHint, hints, kj::addRef(*this));
+        interfaceId, methodId, sizeHint, hints, addRefToThis());
     auto root = hook->message->getRoot<AnyPointer>();
     return Request<AnyPointer, AnyPointer>(root, kj::mv(hook));
   }
 
   VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                              kj::Own<CallContextHook>&& context, CallHints hints) override {
+                              kj::Rc<CallContextHook> context, CallHints hints) override {
+    KJ_IF_SOME(r, redirect) {
+      // `redirect` is set in the same turn as every queued call is forwarded, so no earlier call
+      // can still be waiting. Forwarding right away keeps this call in order with calls that
+      // callers make directly on getResolved().
+      return r->call(interfaceId, methodId, kj::mv(context), hints);
+    }
+
+    auto promise = kj::newAdaptedPromise<CallResult, QueuedCall>(
+        *this, interfaceId, methodId, kj::mv(context), hints);
+
     if (hints.noPromisePipelining) {
       // Optimize for no pipelining.
-      auto promise = promiseForCallForwarding.addBranch()
-          .then([=,context=kj::mv(context)](kj::Own<ClientHook>&& client) mutable {
-        return client->call(interfaceId, methodId, kj::mv(context), hints).promise;
-      });
-      return VoidPromiseAndPipeline { kj::mv(promise), getDisabledPipeline() };
+      return VoidPromiseAndPipeline {
+        promise.then([](CallResult&& result) { return kj::mv(result.completion); }),
+        kj::none
+      };
     } else if (hints.onlyPromisePipeline) {
-      auto pipelinePromise = promiseForCallForwarding.addBranch()
-          .then([=,context=kj::mv(context)](kj::Own<ClientHook>&& client) mutable {
-        return client->call(interfaceId, methodId, kj::mv(context), hints).pipeline;
+      auto pipelinePromise = promise.then([](CallResult&& result) {
+        return kj::mv(result.pipeline);
       });
       return VoidPromiseAndPipeline {
         kj::NEVER_DONE,
-        kj::refcounted<QueuedPipeline>(kj::mv(pipelinePromise))
+        kj::rc<QueuedPipeline>(kj::mv(pipelinePromise))
       };
     } else {
-      auto split = promiseForCallForwarding.addBranch()
-          .then([=,context=kj::mv(context)](kj::Own<ClientHook>&& client) mutable {
-        auto vpap = client->call(interfaceId, methodId, kj::mv(context), hints);
-        return kj::tuple(kj::mv(vpap.promise), kj::mv(vpap.pipeline));
+      auto split = promise.then([](CallResult&& result) {
+        return kj::tuple(kj::mv(result.completion), kj::mv(result.pipeline));
       }).split();
 
       kj::Promise<void> completionPromise = kj::mv(kj::get<0>(split));
-      kj::Promise<kj::Own<PipelineHook>> pipelinePromise = kj::mv(kj::get<1>(split));
+      kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>> pipelinePromise = kj::mv(kj::get<1>(split));
 
-      auto pipeline = kj::refcounted<QueuedPipeline>(kj::mv(pipelinePromise));
+      auto pipeline = kj::rc<QueuedPipeline>(kj::mv(pipelinePromise));
 
       // OK, now we can actually return our thing.
       return VoidPromiseAndPipeline { kj::mv(completionPromise), kj::mv(pipeline) };
@@ -457,12 +471,8 @@ public:
     }
   }
 
-  kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
-    return promiseForClientResolution.addBranch();
-  }
-
-  kj::Own<ClientHook> addRef() override {
-    return kj::addRef(*this);
+  kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
+    return promise.addBranch();
   }
 
   kj::Maybe<int> getFd() override {
@@ -483,72 +493,128 @@ public:
   }
 
 private:
-  typedef kj::ForkedPromise<kj::Own<ClientHook>> ClientHookPromiseFork;
+  typedef kj::ForkedPromise<kj::Rc<ClientHook>> ClientHookPromiseFork;
 
-  kj::Maybe<kj::Own<ClientHook>> redirect;
-  // Once the promise resolves, this will become non-null and point to the underlying object.
+  struct CallResult {
+    // What a queued call produces once resolve() forwards it.
+
+    kj::Promise<void> completion;
+    kj::Maybe<kj::Rc<PipelineHook>> pipeline;
+  };
+
+  class QueuedCall {
+    // Adapter for a call that waits in `queue` until resolve() forwards it.
+
+  public:
+    QueuedCall(kj::PromiseFulfiller<CallResult>& fulfiller, QueuedClient& queuedClient,
+               uint64_t interfaceId, uint16_t methodId, kj::Rc<CallContextHook> context,
+               CallHints hints)
+        : fulfiller(fulfiller), client(queuedClient.addRefToThis()), interfaceId(interfaceId),
+          methodId(methodId), context(kj::mv(context)), hints(hints) {
+      client->queue.add(*this);
+    }
+    ~QueuedCall() noexcept(false) {
+      if (link.isLinked()) {
+        client->queue.remove(*this);
+      }
+    }
+    KJ_DISALLOW_COPY_AND_MOVE(QueuedCall);
+
+    void forward(ClientHook& target) {
+      // The caller has already removed this call from the queue.
+      fulfiller.rejectIfThrows([&]() {
+        auto vpap = target.call(interfaceId, methodId, kj::mv(context), hints);
+        fulfiller.fulfill({ kj::mv(vpap.promise), kj::mv(vpap.pipeline) });
+      });
+    }
+
+    kj::ListLink<QueuedCall> link;
+
+  private:
+    kj::PromiseFulfiller<CallResult>& fulfiller;
+
+    kj::Rc<QueuedClient> client;
+    // A queued call still goes through if the caller drops the client, as it would have had the
+    // client already resolved.
+
+    uint64_t interfaceId;
+    uint16_t methodId;
+    kj::Rc<CallContextHook> context;
+    CallHints hints;
+  };
+
+  void resolve(kj::Rc<ClientHook> inner) {
+    // Forward every queued call, in order, and only then make the resolution visible, all in one
+    // turn. A call made while this runs (from code that one of the forwarded calls runs
+    // synchronously) joins the end of the queue and is forwarded here too. So once `redirect` is
+    // set, no call made through this client can still be waiting.
+    while (!queue.empty()) {
+      auto& call = queue.front();
+      queue.remove(call);
+      call.forward(*inner);
+    }
+    redirect = kj::mv(inner);
+  }
+
+  kj::Maybe<kj::Rc<ClientHook>> redirect;
+  // Once the promise resolves and every queued call has been forwarded, this will become non-null
+  // and point to the underlying object.
+
+  kj::List<QueuedCall, &QueuedCall::link> queue;
+  // Calls waiting for the promise to resolve, in the order they were made. Each one holds a
+  // reference to this client, so the queue is empty whenever the client is destroyed.
 
   ClientHookPromiseFork promise;
-  // Promise that resolves when we have a new ClientHook to forward to.
+  // Resolves to the ClientHook we forward to, after calling resolve(). A fork is evaluated eagerly,
+  // so resolve() runs as soon as the original promise resolves, and the fork runs it before it
+  // releases any branch.
   //
-  // This fork shall only have three branches:  `selfResolutionOp`, `promiseForCallForwarding`, and
-  // `promiseForClientResolution`, in that order.
-
-  kj::Promise<void> selfResolutionOp;
-  // Represents the operation which will set `redirect` when possible.
-
-  ClientHookPromiseFork promiseForCallForwarding;
-  // When this promise resolves, each queued call will be forwarded to the real client.  This needs
-  // to occur *before* any 'whenMoreResolved()' promises resolve, because we want to make sure
-  // previously-queued calls are delivered before any new calls made in response to the resolution.
-
-  ClientHookPromiseFork promiseForClientResolution;
-  // whenMoreResolved() returns forks of this promise.  These must resolve *after* queued calls
-  // have been initiated (so that any calls made in the whenMoreResolved() handler are correctly
-  // delivered after calls made earlier), but *before* any queued calls return (because it might
-  // confuse the application if a queued call returns before the capability on which it was made
-  // resolves).  Luckily, we know that queued calls will involve, at the very least, an
-  // eventLoop.evalLater.
+  // whenMoreResolved() returns branches of this fork. They resolve *after* queued calls have been
+  // initiated (so that any calls made in the whenMoreResolved() handler are correctly delivered
+  // after calls made earlier), but *before* any queued calls return (because it might confuse the
+  // application if a queued call returns before the capability on which it was made resolves).
+  // Luckily, we know that queued calls will involve, at the very least, an eventLoop.evalLater.
 };
 
-kj::Own<ClientHook> QueuedPipeline::getPipelinedCap(kj::Array<PipelineOp>&& ops) {
+kj::Rc<ClientHook> QueuedPipeline::getPipelinedCap(kj::Array<PipelineOp>&& ops) {
   KJ_IF_SOME(r, redirect) {
     return r->getPipelinedCap(kj::mv(ops));
   } else {
     return clientMap.findOrCreate(ops.asPtr(), [&]() {
       auto clientPromise = promise.addBranch()
-          .then([ops = KJ_MAP(op, ops) { return op; }](kj::Own<PipelineHook> pipeline) {
-        return pipeline->getPipelinedCap(kj::mv(ops));
+          .then([ops = KJ_MAP(op, ops) { return op; }](
+              kj::Maybe<kj::Rc<PipelineHook>> pipeline) {
+        KJ_IF_SOME(p, pipeline) {
+          return p->getPipelinedCap(kj::mv(ops));
+        } else {
+          return newBrokenCap(noPipelineException());
+        }
       });
-      return kj::HashMap<kj::Array<PipelineOp>, kj::Own<ClientHook>>::Entry {
-        kj::mv(ops), kj::refcounted<QueuedClient>(kj::mv(clientPromise))
+      return kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>>::Entry {
+        kj::mv(ops), kj::rc<QueuedClient>(kj::mv(clientPromise))
       };
-    })->addRef();
+    }).addRef();
   }
 }
 
 // =======================================================================================
 
-class LocalPipeline final: public PipelineHook, public kj::Refcounted {
+class LocalPipeline final: public PipelineHook {
 public:
-  inline LocalPipeline(kj::Own<CallContextHook>&& contextParam)
+  inline LocalPipeline(kj::Rc<CallContextHook> contextParam)
       : context(kj::mv(contextParam)),
         results(context->getResults(MessageSize { 0, 0 })) {}
 
-  kj::Own<PipelineHook> addRef() override {
-    return kj::addRef(*this);
-  }
-
-  kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+  kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
     return results.getPipelinedCap(ops);
   }
 
 private:
-  kj::Own<CallContextHook> context;
+  kj::Rc<CallContextHook> context;
   AnyPointer::Reader results;
 };
 
-class LocalClient final: public ClientHook, public kj::Refcounted {
+class LocalClient final: public ClientHook {
 public:
   LocalClient(kj::Own<Capability::Server>&& serverParam, bool revocable = false)
       : ClientHook(&BRAND) {
@@ -570,6 +636,9 @@ public:
   ~LocalClient() noexcept(false) {
     KJ_IF_SOME(s, server) {
       s->thisHook = kj::none;
+    }
+    KJ_IF_SOME(link, embargoLink) {
+      link->client = kj::none;
     }
   }
 
@@ -598,13 +667,13 @@ public:
     }
 
     auto hook = kj::heap<LocalRequest>(
-        interfaceId, methodId, sizeHint, hints, kj::addRef(*this));
+        interfaceId, methodId, sizeHint, hints, addRefToThis());
     auto root = hook->message->getRoot<AnyPointer>();
     return Request<AnyPointer, AnyPointer>(root, kj::mv(hook));
   }
 
   VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                              kj::Own<CallContextHook>&& context, CallHints hints) override {
+                              kj::Rc<CallContextHook> context, CallHints hints) override {
     KJ_IF_SOME(r, resolved) {
       // We resolved to a shortened path. New calls MUST go directly to the replacement capability
       // so that their ordering is consistent with callers who call getResolved() to get direct
@@ -623,14 +692,16 @@ public:
     //
     // Note also that QueuedClient depends on this evalLater() to ensure that pipelined calls don't
     // complete before 'whenMoreResolved()' promises resolve.
-    auto promise = kj::evalLater([this,interfaceId,methodId,contextPtr]() {
+    auto promise = kj::evalLater(
+        [this,interfaceId,methodId,contextPtr,pending=PendingCall(*this)]() mutable {
+      pending.dispatched();
       if (blocked) {
         return kj::newAdaptedPromise<kj::Promise<void>, BlockedCall>(
             *this, interfaceId, methodId, *contextPtr);
       } else {
         return callInternal(interfaceId, methodId, *contextPtr);
       }
-    }).attach(kj::addRef(*this));
+    }).attach(addRefToThis());
 
     if (hints.noPromisePipelining) {
       // No need to set up pipelining..
@@ -647,7 +718,7 @@ public:
       // TODO(perf): Maybe we don't need to match behavior? It did break some tests but arguably
       //   those tests are weird and not what a real program would do...
       promise = promise.eagerlyEvaluate(nullptr);
-      return VoidPromiseAndPipeline { kj::mv(promise), getDisabledPipeline() };
+      return VoidPromiseAndPipeline { kj::mv(promise), kj::none };
     }
 
     kj::Promise<void> completionPromise = nullptr;
@@ -660,44 +731,41 @@ public:
       // We have to fork this promise for the pipeline to receive a copy of the answer.
       auto forked = promise.fork();
       pipelineBranch = forked.addBranch();
-      completionPromise = forked.addBranch().attach(context->addRef());
+      completionPromise = forked.addBranch().attach(context.addRef());
     }
 
     auto pipelinePromise = pipelineBranch
-        .then([=,context=context->addRef()]() mutable -> kj::Own<PipelineHook> {
+        .then([context=context.addRef()]() mutable -> kj::Maybe<kj::Rc<PipelineHook>> {
           context->releaseParams();
-          return kj::refcounted<LocalPipeline>(kj::mv(context));
+          return kj::rc<LocalPipeline>(kj::mv(context));
         });
 
-    auto tailPipelinePromise = context->onTailCall()
-        .then([context = context->addRef()](AnyPointer::Pipeline&& pipeline) {
-      return kj::mv(pipeline.hook);
+    auto tailCallPromise = context->onTailCall();
+    auto tailPipelinePromise = tailCallPromise
+        .then([context = kj::mv(context)](AnyPointer::Pipeline&& pipeline) {
+      return PipelineHook::from(kj::mv(pipeline));
     });
 
     pipelinePromise = pipelinePromise.exclusiveJoin(kj::mv(tailPipelinePromise));
 
     return VoidPromiseAndPipeline { kj::mv(completionPromise),
-        kj::refcounted<QueuedPipeline>(kj::mv(pipelinePromise)) };
+        kj::rc<QueuedPipeline>(kj::mv(pipelinePromise)) };
   }
 
   kj::Maybe<ClientHook&> getResolved() override {
-    return resolved.map([](kj::Own<ClientHook>& hook) -> ClientHook& { return *hook; });
+    return resolved.map([](kj::Rc<ClientHook>& hook) -> ClientHook& { return *hook; });
   }
 
-  kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+  kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
     KJ_IF_SOME(r, resolved) {
-      return kj::Promise<kj::Own<ClientHook>>(r->addRef());
+      return kj::Promise<kj::Rc<ClientHook>>(r.addRef());
     } else KJ_IF_SOME(t, resolveTask) {
       return t.addBranch().then([this]() {
-        return KJ_ASSERT_NONNULL(resolved)->addRef();
+        return KJ_ASSERT_NONNULL(resolved).addRef();
       });
     } else {
       return kj::none;
     }
-  }
-
-  kj::Own<ClientHook> addRef() override {
-    return kj::addRef(*this);
   }
 
   static const uint BRAND;
@@ -779,7 +847,7 @@ private:
   void* ptr = nullptr;
 
   kj::Maybe<kj::ForkedPromise<void>> resolveTask;
-  kj::Maybe<kj::Own<ClientHook>> resolved;
+  kj::Maybe<kj::Rc<ClientHook>> resolved;
 
   kj::Maybe<kj::Canceler> revoker;
   // If non-null, all promises must be wrapped in this revoker.
@@ -793,12 +861,28 @@ private:
       return promise.then([this](Capability::Client&& cap) {
         auto hook = ClientHook::from(kj::mv(cap));
 
-        if (blocked) {
-          // This is a streaming interface and we have some calls queued up as a result. We cannot
-          // resolve directly to the new shorter path because this may allow new calls to hop
-          // the queue -- we need to embargo new calls until the queue clears out.
-          auto promise = kj::newAdaptedPromise<kj::Promise<void>, BlockedCall>(*this)
-              .then([hook = kj::mv(hook)]() mutable { return kj::mv(hook); });
+        if (blocked || pendingCalls > 0) {
+          // New calls made directly on the shorter path could overtake calls we haven't passed to
+          // the server yet: calls queued behind a streaming call that is still blocking, and calls
+          // still waiting in call()'s evalLater() to be dispatched. Embargo new calls until all of
+          // those have been dispatched. Our own evalLater() runs after the waiting calls', which
+          // then join the stream queue if it's blocked, so we then wait for the queue to clear out.
+          // Checking `blocked` now instead would queue our barrier ahead of them.
+          //
+          // The promise client we resolve to may outlive us, since callers can reach it through
+          // getResolved(), so the embargo reaches us through a link that our destructor clears.
+          // It must not hold a reference to us: we hold the promise client, so once nobody else
+          // held either, the embargo would destroy the promise client while it resolves.
+          auto& link = *embargoLink.emplace(kj::refcounted<EmbargoLink>(*this));
+          auto promise = kj::evalLater([link = kj::addRef(link)]() -> kj::Promise<void> {
+            KJ_IF_SOME(client, link->client) {
+              if (client.blocked) {
+                return kj::newAdaptedPromise<kj::Promise<void>, BlockedCall>(client);
+              }
+            }
+            // If we're gone, so are the calls we waited for, since each held a reference to us.
+            return kj::READY_NOW;
+          }).then([hook = kj::mv(hook)]() mutable { return kj::mv(hook); });
           hook = newLocalPromiseClient(kj::mv(promise));
         }
 
@@ -865,13 +949,21 @@ private:
 
   class BlockingScope {
   public:
-    BlockingScope(LocalClient& client): client(client) { client.blocked = true; }
+    BlockingScope(LocalClient& client): client(client) {
+      KJ_ASSERT(!client.blocked);
+      client.blocked = true;
+      client.streamingCallSettled = false;
+    }
     BlockingScope(): client(kj::none) {}
     BlockingScope(BlockingScope&& other): client(other.client) { other.client = kj::none; }
     KJ_DISALLOW_COPY(BlockingScope);
 
     ~BlockingScope() noexcept(false) {
       KJ_IF_SOME(c, client) {
+        if (!c.streamingCallSettled && c.brokenException == kj::none) {
+          c.brokenException = KJ_EXCEPTION(DISCONNECTED,
+              "A previous streaming call was canceled.");
+        }
         c.unblock();
       }
     }
@@ -880,7 +972,38 @@ private:
     kj::Maybe<LocalClient&> client;
   };
 
+  class PendingCall {
+    // Counts a call made through call() as pending until it is dispatched.
+
+  public:
+    PendingCall(LocalClient& client): client(client) { ++client.pendingCalls; }
+    PendingCall(PendingCall&& other): client(other.client) { other.client = kj::none; }
+    KJ_DISALLOW_COPY(PendingCall);
+    ~PendingCall() noexcept(false) { dispatched(); }
+
+    void dispatched() {
+      KJ_IF_SOME(c, client) {
+        --c.pendingCalls;
+        client = kj::none;
+      }
+    }
+
+  private:
+    kj::Maybe<LocalClient&> client;
+  };
+
+  uint pendingCalls = 0;
+  // Number of calls made through call() that are waiting in its evalLater() to be dispatched.
+
+  struct EmbargoLink: public kj::Refcounted {
+    // Lets the embargo in startResolveTask() reach us until we're destroyed.
+    explicit EmbargoLink(LocalClient& client): client(client) {}
+    kj::Maybe<LocalClient&> client;
+  };
+  kj::Maybe<kj::Own<EmbargoLink>> embargoLink;
+
   bool blocked = false;
+  bool streamingCallSettled = false;
   kj::Maybe<kj::Exception> brokenException;
   kj::Maybe<BlockedCall&> blockedCalls;
   kj::Maybe<BlockedCall&>* blockedCallsEnd = &blockedCalls;
@@ -901,7 +1024,8 @@ private:
     KJ_ASSERT(!blocked);
 
     KJ_IF_SOME(e, brokenException) {
-      // Previous streaming call threw, so everything fails from now on.
+      // Previous streaming call failed or was canceled, or capability was revoked, so everything
+      // fails from now on.
       return e.clone();
     }
 
@@ -913,9 +1037,24 @@ private:
       result.promise = r.wrap(kj::mv(result.promise));
     }
 
+    if (result.isStreaming) {
+      // Wrap streaming calls before `!result.allowCancellation`'s fork so that an uncancelable
+      // streaming call keeps blocking subsequent calls (and propagates any exception) even if the
+      // caller drops its promise.
+      result.promise = result.promise.then([this]() {
+        streamingCallSettled = true;
+      }, [this](kj::Exception&& e) {
+        streamingCallSettled = true;
+        if (brokenException == kj::none) {
+          brokenException = e.clone();
+        }
+        kj::throwRecoverableException(kj::mv(e));
+      }).attach(BlockingScope(*this));
+    }
+
     if (!result.allowCancellation) {
       // Make sure this call cannot be canceled by forking the promise and detaching one branch.
-      auto fork = result.promise.attach(kj::addRef(*this), context.addRef()).fork();
+      auto fork = result.promise.attach(addRefToThis(), context.addRef()).fork();
       result.promise = fork.addBranch();
       fork.addBranch().detach([](kj::Exception&&) {
         // Exception from canceled call is silently discarded. The caller should have waited for
@@ -923,15 +1062,7 @@ private:
       });
     }
 
-    if (result.isStreaming) {
-      return result.promise
-          .catch_([this](kj::Exception&& e) {
-        brokenException = e.clone();
-        kj::throwRecoverableException(kj::mv(e));
-      }).attach(BlockingScope(*this));
-    } else {
-      return kj::mv(result.promise);
-    }
+    return kj::mv(result.promise);
   }
 };
 
@@ -943,7 +1074,7 @@ Capability::Client Capability::Server::thisCap() {
   return Client(hook.addRef());
 }
 
-kj::Own<ClientHook> Capability::Client::makeLocalClient(kj::Own<Capability::Server>&& server) {
+kj::Rc<ClientHook> Capability::Client::makeLocalClient(kj::Own<Capability::Server>&& server) {
   KJ_IF_SOME(hook, server->thisHook) {
     // Use the existing hook. This is possible when the Server object is refcounted, hence allowing
     // `makeLocalClient()` to be called multiple times for the same Server.
@@ -954,15 +1085,15 @@ kj::Own<ClientHook> Capability::Client::makeLocalClient(kj::Own<Capability::Serv
         "can't create additional Clients for a Server whose existing Client is revocable");
     return hook.addRef();
   } else {
-    return kj::refcounted<LocalClient>(kj::mv(server));
+    return kj::rc<LocalClient>(kj::mv(server));
   }
 }
 
-kj::Own<ClientHook> Capability::Client::makeRevocableLocalClient(Capability::Server& server) {
+kj::Rc<ClientHook> Capability::Client::makeRevocableLocalClient(Capability::Server& server) {
   KJ_REQUIRE(server.thisHook == kj::none,
       "can't create revocable Client for Server that already has Clients pointing at it");
 
-  auto result = kj::refcounted<LocalClient>(
+  auto result = kj::rc<LocalClient>(
       kj::Own<Capability::Server>(&server, kj::NullDisposer::instance), true /* revocable */);
   return result;
 }
@@ -982,29 +1113,26 @@ void Capability::Client::revokeLocalClient(ClientHook& hook, kj::Exception&& e) 
   kj::downcast<LocalClient>(hook).revoke(kj::mv(e));
 }
 
-kj::Own<ClientHook> newLocalPromiseClient(kj::Promise<kj::Own<ClientHook>>&& promise) {
-  return kj::refcounted<QueuedClient>(kj::mv(promise));
+kj::Rc<ClientHook> newLocalPromiseClient(kj::Promise<kj::Rc<ClientHook>>&& promise) {
+  return kj::rc<QueuedClient>(kj::mv(promise));
 }
 
-kj::Own<PipelineHook> newLocalPromisePipeline(kj::Promise<kj::Own<PipelineHook>>&& promise) {
-  return kj::refcounted<QueuedPipeline>(kj::mv(promise));
+kj::Rc<PipelineHook> newLocalPromisePipeline(
+    kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>>&& promise) {
+  return kj::rc<QueuedPipeline>(kj::mv(promise));
 }
 
 // =======================================================================================
 
 namespace _ {  // private
 
-class PipelineBuilderHook final: public PipelineHook, public kj::Refcounted {
+class PipelineBuilderHook final: public PipelineHook {
 public:
   PipelineBuilderHook(uint firstSegmentWords)
       : message(firstSegmentWords),
         root(message.getRoot<AnyPointer>()) {}
 
-  kj::Own<PipelineHook> addRef() override {
-    return kj::addRef(*this);
-  }
-
-  kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
+  kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
     return root.asReader().getPipelinedCap(ops);
   }
 
@@ -1013,7 +1141,7 @@ public:
 };
 
 PipelineBuilderPair newPipelineBuilder(uint firstSegmentWords) {
-  auto hook = kj::refcounted<PipelineBuilderHook>(firstSegmentWords);
+  auto hook = kj::rc<PipelineBuilderHook>(firstSegmentWords);
   auto root = hook->root;
   return { root, kj::mv(hook) };
 }
@@ -1024,15 +1152,11 @@ PipelineBuilderPair newPipelineBuilder(uint firstSegmentWords) {
 
 namespace {
 
-class BrokenPipeline final: public PipelineHook, public kj::Refcounted {
+class BrokenPipeline final: public PipelineHook {
 public:
   BrokenPipeline(const kj::Exception& exception): exception(exception.clone()) {}
 
-  kj::Own<PipelineHook> addRef() override {
-    return kj::addRef(*this);
-  }
-
-  kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override;
+  kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override;
 
 private:
   kj::Exception exception;
@@ -1045,7 +1169,7 @@ public:
 
   RemotePromise<AnyPointer> send() override {
     return RemotePromise<AnyPointer>(exception.clone(),
-        AnyPointer::Pipeline(kj::refcounted<BrokenPipeline>(exception)));
+        AnyPointer::Pipeline(kj::rc<BrokenPipeline>(exception)));
   }
 
   kj::Promise<void> sendStreaming() override {
@@ -1053,14 +1177,14 @@ public:
   }
 
   AnyPointer::Pipeline sendForPipeline() override {
-    return AnyPointer::Pipeline(kj::refcounted<BrokenPipeline>(exception));
+    return AnyPointer::Pipeline(kj::rc<BrokenPipeline>(exception));
   }
 
   kj::Exception exception;
   MallocMessageBuilder message;
 };
 
-class BrokenClient final: public ClientHook, public kj::Refcounted {
+class BrokenClient final: public ClientHook {
 public:
   BrokenClient(const kj::Exception& exception, bool resolved, const void* brand)
       : ClientHook(brand), exception(exception.clone()), resolved(resolved) {}
@@ -1075,24 +1199,20 @@ public:
   }
 
   VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
-                              kj::Own<CallContextHook>&& context, CallHints hints) override {
-    return VoidPromiseAndPipeline { exception.clone(), kj::refcounted<BrokenPipeline>(exception) };
+                              kj::Rc<CallContextHook> context, CallHints hints) override {
+    return VoidPromiseAndPipeline { exception.clone(), kj::rc<BrokenPipeline>(exception) };
   }
 
   kj::Maybe<ClientHook&> getResolved() override {
     return kj::none;
   }
 
-  kj::Maybe<kj::Promise<kj::Own<ClientHook>>> whenMoreResolved() override {
+  kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
     if (resolved) {
       return kj::none;
     } else {
-      return kj::Promise<kj::Own<ClientHook>>(exception.clone());
+      return kj::Promise<kj::Rc<ClientHook>>(exception.clone());
     }
-  }
-
-  kj::Own<ClientHook> addRef() override {
-    return kj::addRef(*this);
   }
 
   kj::Maybe<int> getFd() override {
@@ -1109,28 +1229,28 @@ private:
   bool resolved;
 };
 
-kj::Own<ClientHook> BrokenPipeline::getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) {
-  return kj::refcounted<BrokenClient>(exception, false, &ClientHook::BROKEN_CAPABILITY_BRAND);
+kj::Rc<ClientHook> BrokenPipeline::getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) {
+  return kj::rc<BrokenClient>(exception, false, &ClientHook::BROKEN_CAPABILITY_BRAND);
 }
 
-kj::Own<ClientHook> newNullCap() {
+kj::Rc<ClientHook> newNullCap() {
   // A null capability, unlike other broken capabilities, is considered resolved.
-  return kj::refcounted<BrokenClient>("Called null capability.", true,
-                                      &ClientHook::NULL_CAPABILITY_BRAND);
+  return kj::rc<BrokenClient>("Called null capability.", true,
+                              &ClientHook::NULL_CAPABILITY_BRAND);
 }
 
 }  // namespace
 
-kj::Own<ClientHook> newBrokenCap(kj::StringPtr reason) {
-  return kj::refcounted<BrokenClient>(reason, false, &ClientHook::BROKEN_CAPABILITY_BRAND);
+kj::Rc<ClientHook> newBrokenCap(kj::StringPtr reason) {
+  return kj::rc<BrokenClient>(reason, false, &ClientHook::BROKEN_CAPABILITY_BRAND);
 }
 
-kj::Own<ClientHook> newBrokenCap(kj::Exception&& reason) {
-  return kj::refcounted<BrokenClient>(kj::mv(reason), false, &ClientHook::BROKEN_CAPABILITY_BRAND);
+kj::Rc<ClientHook> newBrokenCap(kj::Exception&& reason) {
+  return kj::rc<BrokenClient>(kj::mv(reason), false, &ClientHook::BROKEN_CAPABILITY_BRAND);
 }
 
-kj::Own<PipelineHook> newBrokenPipeline(kj::Exception&& reason) {
-  return kj::refcounted<BrokenPipeline>(kj::mv(reason));
+kj::Rc<PipelineHook> newBrokenPipeline(kj::Exception&& reason) {
+  return kj::rc<BrokenPipeline>(kj::mv(reason));
 }
 
 Request<AnyPointer, AnyPointer> newBrokenRequest(
@@ -1140,38 +1260,17 @@ Request<AnyPointer, AnyPointer> newBrokenRequest(
   return Request<AnyPointer, AnyPointer>(root, kj::mv(hook));
 }
 
-kj::Own<PipelineHook> getDisabledPipeline() {
-  class DisabledPipelineHook final: public PipelineHook {
-  public:
-    kj::Own<PipelineHook> addRef() override {
-      return kj::Own<PipelineHook>(this, kj::NullDisposer::instance);
-    }
-
-    kj::Own<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
-      return newBrokenCap(KJ_EXCEPTION(FAILED,
-          "caller specified noPromisePipelining hint, but then tried to pipeline"));
-    }
-
-    kj::Own<ClientHook> getPipelinedCap(kj::Array<PipelineOp>&& ops) override {
-      return newBrokenCap(KJ_EXCEPTION(FAILED,
-          "caller specified noPromisePipelining hint, but then tried to pipeline"));
-    }
-  };
-  static DisabledPipelineHook instance;
-  return instance.addRef();
-}
-
 // =======================================================================================
 
 ReaderCapabilityTable::ReaderCapabilityTable(
-    kj::Array<kj::Maybe<kj::Own<ClientHook>>> table)
+    kj::Array<kj::Maybe<kj::Rc<ClientHook>>> table)
     : table(kj::mv(table)) {
   setGlobalBrokenCapFactoryForLayoutCpp(brokenCapFactory);
 }
 
-kj::Maybe<kj::Own<ClientHook>> ReaderCapabilityTable::extractCap(uint index) {
+kj::Maybe<kj::Rc<ClientHook>> ReaderCapabilityTable::extractCap(uint index) {
   if (index < table.size()) {
-    return table[index].map([](kj::Own<ClientHook>& cap) { return cap->addRef(); });
+    return table[index].map([](kj::Rc<ClientHook>& cap) { return cap.addRef(); });
   } else {
     return kj::none;
   }
@@ -1181,24 +1280,22 @@ BuilderCapabilityTable::BuilderCapabilityTable() {
   setGlobalBrokenCapFactoryForLayoutCpp(brokenCapFactory);
 }
 
-kj::Maybe<kj::Own<ClientHook>> BuilderCapabilityTable::extractCap(uint index) {
+kj::Maybe<kj::Rc<ClientHook>> BuilderCapabilityTable::extractCap(uint index) {
   if (index < table.size()) {
-    return table[index].map([](kj::Own<ClientHook>& cap) { return cap->addRef(); });
+    return table[index].map([](kj::Rc<ClientHook>& cap) { return cap.addRef(); });
   } else {
     return kj::none;
   }
 }
 
-uint BuilderCapabilityTable::injectCap(kj::Own<ClientHook>&& cap) {
+uint BuilderCapabilityTable::injectCap(kj::Rc<ClientHook> cap) {
   uint result = table.size();
   table.add(kj::mv(cap));
   return result;
 }
 
 void BuilderCapabilityTable::dropCap(uint index) {
-  KJ_ASSERT(index < table.size(), "Invalid capability descriptor in message.") {
-    return;
-  }
+  KJ_ASSERT(index < table.size(), "Invalid capability descriptor in message.");
   table[index] = kj::none;
 }
 
@@ -1212,7 +1309,7 @@ Capability::Client CapabilityServerSetBase::addInternal(
   KJ_REQUIRE(server->thisHook == kj::none,
       "can't add Server to CapabilityServerSet when it already has Clients pointing to it");
 
-  return Capability::Client(kj::refcounted<LocalClient>(kj::mv(server), *this, ptr));
+  return Capability::Client(kj::rc<LocalClient>(kj::mv(server), *this, ptr));
 }
 
 kj::Promise<void*> CapabilityServerSetBase::getLocalServerInternal(Capability::Client& client) {
@@ -1241,7 +1338,7 @@ kj::Promise<void*> CapabilityServerSetBase::getLocalServerInternal(Capability::C
     // This hook is an unresolved promise. It might resolve eventually to a local server, so wait
     // for it.
     return p.attach(hook->addRef())
-        .then([this](kj::Own<ClientHook>&& resolved) {
+        .then([this](kj::Rc<ClientHook>&& resolved) {
       Capability::Client client(kj::mv(resolved));
       return getLocalServerInternal(client);
     });

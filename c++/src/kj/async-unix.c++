@@ -468,7 +468,7 @@ UnixEventPort::FdObserver::FdObserver(UnixEventPort& eventPort, int fd, uint fla
 }
 
 UnixEventPort::FdObserver::~FdObserver() noexcept(false) {
-  KJ_SYSCALL(epoll_ctl(eventPort.epollFd, EPOLL_CTL_DEL, fd, nullptr)) { break; }
+  KJ_DTOR_SYSCALL(epoll_ctl(eventPort.epollFd, EPOLL_CTL_DEL, fd, nullptr));
 }
 
 uint32_t UnixEventPort::FdObserver::getEpollEvents() {
@@ -626,9 +626,8 @@ bool UnixEventPort::wait() {
   }
 #endif
 
-  int timeout = timerImpl.timeoutToNextEvent(clock.now(), MILLISECONDS, int(maxValue))
-          .map([](uint64_t t) -> int { return t; })
-          .orDefault(-1);
+  int timeout = Maybe<int>(
+      timerImpl.timeoutToNextEvent(clock.now(), MILLISECONDS, int(maxValue))).orDefault(-1);
 
   struct epoll_event events[16];
   int n;
@@ -937,7 +936,7 @@ UnixEventPort::FdObserver::~FdObserver() noexcept(false) {
       // remove them then produces ENOENT. Let's ignore this.
       break;
     default:
-      KJ_FAIL_SYSCALL("kevent(remove events)", error);
+      KJ_DTOR_FAIL_SYSCALL("kevent(remove events)", error);
   }
 }
 
@@ -1054,7 +1053,7 @@ public:
     // we don't want to see again.
     struct kevent event;
     EV_SET(&event, signum, EVFILT_SIGNAL, EV_DELETE, 0, 0, nullptr);
-    KJ_SYSCALL(kevent(eventPort.kqueueFd, &event, 1, nullptr, 0, nullptr));
+    KJ_DTOR_SYSCALL(kevent(eventPort.kqueueFd, &event, 1, nullptr, 0, nullptr));
   }
 
   void tryConsumeSignal() {
@@ -1164,7 +1163,7 @@ public:
       // object.
       struct kevent event;
       EV_SET(&event, p, EVFILT_PROC, EV_DELETE, 0, 0, nullptr);
-      KJ_SYSCALL(kevent(eventPort.kqueueFd, &event, 1, nullptr, 0, nullptr));
+      KJ_DTOR_SYSCALL(kevent(eventPort.kqueueFd, &event, 1, nullptr, 0, nullptr));
 
       // We leak the zombie process here. The caller is responsible for doing its own waitpid().
     }
@@ -1596,10 +1595,8 @@ bool UnixEventPort::wait() {
   threadCapture = &capture;
   pthread_sigmask(SIG_UNBLOCK, &newMask, &originalMask);
 
-  pollContext.run(
-      timerImpl.timeoutToNextEvent(clock.now(), MILLISECONDS, int(maxValue))
-          .map([](uint64_t t) -> int { return t; })
-          .orDefault(-1));
+  pollContext.run(Maybe<int>(
+      timerImpl.timeoutToNextEvent(clock.now(), MILLISECONDS, int(maxValue))).orDefault(-1));
 
   pthread_sigmask(SIG_SETMASK, &originalMask, nullptr);
   threadCapture = nullptr;

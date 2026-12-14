@@ -89,24 +89,57 @@ private:
 #define KJ_EXPECT(cond, ...) \
   do { \
     [&](auto&& _kjCondition) { \
-      if (!_kjCondition) { \
-        KJ_INDIRECT_EXPAND(KJ_FAIL_EXPECT, \
-            ("failed: expected " #cond , _kjCondition, __VA_ARGS__)) \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
+        ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
+            KJ_PACKED_SITE_(#cond, "" KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, __VA_ARGS__); \
       } \
     }(::kj::_::MAGIC_ASSERT << cond); \
   } while (false);
+#define KJ_FAIL_EXPECT_AT(location, ...) \
+  KJ_INDIRECT_EXPAND(KJ_LOG_AT, (ERROR , (location), __VA_ARGS__))
+#define KJ_EXPECT_AT(cond, location, ...) \
+  do { \
+    [&](auto&& _kjCondition) { \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
+        ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
+            KJ_SITE_AT_((location), #cond, "" KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, __VA_ARGS__); \
+      } \
+    }(::kj::_::MAGIC_ASSERT << cond); \
+  } while (false)
 #else
 #define KJ_FAIL_EXPECT(...) \
   KJ_LOG(ERROR __VA_OPT__(,) __VA_ARGS__);
 #define KJ_EXPECT(cond, ...) \
   do { \
     [&](auto&& _kjCondition) { \
-      if (!_kjCondition) { \
-        KJ_FAIL_EXPECT("failed: expected " #cond, _kjCondition, ##__VA_ARGS__) \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
+        ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
+            KJ_PACKED_SITE_(#cond, KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, ##__VA_ARGS__); \
       } \
     }(::kj::_::MAGIC_ASSERT << cond); \
   } while (false);
+#define KJ_FAIL_EXPECT_AT(location, ...) \
+  KJ_LOG_AT(ERROR, (location) __VA_OPT__(,) __VA_ARGS__)
+#define KJ_EXPECT_AT(cond, location, ...) \
+  do { \
+    [&](auto&& _kjCondition) { \
+      if (!_kjCondition && ::kj::_::Debug::shouldLog(::kj::LogSeverity::ERROR)) { \
+        ::kj::_::Debug::logFailedCheck(::kj::LogSeverity::ERROR, \
+            KJ_SITE_AT_((location), #cond, KJ_STRINGIZE_(__VA_ARGS__)), \
+            _kjCondition, ##__VA_ARGS__); \
+      } \
+    }(::kj::_::MAGIC_ASSERT << cond); \
+  } while (false)
 #endif
+// KJ_EXPECT_AT and KJ_FAIL_EXPECT_AT are like KJ_EXPECT and KJ_FAIL_EXPECT, but report the
+// failure at `location`, a kj::SourceLocation, e.g. that of the caller of a test helper. Like
+// KJ_ASSERT, and unlike KJ_EXPECT, they are statements that need a trailing semicolon, so they
+// can be used in an unbraced if/else. `location` is evaluated once.
+//
+// The labels of KJ_EXPECT's and KJ_EXPECT_AT's arguments are their text after macro expansion.
 
 // TODO(msvc): cast results to void like non-MSVC versions do
 #if _MSC_VER && !defined(__clang__)

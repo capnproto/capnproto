@@ -59,15 +59,8 @@ namespace {
 KJ_TEST("HttpMethod parse / stringify") {
 #define TRY(name) \
   KJ_EXPECT(kj::str(HttpMethod::name) == #name); \
-  KJ_IF_SOME(parsed, tryParseHttpMethodAllowingConnect(#name)) { \
-    KJ_SWITCH_ONEOF(parsed) { \
-      KJ_CASE_ONEOF(method, HttpMethod) { \
-        KJ_EXPECT(method == HttpMethod::name); \
-      } \
-      KJ_CASE_ONEOF(method, HttpConnectMethod) { \
-        KJ_FAIL_EXPECT("http method parsed as CONNECT", #name); \
-      } \
-    } \
+  KJ_IF_SOME(parsed, tryParseHttpMethod(#name)) { \
+    KJ_EXPECT(parsed == HttpMethod::name); \
   } else { \
     KJ_FAIL_EXPECT("couldn't parse \"" #name "\" as HttpMethod"); \
   }
@@ -75,8 +68,10 @@ KJ_TEST("HttpMethod parse / stringify") {
   KJ_HTTP_FOR_EACH_METHOD(TRY)
 #undef TRY
 
-  // Make sure attempting to stringify an invalid value doesn't segfault
-  KJ_EXPECT_THROW(FAILED, kj::str(HttpMethod{101}));
+  // OTHER methods can only be created by HttpMethod::tryParse(), and out-of-range values (e.g. from
+  // a careless cast) are rejected rather than read out of bounds by name().
+  KJ_EXPECT_THROW(FAILED, (void)HttpMethod(HttpMethod::Known::OTHER));
+  KJ_EXPECT_THROW(FAILED, (void)HttpMethod(static_cast<HttpMethod::Known>(101)));
 
   KJ_EXPECT(tryParseHttpMethod("FOO") == kj::none);
   KJ_EXPECT(tryParseHttpMethod("") == kj::none);
@@ -84,10 +79,88 @@ KJ_TEST("HttpMethod parse / stringify") {
   KJ_EXPECT(tryParseHttpMethod("GE") == kj::none);
   KJ_EXPECT(tryParseHttpMethod("GET ") == kj::none);
   KJ_EXPECT(tryParseHttpMethod("get") == kj::none);
+  KJ_EXPECT(tryParseHttpMethod(kj::StringPtr("GET\0foo", 7)) == kj::none);
+  KJ_EXPECT(tryParseHttpMethod(kj::StringPtr("CONNECT\0", 8)) == kj::none);
 
-  KJ_EXPECT(KJ_ASSERT_NONNULL(tryParseHttpMethodAllowingConnect("CONNECT"))
-      .is<HttpConnectMethod>());
+  KJ_EXPECT(KJ_ASSERT_NONNULL(tryParseHttpMethod("CONNECT")) == HttpMethod::CONNECT);
   KJ_EXPECT(tryParseHttpMethod("connect") == kj::none);
+}
+
+KJ_TEST("HttpMethod::tryParse") {
+  // Every known method parses to its known constant, not to an OTHER method with the same name.
+#define TRY(name) \
+  { \
+    auto method = KJ_ASSERT_NONNULL(HttpMethod::tryParse(kj::StringPtr(#name))); \
+    KJ_EXPECT(method == HttpMethod::name, #name); \
+  }
+  KJ_HTTP_FOR_EACH_METHOD(TRY)
+#undef TRY
+
+  auto block = KJ_ASSERT_NONNULL(HttpMethod::tryParse("BLOCK"_kj));
+  KJ_EXPECT(block.known() == HttpMethod::Known::OTHER);
+  KJ_EXPECT(block.name() == "BLOCK"_kj);
+  KJ_EXPECT(kj::str(block) == "BLOCK");
+  KJ_EXPECT(block != HttpMethod::GET);
+  KJ_EXPECT(block == KJ_ASSERT_NONNULL(HttpMethod::tryParse("BLOCK"_kj)));
+  KJ_EXPECT(block.hashCode() == KJ_ASSERT_NONNULL(HttpMethod::tryParse("BLOCK"_kj)).hashCode());
+  KJ_EXPECT(block != KJ_ASSERT_NONNULL(HttpMethod::tryParse("BLOCKS"_kj)));
+  KJ_EXPECT(block != KJ_ASSERT_NONNULL(HttpMethod::tryParse("BLOC"_kj)));
+
+  // HttpMethod is a value type: copies keep the name, even after the original is gone.
+  kj::Maybe<HttpMethod> copy;
+  {
+    auto geolocation = KJ_ASSERT_NONNULL(HttpMethod::tryParse(kj::str("GEOLOCATION")));
+    copy = geolocation;
+  }
+  KJ_EXPECT(KJ_ASSERT_NONNULL(copy).name() == "GEOLOCATION"_kj);
+
+  // Method names are case-sensitive...
+  auto lowerBlock = KJ_ASSERT_NONNULL(HttpMethod::tryParse("block"_kj));
+  KJ_EXPECT(lowerBlock.name() == "block"_kj);
+  KJ_EXPECT(lowerBlock != block);
+
+  // ...even for a name that differs from a known method only in case.
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("get"_kj)).name() == "get"_kj);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("connect"_kj)).name() == "connect"_kj);
+
+  // Any RFC 9110 token is accepted, including names with characters a C++ identifier can't have.
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("M-SEARCH"_kj)).name() == "M-SEARCH"_kj);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("!#$%&'*+-.^_`|~09azAZ"_kj)).name() ==
+      "!#$%&'*+-.^_`|~09azAZ"_kj);
+
+  // The name need not be NUL-terminated.
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("GETX"_kj.first(3))) == HttpMethod::GET);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("PUTS"_kj.first(3))) == HttpMethod::PUT);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("BLOCKED"_kj.first(5))).name() == "BLOCK"_kj);
+
+  // A name that ends partway through a known one is a method of its own.
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("PROPFIND"_kj.first(3))).name() == "PRO"_kj);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("MKACTIVITY"_kj.first(5))).name() ==
+      "MKACT"_kj);
+
+  // Length limit.
+  auto longest = kj::str(kj::repeat('X', HttpMethod::MAX_NAME_SIZE));
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse(longest)).name() == longest.asArray());
+  KJ_EXPECT(HttpMethod::tryParse(kj::str(longest, "X")) == kj::none);
+
+  // CONNECT is a known method; a longer name that starts with it is not.
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("CONNECT"_kj)) == HttpMethod::CONNECT);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("CONNECTS"_kj)).name() == "CONNECTS"_kj);
+
+  // Invalid tokens.
+  KJ_EXPECT(HttpMethod::tryParse(""_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("GET "_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse(" GET"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("GE T"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("GET\r\nHost: evil"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("A/B"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("A:B"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("\x80"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse(kj::arrayPtr("A\0B", 3)) == kj::none);
+
+  // parse() is like tryParse(), but throws.
+  KJ_EXPECT(HttpMethod::parse("BLOCK"_kj) == block);
+  KJ_EXPECT_THROW_MESSAGE("invalid HTTP method", HttpMethod::parse("GE T"_kj));
 }
 
 KJ_TEST("HttpHeaderTable") {
@@ -308,6 +381,67 @@ KJ_TEST("HttpHeaders parse invalid") {
     KJ_EXPECT(protocolError.description == "Unrecognized request method.",
         protocolError.description);
     KJ_EXPECT(protocolError.rawContent.asChars() == input);
+  }
+}
+
+KJ_TEST("HttpHeaders parse requests with other methods") {
+  auto table = HttpHeaderTable::Builder().build();
+
+  // Rejected by default.
+  {
+    HttpHeaders headers(*table);
+    auto input = kj::heapString("BLOCK /foo HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    auto protocolError = headers.tryParseRequest(input).get<HttpHeaders::ProtocolError>();
+    KJ_EXPECT(protocolError.statusCode == 501);
+    KJ_EXPECT(protocolError.description == "Unrecognized request method.",
+        protocolError.description);
+  }
+
+  // Accepted when allowed.
+  {
+    HttpHeaders headers(*table);
+    auto input = kj::heapString("BLOCK /foo HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    auto request = headers.tryParseRequest(input, true).get<HttpHeaders::Request>();
+    KJ_EXPECT(request.method.known() == HttpMethod::Known::OTHER);
+    KJ_EXPECT(request.method.name() == "BLOCK"_kj);
+    KJ_EXPECT(request.url == "/foo");
+    KJ_EXPECT(KJ_ASSERT_NONNULL(headers.get(HttpHeaderId::HOST)) == "example.com");
+  }
+
+  // A known method followed by more token characters is a different, OTHER method.
+  {
+    HttpHeaders headers(*table);
+    auto input = kj::heapString("GETX /foo HTTP/1.1\r\n\r\n");
+    auto request = headers.tryParseRequest(input, true).get<HttpHeaders::Request>();
+    KJ_EXPECT(request.method.known() == HttpMethod::Known::OTHER);
+    KJ_EXPECT(request.method.name() == "GETX"_kj);
+  }
+
+  // Known methods, including CONNECT, parse the same as when OTHER methods aren't allowed.
+  {
+    HttpHeaders headers(*table);
+    auto input = kj::heapString("GET /foo HTTP/1.1\r\n\r\n");
+    auto request = headers.tryParseRequest(input, true).get<HttpHeaders::Request>();
+    KJ_EXPECT(request.method == HttpMethod::GET);
+  }
+  {
+    HttpHeaders headers(*table);
+    auto input = kj::heapString("CONNECT example.com:443 HTTP/1.1\r\n\r\n");
+    auto request = headers.tryParseRequestOrConnect(input, true)
+        .get<HttpHeaders::ConnectRequest>();
+    KJ_EXPECT(request.authority == "example.com:443");
+  }
+
+  // Methods that aren't valid tokens, or are too long, are still rejected.
+  for (auto text: {"BL/OCK /foo HTTP/1.1\r\n\r\n"_kj,
+                   "BL\x80OCK /foo HTTP/1.1\r\n\r\n"_kj,
+                   " /foo HTTP/1.1\r\n\r\n"_kj,
+                   "ABCDEFGHIJABCDEFGHIJABCDEFGHIJABC /foo HTTP/1.1\r\n\r\n"_kj}) {
+    KJ_CONTEXT(text);
+    HttpHeaders headers(*table);
+    auto input = kj::heapString(text);
+    auto protocolError = headers.tryParseRequest(input, true).get<HttpHeaders::ProtocolError>();
+    KJ_EXPECT(protocolError.statusCode == 501);
   }
 }
 
@@ -1218,7 +1352,7 @@ KJ_TEST("HttpClient canceled write") {
     auto client = newHttpClient(table, *pipe.ends[0]);
 
     auto body = kj::heapArray<byte>(4096);
-    memset(body.begin(), 0xcf, body.size());
+    body.asPtr().fill(0xcf);
 
     auto req = client->request(HttpMethod::POST, "/", HttpHeaders(table), uint64_t(4096));
 
@@ -1561,6 +1695,166 @@ KJ_TEST("HttpServer requests") {
         testCase.method == HttpMethod::HEAD ? HEAD_RESPONSE : RESPONSE,
         KJ_HTTP_TEST_CREATE_2PIPE);
   }
+}
+
+KJ_TEST("HttpClient and HttpServer handle other methods") {
+  auto block = KJ_ASSERT_NONNULL(HttpMethod::tryParse("BLOCK"_kj));
+
+  // An OTHER method's request body is framed by its headers, like any other method's, so requests
+  // can be pipelined after it.
+  const HttpTestCase testCases[] = {
+    {
+      {
+        "BLOCK /foo HTTP/1.1\r\n"
+        "Content-Length: 6\r\n"
+        "\r\n"
+        "grault",
+
+        block, "/foo", {}, uint64_t(6), { "grault" },
+      },
+      {
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 7\r\n"
+        "\r\n"
+        "foo bar",
+
+        200, "OK", {}, 7, { "foo bar" }
+      },
+    },
+    {
+      {
+        "GET / HTTP/1.1\r\n"
+        "\r\n",
+
+        HttpMethod::GET, "/", {}, uint64_t(0), {},
+      },
+      {
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 5\r\n"
+        "\r\n"
+        "corge",
+
+        200, "OK", {}, 5, { "corge" }
+      },
+    },
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+
+  // The client sends OTHER methods as-is.
+  for (auto& testCase: testCases) {
+    KJ_CONTEXT(testCase.request.raw);
+    testHttpClientRequest(waitScope, testCase.request, KJ_HTTP_TEST_CREATE_2PIPE);
+  }
+
+  // The server passes them to the service when allowed.
+  {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    HttpHeaderTable table;
+    TestHttpService service(testCases, table);
+    HttpServerSettings settings;
+    settings.allowOtherMethods = true;
+    HttpServer server(timer, table, service, settings);
+
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    for (auto& testCase: testCases) {
+      KJ_CONTEXT(testCase.request.raw, testCase.response.raw);
+      pipe.ends[1]->write(testCase.request.raw.asBytes()).wait(waitScope);
+      expectRead(*pipe.ends[1], testCase.response.raw).wait(waitScope);
+    }
+
+    pipe.ends[1]->shutdownWrite();
+    listenTask.wait(waitScope);
+
+    KJ_EXPECT(service.getRequestCount() == kj::size(testCases));
+  }
+
+  // By default, the server rejects them without calling the service.
+  {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    HttpHeaderTable table;
+    TestHttpService service(testCases, table);
+    HttpServer server(timer, table, service);
+
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    pipe.ends[1]->write(testCases[0].request.raw.asBytes()).wait(waitScope);
+    expectRead(*pipe.ends[1],
+        "HTTP/1.1 501 Not Implemented\r\n"
+        "Connection: close\r\n"
+        "Content-Length: 35\r\n"
+        "Content-Type: text/plain\r\n"
+        "\r\n"
+        "ERROR: Unrecognized request method."_kj).wait(waitScope);
+
+    listenTask.wait(waitScope);
+
+    KJ_EXPECT(service.getRequestCount() == 0);
+  }
+}
+
+KJ_TEST("HttpServer gives a response body to every method but exactly HEAD") {
+  // Method names are case-sensitive, so "head" is a different method than HEAD, and the response to
+  // it has a body like any other.
+  auto head = KJ_ASSERT_NONNULL(HttpMethod::tryParse("head"_kj));
+
+  const HttpTestCase testCases[] = {
+    {
+      {
+        "head /foo HTTP/1.1\r\n"
+        "\r\n",
+
+        head, "/foo", {}, uint64_t(0), {},
+      },
+      {
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 3\r\n"
+        "\r\n"
+        "foo",
+
+        200, "OK", {}, 3, { "foo" }
+      },
+    },
+    {
+      {
+        "HEAD /foo HTTP/1.1\r\n"
+        "\r\n",
+
+        HttpMethod::HEAD, "/foo", {}, uint64_t(0), {},
+      },
+      {
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 3\r\n"
+        "\r\n",
+
+        200, "OK", {}, 3, { "foo" }
+      },
+    },
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  HttpHeaderTable table;
+  TestHttpService service(testCases, table);
+  HttpServerSettings settings;
+  settings.allowOtherMethods = true;
+  HttpServer server(timer, table, service, settings);
+  auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+  for (auto& testCase: testCases) {
+    KJ_CONTEXT(testCase.request.raw, testCase.response.raw);
+    pipe.ends[1]->write(testCase.request.raw.asBytes()).wait(waitScope);
+    expectRead(*pipe.ends[1], testCase.response.raw).wait(waitScope);
+  }
+
+  pipe.ends[1]->shutdownWrite();
+  listenTask.wait(waitScope);
+
+  KJ_EXPECT(service.getRequestCount() == kj::size(testCases));
 }
 
 KJ_TEST("HttpServer responses") {
@@ -2303,6 +2597,216 @@ KJ_TEST("WebSocket unexpected RSV bits") {
   assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV bits"_kjc);
 }
 
+KJ_TEST("WebSocket RSV1 on control frame") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none, kj::none, errorCatcher);
+
+  byte DATA[] = {
+    // Ping frame with FIN and RSV1 (per-message-compressed) set. RSV1 is only valid on the first
+    // frame of a data message. On a control frame it caused the payload buffer to be allocated
+    // four bytes larger than the payload actually written into it, and the whole buffer -- trailing
+    // uninitialized bytes included -- was echoed back to the peer in the Pong reply.
+    0xC9, 0x05, 'h', 'e', 'l', 'l', 'o'
+  };
+
+  auto rawCloseMessage = kj::heapArray<kj::byte>(256);
+  auto clientTask = client->write(DATA).then([&]() {
+    return client->tryRead(rawCloseMessage.begin(), 2, rawCloseMessage.size());
+  });
+
+  auto serverTask = server->receive()
+      .then([](auto&& m) { KJ_FAIL_EXPECT("expected the frame to be rejected"); },
+            [](kj::Exception&& ex) {})
+      .eagerlyEvaluate(nullptr);
+
+  // Check the reply first: on unfixed builds the server replies with a Pong whose payload is
+  // longer than the Ping we sent, rather than closing the connection.
+  auto nread = clientTask.wait(waitScope);
+  assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV1"_kjc);
+
+  serverTask.wait(waitScope);
+  KJ_ASSERT(errorCatcher.errors.size() == 1);
+  KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+}
+
+KJ_TEST("WebSocket RSV1 on continuation frame") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none, kj::none, errorCatcher);
+
+  byte DATA[] = {
+    0x01, 0x03, 'a', 'b', 'c',  // Text frame, not FIN
+    0xC0, 0x03, 'd', 'e', 'f',  // Continuation frame with FIN and RSV1 set
+  };
+
+  auto rawCloseMessage = kj::heapArray<kj::byte>(256);
+  auto clientTask = client->write(DATA).then([&]() {
+    return client->tryRead(rawCloseMessage.begin(), 2, rawCloseMessage.size());
+  });
+
+  {
+    bool gotException = false;
+    auto serverTask = server->receive().then([](auto&& m) {},
+        [&gotException](kj::Exception&& ex) { gotException = true; });
+    serverTask.wait(waitScope);
+    KJ_ASSERT(gotException);
+    KJ_ASSERT(errorCatcher.errors.size() == 1);
+    KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+  }
+
+  auto nread = clientTask.wait(waitScope);
+  assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV1"_kjc);
+}
+
+#if KJ_HAS_ZLIB
+KJ_TEST("WebSocket RSV1 on close frame with compression enabled") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none,
+      CompressionParameters {}, errorCatcher);
+
+  byte DATA[] = {
+    // Close frame with FIN and RSV1 set, status code 1000 and reason "bye". Unfixed builds
+    // over-allocate by four bytes, so the reason string handed to the application is four bytes
+    // of uninitialized heap longer than what the peer actually sent.
+    0xC8, 0x05, 0x03, 0xE8, 'b', 'y', 'e'
+  };
+
+  auto rawCloseMessage = kj::heapArray<kj::byte>(256);
+  auto clientTask = client->write(DATA).then([&]() {
+    return client->tryRead(rawCloseMessage.begin(), 2, rawCloseMessage.size());
+  });
+
+  {
+    bool gotException = false;
+    auto serverTask = server->receive().then([](auto&& m) {},
+        [&gotException](kj::Exception&& ex) { gotException = true; });
+    serverTask.wait(waitScope);
+    KJ_ASSERT(gotException);
+    KJ_ASSERT(errorCatcher.errors.size() == 1);
+    KJ_ASSERT(errorCatcher.errors[0].statusCode == 1002);
+  }
+
+  auto nread = clientTask.wait(waitScope);
+  assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, "RSV1"_kjc);
+}
+#endif // KJ_HAS_ZLIB
+
+void expectWebSocketControlError(kj::ArrayPtr<const byte> frame, kj::StringPtr reason,
+    kj::Maybe<CompressionParameters> compression) {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+  WebSocketErrorCatcher errorCatcher;
+  auto client = kj::mv(pipe.ends[0]);
+  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none,
+      kj::mv(compression), errorCatcher);
+
+  bool gotException = false;
+  auto serverTask = server->receive().then([](auto&&) {},
+      [&](kj::Exception&&) { gotException = true; });
+  // A rejected header need not consume any payload, so the write may remain pending.
+  auto clientWrite = client->write(frame);
+  auto rawCloseMessage = kj::heapArray<byte>(129);
+  size_t closeSize = reason.size() + 4;
+  auto clientRead = client->tryRead(rawCloseMessage.begin(), closeSize, closeSize);
+  serverTask.wait(waitScope);
+  KJ_ASSERT(gotException);
+  KJ_ASSERT(errorCatcher.errors.size() == 1);
+  KJ_EXPECT(errorCatcher.errors[0].statusCode == 1002);
+  auto nread = clientRead.wait(waitScope);
+  assertContainsWebSocketClose(rawCloseMessage.first(nread), 1002, reason);
+}
+
+void doWebSocketInvalidControlTest(kj::Maybe<CompressionParameters> compression) {
+  for (byte opcode = 8; opcode <= 10; ++opcode) {
+    const byte compressed[] = {
+      static_cast<byte>(0xc0 | opcode), 0x04, 'd', 'a', 't', 'a',
+    };
+    expectWebSocketControlError(compressed,
+        "Received frame had RSV1 set on a control or continuation frame", compression);
+    // With no payload available, rejection must happen from the header alone.
+    expectWebSocketControlError(kj::arrayPtr(compressed).first(2),
+        "Received frame had RSV1 set on a control or continuation frame", compression);
+
+    byte oversized[130] = {};
+    oversized[0] = 0x80 | opcode;
+    oversized[1] = 126;
+    oversized[3] = 126;
+    expectWebSocketControlError(oversized,
+        "Received control frame with payload larger than 125 bytes", compression);
+    expectWebSocketControlError(kj::arrayPtr(oversized).first(4),
+        "Received control frame with payload larger than 125 bytes", compression);
+  }
+}
+
+KJ_TEST("WebSocket rejects compressed and oversized control frames without compression") {
+  doWebSocketInvalidControlTest(kj::none);
+}
+
+#if KJ_HAS_ZLIB
+KJ_TEST("WebSocket rejects compressed and oversized control frames with compression") {
+  doWebSocketInvalidControlTest(CompressionParameters{});
+}
+
+KJ_TEST("WebSocket control frames between compressed fragments retain their exact payload") {
+  for (bool splitPayload: {false, true}) {
+    for (size_t pingSize: {size_t(0), size_t(3), size_t(125)}) {
+      KJ_HTTP_TEST_SETUP_IO;
+      auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+      auto client = kj::mv(pipe.ends[0]);
+      auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none, CompressionParameters{});
+
+      // The compressed message is the RFC 7692 example "Hello". Interleaved control frames
+      // retain their own payload length and do not use the data message's trailer storage.
+      const byte firstFragment[] = {0x41, 0x03, 0xf2, 0x48, 0xcd};
+      const byte pongAndLastFragment[] = {
+        0x8a, 0x03, 'b', 'a', 'r',
+        0x80, 0x04, 0xc9, 0xc9, 0x07, 0x00,
+      };
+      kj::Vector<byte> data;
+      data.addAll(kj::arrayPtr(firstFragment));
+      data.add(0x89);
+      data.add(static_cast<byte>(pingSize));
+      for (auto i: kj::zeroTo(pingSize)) data.add(static_cast<byte>(i));
+      data.addAll(kj::arrayPtr(pongAndLastFragment));
+
+      auto serverTask = server->receive();
+      auto clientWrite = client->write(data.asPtr().first(splitPayload ? 7 : data.size()));
+      if (splitPayload) {
+        KJ_ASSERT(!serverTask.poll(waitScope));
+        clientWrite.wait(waitScope);
+        clientWrite = client->write(data.asPtr().slice(7));
+      }
+      auto message = serverTask.wait(waitScope);
+      KJ_ASSERT(message.is<kj::String>());
+      KJ_EXPECT(message.get<kj::String>() == "Hello");
+      clientWrite.wait(waitScope);
+
+      // A following close also verifies that no extra bytes follow the declared PONG payload.
+      auto closeTask = server->close(1000, "");
+      kj::Vector<byte> expected;
+      expected.add(0x8a);
+      expected.add(static_cast<byte>(pingSize));
+      for (auto i: kj::zeroTo(pingSize)) expected.add(static_cast<byte>(i));
+      const byte close[] = {0x88, 0x02, 0x03, 0xe8};
+      expected.addAll(kj::arrayPtr(close));
+      expectRead(*client, expected.asPtr()).wait(waitScope);
+      closeTask.wait(waitScope);
+    }
+  }
+}
+#endif  // KJ_HAS_ZLIB
+
 KJ_TEST("WebSocket unexpected continuation frame") {
   KJ_HTTP_TEST_SETUP_IO;
   auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
@@ -2705,22 +3209,23 @@ KJ_TEST("WebSocket multiple ping outside of send") {
 
 KJ_TEST("WebSocket ping received during pong send") {
   KJ_HTTP_TEST_SETUP_IO;
-  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
 
-  auto client = kj::mv(pipe.ends[0]);
-  auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  auto upPipe = newOneWayPipe();
+  auto downPipe = newOneWayPipe();
+  InputOutputPair client(kj::mv(downPipe.in), kj::mv(upPipe.out));
+  auto server = newWebSocket(kj::heap<InputOutputPair>(kj::mv(upPipe.in), kj::mv(downPipe.out)),
+      kj::none);
 
-  // Send a very large ping so that sending the pong takes a while. Then send a second ping
-  // immediately after.
-  byte PREFIX[] = { 0x89, 0x7f, 0, 0, 0, 0, 0, 8, 0, 0 };
-  auto bigString = kj::strArray(kj::repeat("12345678"_kj, 65536), "");
+  // The unbuffered output pipe keeps the first PONG pending while the second PING is received.
+  byte PREFIX[] = { 0x89, 125 };
+  auto payload = kj::strArray(kj::repeat("12345"_kj, 25), "");
   byte POSTFIX[] = {
     0x89, 0x03, 'f', 'o', 'o',
     0x81, 0x03, 'b', 'a', 'r',
   };
 
-  kj::ArrayPtr<const byte> parts[] = {PREFIX, bigString.asBytes(), POSTFIX};
-  auto clientTask = client->write(parts);
+  kj::ArrayPtr<const byte> parts[] = {PREFIX, payload.asBytes(), POSTFIX};
+  auto clientTask = client.write(parts);
 
   {
     auto message = server->receive().wait(waitScope);
@@ -2728,12 +3233,12 @@ KJ_TEST("WebSocket ping received during pong send") {
     KJ_EXPECT(message.get<kj::String>() == "bar");
   }
 
-  byte EXPECTED1[] = { 0x8A, 0x7f, 0, 0, 0, 0, 0, 8, 0, 0 };
-  expectRead(*client, EXPECTED1).wait(waitScope);
-  expectRead(*client, bigString).wait(waitScope);
+  byte EXPECTED1[] = { 0x8A, 125 };
+  expectRead(client, EXPECTED1).wait(waitScope);
+  expectRead(client, payload).wait(waitScope);
 
   byte EXPECTED2[] = { 0x8A, 0x03, 'f', 'o', 'o' };
-  expectRead(*client, EXPECTED2).wait(waitScope);
+  expectRead(client, EXPECTED2).wait(waitScope);
 
   clientTask.wait(waitScope);
 }
@@ -4779,6 +5284,10 @@ KJ_TEST("HttpServer threw exception") {
   KJ_EXPECT(text.startsWith("HTTP/1.1 500 Internal Server Error"), text);
 }
 
+static constexpr size_t MAX_CHUNK_HEADER_SIZE = 32;
+// Mirrors MAX_CHUNK_HEADER_SIZE in http.c++: the room a request head must leave in the header
+// buffer for reading chunked body sizes after it.
+
 KJ_TEST("HttpServer bad requests") {
   struct TestCase {
     kj::StringPtr request;
@@ -4789,6 +5298,17 @@ KJ_TEST("HttpServer bad requests") {
   static auto hugeHeaderRequest = kj::str(
     "GET /foo/bar HTTP/1.1\r\n",
     "Host: ", kj::strArray(kj::repeat("0", 1024 * 1024), ""), "\r\n",
+    "\r\n");
+
+  // A head must end at least MAX_CHUNK_HEADER_SIZE bytes before the 150 KiB limit. The request
+  // line, "Host: ", and the two line breaks take 26 bytes.
+  static auto maxHeaderRequest = kj::str(
+    "GET / HTTP/1.1\r\n",
+    "Host: ", kj::strArray(kj::repeat("0", 150 * 1024 - MAX_CHUNK_HEADER_SIZE - 26), ""), "\r\n",
+    "\r\n");
+  static auto overMaxHeaderRequest = kj::str(
+    "GET / HTTP/1.1\r\n",
+    "Host: ", kj::strArray(kj::repeat("0", 150 * 1024 - MAX_CHUNK_HEADER_SIZE - 25), ""), "\r\n",
     "\r\n");
 
   static TestCase testCases[] {
@@ -4840,6 +5360,29 @@ KJ_TEST("HttpServer bad requests") {
           "ERROR: header too large."_kj,
       .expectWriteError = true,
     },
+    {
+      // a head ending MAX_CHUNK_HEADER_SIZE bytes before the limit is accepted
+      .request = maxHeaderRequest,
+      .expectedResponse =
+          "HTTP/1.1 500 Internal Server Error\r\n"
+          "Connection: close\r\n"
+          "Content-Length: 51\r\n"
+          "Content-Type: text/plain\r\n"
+          "\r\n"
+          "ERROR: The HttpService did not generate a response."_kj,
+    },
+    {
+      // a head ending less than MAX_CHUNK_HEADER_SIZE bytes before the limit is rejected
+      .request = overMaxHeaderRequest,
+      .expectedResponse =
+          "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+          "Connection: close\r\n"
+          "Content-Length: 24\r\n"
+          "Content-Type: text/plain\r\n"
+          "\r\n"
+          "ERROR: header too large."_kj,
+      .expectWriteError = true,
+    },
   };
 
   KJ_HTTP_TEST_SETUP_IO;
@@ -4853,6 +5396,8 @@ KJ_TEST("HttpServer bad requests") {
     BrokenHttpService service;
     HttpServer server(timer, table, service, {
       .canceledUploadGraceBytes = 1024 * 1024,
+      // A limit that isn't a power of two, to check that it is enforced exactly.
+      .maxHeaderSize = 150 * 1024,
     });
 
     auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
@@ -4874,6 +5419,71 @@ KJ_TEST("HttpServer bad requests") {
     } catch (...) {
       KJ_EXPECT(testCase.expectWriteError, "write error wasn't expected");
     }
+  }
+}
+
+KJ_TEST("HttpServer reads a chunked body after a head near the size limit") {
+  static constexpr size_t MAX_HEADER_SIZE = 150 * 1024;
+
+  class BodySizeService final: public HttpService {
+  public:
+    explicit BodySizeService(HttpHeaderTable& table): table(table) {}
+
+    kj::Promise<void> request(
+        HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+        kj::AsyncInputStream& requestBody, Response& response) override {
+      auto body = co_await requestBody.readAllText();
+      auto text = kj::str(body.size());
+      auto stream = response.send(200, "OK", HttpHeaders(table), text.size());
+      co_await stream->write(text.asBytes());
+    }
+
+  private:
+    HttpHeaderTable& table;
+  };
+
+  auto makeRequest = [](size_t headSize, size_t chunkSize) {
+    auto prefix = "POST / HTTP/1.1\r\nHost: "_kj;
+    auto suffix = "\r\nTransfer-Encoding: chunked\r\n\r\n"_kj;
+    return kj::str(
+        prefix, kj::strArray(kj::repeat("0", headSize - prefix.size() - suffix.size()), ""),
+        suffix, kj::hex(chunkSize), "\r\n", kj::strArray(kj::repeat("x", chunkSize), ""),
+        "\r\n0\r\n\r\n");
+  };
+
+  struct TestCase {
+    size_t headSize;
+    size_t chunkSize;
+  };
+
+  static TestCase testCases[] {
+    // The head ends as close to the limit as it may, leaving exactly enough room for chunk sizes.
+    { MAX_HEADER_SIZE - MAX_CHUNK_HEADER_SIZE, 5 },
+    // The head is well under the limit, but body bytes sent with it fill the buffer up to the
+    // limit.
+    { 140 * 1024, 20000 },
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  auto& timer = io.provider->getTimer();
+
+  for (auto testCase : testCases) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+    HttpHeaderTable table;
+    BodySizeService service(table);
+    HttpServer server(timer, table, service, {
+      .maxHeaderSize = MAX_HEADER_SIZE,
+    });
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    auto request = makeRequest(testCase.headSize, testCase.chunkSize);
+    pipe.ends[1]->write(request.asBytes()).wait(waitScope);
+    pipe.ends[1]->shutdownWrite();
+    auto response = pipe.ends[1]->readAllText().wait(waitScope);
+    KJ_EXPECT(response.startsWith("HTTP/1.1 200 OK\r\n"), testCase.headSize, response);
+    KJ_EXPECT(response.endsWith(kj::str("\r\n\r\n", testCase.chunkSize)), testCase.headSize,
+        response);
   }
 }
 
@@ -8584,6 +9194,61 @@ KJ_TEST("CONNECT pipelined via an adapter (reject)") {
   KJ_ASSERT(rejectCalled);
   KJ_ASSERT(failedAsExpected);
   KJ_ASSERT(text == "ok");
+}
+
+KJ_TEST("HttpServer can suspend and resume a CONNECT request") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  HttpHeaderTable table;
+  // This HttpService will not actually be used, because we're passing a factory in to
+  // listenHttpCleanDrain().
+  HangingHttpService service;
+  ConnectEchoService echoService(table);
+  HttpServer server(timer, table, service);
+
+  bool suspend = true;
+  kj::Maybe<HttpServer::SuspendedRequest> suspendedRequest;
+  auto factory = [&](HttpServer::SuspendableRequest& sr) -> kj::Maybe<kj::Own<HttpService>> {
+    KJ_EXPECT(sr.method == HttpMethod::CONNECT);
+    KJ_EXPECT(sr.url == "example.org:443");
+    if (suspend) {
+      suspendedRequest = sr.suspend();
+      return kj::none;
+    }
+    return kj::Own<HttpService>(&echoService, kj::NullDisposer::instance);
+  };
+
+  auto suspendPromise = server.listenHttpCleanDrain(*pipe.ends[0], factory);
+  pipe.ends[1]->write("CONNECT example.org:443 HTTP/1.1\r\n\r\nhello"_kjb).wait(waitScope);
+  KJ_EXPECT(!suspendPromise.wait(waitScope));
+  KJ_ASSERT(suspendedRequest != kj::none);
+
+  // The resumed request reaches connect().
+  suspend = false;
+  auto listenPromise = server.listenHttpCleanDrain(
+      *pipe.ends[0], factory, kj::mv(suspendedRequest));
+  pipe.ends[1]->shutdownWrite();
+
+  expectRead(*pipe.ends[1],
+             "HTTP/1.1 200 OK\r\n"
+             "\r\n"
+             "hello"_kj).wait(waitScope);
+
+  KJ_EXPECT(!listenPromise.wait(waitScope));
+  KJ_EXPECT(echoService.connectCount == 1);
+}
+
+KJ_TEST("HttpClient refuses CONNECT in request()") {
+  KJ_HTTP_TEST_SETUP_IO;
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  HttpHeaderTable table;
+  auto client = newHttpClient(table, *pipe.ends[0]);
+
+  KJ_EXPECT_THROW_MESSAGE("use connect() for CONNECT requests",
+      client->request(HttpMethod::CONNECT, "example.org:443", HttpHeaders(table)));
 }
 
 struct HttpRangeTestCase {

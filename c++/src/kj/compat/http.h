@@ -32,7 +32,8 @@
 //   string literals, with lookups being array-index-based, not map-based. To make this possible,
 //   the application announces what headers it cares about in advance, in order to assign numeric
 //   values to them.
-// - Methods are identified by an enum.
+// - Common methods are identified by ID rather than by string (see HttpMethod), though any method
+//   can be represented.
 
 #include <kj/string.h>
 #include <kj/vector.h>
@@ -46,7 +47,7 @@ KJ_BEGIN_HEADER
 
 namespace kj {
 
-#define KJ_HTTP_FOR_EACH_METHOD(MACRO) \
+#define KJ_HTTP_FOR_EACH_REQUEST_METHOD(MACRO) \
   MACRO(GET) \
   MACRO(HEAD) \
   MACRO(POST) \
@@ -57,8 +58,6 @@ namespace kj {
   MACRO(OPTIONS) \
   MACRO(TRACE) \
   /* standard methods */ \
-  /* */ \
-  /* (CONNECT is intentionally omitted since it should be handled specially in HttpServer) */ \
   \
   MACRO(COPY) \
   MACRO(LOCK) \
@@ -87,29 +86,91 @@ namespace kj {
   /* https://www.ietf.org/archive/id/draft-ietf-httpbis-safe-method-w-body-05.html */ \
   MACRO(BAN) \
   /* Non-standard method name requested by a Cloudflare customer. */
+// Every method except CONNECT.
 
-enum class HttpMethod {
-  // Enum of known HTTP methods.
+#define KJ_HTTP_FOR_EACH_METHOD(MACRO) \
+  KJ_HTTP_FOR_EACH_REQUEST_METHOD(MACRO) \
+  MACRO(CONNECT)
+// CONNECT is dispatched to connect(), never request(). It's listed last to keep the values of the
+// other methods stable.
+
+class HttpMethod {
+  // An HTTP request method.
   //
-  // We use an enum rather than a string to allow for faster parsing and switching and to reduce
-  // ambiguity.
+  // The methods listed in KJ_HTTP_FOR_EACH_METHOD are "known": each has a constant, such as
+  // `HttpMethod::GET`, and known methods are compared by ID. `tryParse()` can also produce a
+  // method that isn't listed; its `known()` is `Known::OTHER`, and its name is stored inline.
 
+public:
+  enum class Known: uint8_t {
 #define DECLARE_METHOD(id) id,
-KJ_HTTP_FOR_EACH_METHOD(DECLARE_METHOD)
+    KJ_HTTP_FOR_EACH_METHOD(DECLARE_METHOD)
 #undef DECLARE_METHOD
+
+    OTHER
+    // Use `name()` to find out which method this is.
+  };
+
+#define DECLARE_METHOD(id) static const HttpMethod id;
+  KJ_HTTP_FOR_EACH_METHOD(DECLARE_METHOD)
+#undef DECLARE_METHOD
+
+  explicit constexpr HttpMethod(Known id): id(id) {
+    if (id >= Known::OTHER) throwInvalidKnown();
+  }
+  // `id` must be one of the methods listed in KJ_HTTP_FOR_EACH_METHOD, not `OTHER` or an
+  // out-of-range value. Explicit so that `method == Known::OTHER` doesn't compile, rather than
+  // throwing; compare `method.known()`.
+
+  static constexpr size_t MAX_NAME_SIZE = 32;
+  // The longest method name `tryParse()` accepts. An OTHER method's name is stored inline, so this
+  // bounds the size of every HttpMethod. Every method in IANA's HTTP Method Registry is shorter.
+
+  static kj::Maybe<HttpMethod> tryParse(kj::ArrayPtr<const char> name);
+  // Parses any method name that is a valid token per RFC 9110 and is at most MAX_NAME_SIZE
+  // characters. Method names are case-sensitive, so "get" is an OTHER method, not
+  // HttpMethod::GET.
+
+  static HttpMethod parse(kj::ArrayPtr<const char> name);
+  // Like tryParse(), but throws if the name is not accepted.
+
+  constexpr Known known() const { return id; }
+  // Which known method this is, or OTHER. Use this to switch over methods.
+
+  kj::ArrayPtr<const char> name() const KJ_LIFETIMEBOUND;
+  // The method's name as it appears on the wire, e.g. "GET".
+
+  inline bool operator==(const HttpMethod& other) const {
+    return id == other.id && (id != Known::OTHER || nameText.asPtr() == other.nameText.asPtr());
+  }
+
+  uint hashCode() const;
+
+private:
+  Known id;
+  kj::CappedArray<char, MAX_NAME_SIZE> nameText{0};
+  // The name of an OTHER method. Empty for known methods.
+
+  explicit HttpMethod(kj::ArrayPtr<const char> otherName);
+
+  static kj::Maybe<HttpMethod> consumeOther(kj::ArrayPtr<const char>& text);
+  // Consumes a method name at the start of `text` as an OTHER method. The name must not be a
+  // listed method: on "GET" this would make an OTHER method that isn't HttpMethod::GET.
+
+  friend kj::Maybe<HttpMethod> consumeHttpMethod(
+      kj::ArrayPtr<const char>& text, bool allowOtherMethods);
+
+  [[noreturn]] static void throwInvalidKnown();
 };
 
-struct HttpConnectMethod {};
-// CONNECT is handled specially and separately from the other HttpMethods.
+#define DEFINE_METHOD(id) inline constexpr HttpMethod HttpMethod::id{HttpMethod::Known::id};
+KJ_HTTP_FOR_EACH_METHOD(DEFINE_METHOD)
+#undef DEFINE_METHOD
 
-kj::StringPtr KJ_STRINGIFY(HttpMethod method);
-kj::StringPtr KJ_STRINGIFY(HttpConnectMethod method);
+kj::ArrayPtr<const char> KJ_STRINGIFY(const HttpMethod& method);
 kj::Maybe<HttpMethod> tryParseHttpMethod(kj::StringPtr name);
-kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> tryParseHttpMethodAllowingConnect(
-    kj::StringPtr name);
-// Like tryParseHttpMethod but, as the name suggests, explicitly allows for the CONNECT
-// method. Added as a separate function instead of modifying tryParseHttpMethod to avoid
-// breaking API changes in existing uses of tryParseHttpMethod.
+// Parses only the methods listed in KJ_HTTP_FOR_EACH_METHOD. See HttpMethod::tryParse() to accept
+// any method.
 
 class HttpHeaderTable;
 
@@ -431,8 +492,10 @@ public:
   using ResponseOrProtocolError = kj::OneOf<Response, ProtocolError>;
   using RequestConnectOrProtocolError = kj::OneOf<Request, ConnectRequest, ProtocolError>;
 
-  RequestOrProtocolError tryParseRequest(kj::ArrayPtr<char> content);
-  RequestConnectOrProtocolError tryParseRequestOrConnect(kj::ArrayPtr<char> content);
+  RequestOrProtocolError tryParseRequest(kj::ArrayPtr<char> content,
+                                         bool allowOtherMethods = false);
+  RequestConnectOrProtocolError tryParseRequestOrConnect(kj::ArrayPtr<char> content,
+                                                         bool allowOtherMethods = false);
   ResponseOrProtocolError tryParseResponse(kj::ArrayPtr<char> content);
 
   // Parse an HTTP header blob and add all the headers to this object.
@@ -443,6 +506,8 @@ public:
   // The parse is performed with zero copies: The callee clobbers `content` with '\0' characters
   // to split it into a bunch of shorter strings. The caller must keep `content` valid until the
   // `HttpHeaders` is destroyed, or pass it to `takeOwnership()`.
+  //
+  // `allowOtherMethods` has the same meaning as HttpServerSettings::allowOtherMethods.
 
   bool tryParse(kj::ArrayPtr<char> content);
   // Like tryParseRequest()/tryParseResponse(), but don't expect any request/response line.
@@ -1269,6 +1334,11 @@ struct HttpServerSettings {
   // above two values -- if they hit either one, we'll close the socket, but if the request
   // completes, we'll let the connection stay open to handle more requests.
 
+  size_t maxHeaderSize = 128 * 1024;
+  // Maximum size, in bytes, of a request's head: the request line and all of the headers. A
+  // request with a larger head, or one that ends too close to the limit to leave room for reading
+  // chunked body sizes, gets a 431 response.
+
   kj::Maybe<HttpServerErrorHandler&> errorHandler = kj::none;
   // Customize how client protocol errors and service application exceptions are handled by the
   // HttpServer. If null, HttpServerErrorHandler's default implementation will be used.
@@ -1285,6 +1355,10 @@ struct HttpServerSettings {
     AUTOMATIC_COMPRESSION, // Will perform compression parameter negotiation if client requests it.
   };
   WebSocketCompressionMode webSocketCompressionMode = NO_COMPRESSION;
+
+  bool allowOtherMethods = false;
+  // If true, a method not listed in KJ_HTTP_FOR_EACH_METHOD that HttpMethod::tryParse() accepts is
+  // passed to the HttpService. Otherwise, such requests get 501 Not Implemented.
 };
 
 class HttpServerErrorHandler {
@@ -1397,7 +1471,7 @@ public:
     // Nothing, this is an opaque type.
 
   private:
-    SuspendedRequest(kj::Array<byte>, kj::ArrayPtr<byte>, kj::OneOf<HttpMethod, HttpConnectMethod>, kj::StringPtr, HttpHeaders);
+    SuspendedRequest(kj::Array<byte>, kj::ArrayPtr<byte>, HttpMethod, kj::StringPtr, HttpHeaders);
 
     kj::Array<byte> buffer;
     // A buffer containing at least the request's method, URL, and headers, and possibly content
@@ -1407,7 +1481,7 @@ public:
     // Pointer to the end of the request headers. If this has a non-zero length, then our buffer
     // contains additional content, presumably the head of the request body.
 
-    kj::OneOf<HttpMethod, HttpConnectMethod> method;
+    HttpMethod method;
     kj::StringPtr url;
     HttpHeaders headers;
     // Parsed request front matter. `url` and `headers` both store pointers into `buffer`.
@@ -1471,7 +1545,7 @@ class HttpServer::SuspendableRequest {
   // Interface passed to the SuspendableHttpServiceFactory parameter of listenHttpCleanDrain().
 
 public:
-  kj::OneOf<HttpMethod,HttpConnectMethod> method;
+  HttpMethod method;
   kj::StringPtr url;
   const HttpHeaders& headers;
   // Parsed request front matter, so the implementer can decide whether to suspend the request.
@@ -1486,7 +1560,7 @@ public:
 
 private:
   explicit SuspendableRequest(
-      Connection& connection, kj::OneOf<HttpMethod, HttpConnectMethod> method, kj::StringPtr url, const HttpHeaders& headers)
+      Connection& connection, HttpMethod method, kj::StringPtr url, const HttpHeaders& headers)
       : method(method), url(url), headers(headers), connection(connection) {}
   KJ_DISALLOW_COPY_AND_MOVE(SuspendableRequest);
 

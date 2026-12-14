@@ -258,6 +258,7 @@ typedef unsigned char byte;
 
 #if defined(_MSC_VER) && !__clang__
 #define KJ_NORETURN(prototype) __declspec(noreturn) prototype
+#define KJ_USED
 #define KJ_UNUSED
 #define KJ_WARN_UNUSED_RESULT
 // TODO(msvc): KJ_WARN_UNUSED_RESULT can use _Check_return_ on MSVC, but it's a prefix, so
@@ -265,6 +266,7 @@ typedef unsigned char byte;
 //   Similarly, KJ_UNUSED could use __pragma(warning(suppress:...)), but again that's a prefix.
 #else
 #define KJ_NORETURN(prototype) prototype __attribute__((noreturn))
+#define KJ_USED __attribute__((used))
 #define KJ_UNUSED __attribute__((unused))
 #define KJ_WARN_UNUSED_RESULT __attribute__((warn_unused_result))
 #endif
@@ -354,25 +356,40 @@ typedef unsigned char byte;
 
 namespace _ {  // private
 
-KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message = nullptr));
+struct PackedSite {
+  // Where a check is, packed into one string literal by KJ_PACKED_SITE_: the file, line, condition
+  // (empty if none) and the names of the macro's arguments, each followed by a NUL. The failure
+  // path passes one pointer rather than four arguments, and since the literal contains no
+  // pointers, it doesn't need to be relocated when the program is loaded, unlike a struct of
+  // pointers in static storage. All checks but the _AT macros of kj/debug.h use one.
+  //
+  // KJ_LOG, KJ_EXCEPTION and KJ_CONTEXT pass the file and line separately instead: they have no
+  // static struct to replace, and the literal would have its own copy of the file name (as it
+  // contains NULs, it isn't merged with `__FILE__`), costing more .rodata than it saves .text.
+  const char* text;
+};
 
+KJ_NORETURN(void inlineRequireFailure(PackedSite site, const char* message = nullptr));
+KJ_NORETURN(void inlineRequireFailure(PackedSite site, const char* message, size_t arg1));
 KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message, size_t arg1));
-
+    PackedSite site, const char* message, size_t arg1, size_t arg2));
 KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message, size_t arg1, size_t arg2));
-
-KJ_NORETURN(void inlineRequireFailure(
-    const char* file, int line, const char* expectation, const char* macroArgs,
-    const char* message, size_t arg1, size_t arg2, size_t arg3));
+    PackedSite site, const char* message, size_t arg1, size_t arg2, size_t arg3));
 
 KJ_NORETURN(void unreachable());
 
 }  // namespace _ (private)
+
+#define KJ_PACKED_SITE_(condition, macroArgs) \
+  (::kj::_::PackedSite { \
+    __FILE__ "\0" KJ_STRINGIZE_(__LINE__) "\0" condition "\0" macroArgs })
+// The location of a check as a kj::_::PackedSite. `condition` must be a string literal, empty if
+// there is none.
+
+#define KJ_STRINGIZE_(...) KJ_STRINGIZE_IMPL_(__VA_ARGS__)
+#define KJ_STRINGIZE_IMPL_(...) #__VA_ARGS__
+// The text of the arguments after macro expansion, as a string literal, e.g. the line number in
+// KJ_PACKED_SITE_. Variadic, so that the arguments may contain commas.
 
 #if _MSC_VER && !defined(__clang__) && (!defined(_MSVC_TRADITIONAL) || _MSVC_TRADITIONAL)
 #define KJ_MSVC_TRADITIONAL_CPP 1
@@ -392,11 +409,11 @@ KJ_NORETURN(void unreachable());
 #if KJ_MSVC_TRADITIONAL_CPP
 #define KJ_IREQUIRE(condition, ...) \
     if (KJ_LIKELY(condition)); else ::kj::_::inlineRequireFailure( \
-        __FILE__, __LINE__, #condition, "" #__VA_ARGS__, __VA_ARGS__)
+        KJ_PACKED_SITE_(#condition, "" #__VA_ARGS__), __VA_ARGS__)
 #else
 #define KJ_IREQUIRE(condition, ...) \
     if (KJ_LIKELY(condition)); else ::kj::_::inlineRequireFailure( \
-        __FILE__, __LINE__, #condition, #__VA_ARGS__, ##__VA_ARGS__)
+        KJ_PACKED_SITE_(#condition, #__VA_ARGS__), ##__VA_ARGS__)
 #endif
 // Version of KJ_REQUIRE() which is safe to use in headers that are #included by users.  Used to
 // check preconditions inside inline methods.  Unlike KJ_REQUIRE(), it does not require including
@@ -1256,6 +1273,7 @@ struct MaybeTraits {
   // convertible to T, define:
   //   static constexpr bool convertingConstructor = true;
   // The constructor will be implicit when U→T is implicit, explicit when U→T is explicit.
+  // The assignment operator only accepts U when U→T is implicit.
   // By default (when not defined), these do not exist.
   //
   // Understanding when this is needed:
@@ -1342,12 +1360,17 @@ concept AssignableFrom = requires(T& a, U&& b) { a = kj::fwd<U>(b); };
 // Concept: T has an assignment operator that accepts U&&.
 
 template <typename T, typename U>
-concept ConstructibleFrom = requires(U&& u) { T(kj::fwd<U>(u)); };
-// Concept: T has a constructor that accepts U&&.
+concept ConstructibleFrom = __is_constructible(T, U);
+// Concept: T can be direct-initialized from U&&, i.e. `T t(kj::fwd<U>(u));` is well-formed.
 
 template <typename T, typename U>
-concept NoThrowConstructibleFrom = requires(U&& u) {
-  T(kj::fwd<U>(u));
+concept ImplicitlyConstructibleFrom = requires(U&& u) {
+  { CanConvert_<T>::sfinae(kj::fwd<U>(u)) } -> SameAs<int>;
+};
+// Concept: U&& implicitly converts to T, excluding explicit constructors and conversion operators.
+
+template <typename T, typename U>
+concept NoThrowConstructibleFrom = ConstructibleFrom<T, U> && requires(U&& u) {
   requires noexcept(new ((void*)nullptr, _::PlacementNew()) T(kj::fwd<U>(u)));
 };
 // Concept: T has a noexcept constructor that accepts U&&.
@@ -1360,6 +1383,68 @@ constexpr bool isNoThrowMoveConstructible() {
   if constexpr (isReference<T>()) return true;
   else return _::NoThrowConstructibleFrom<T, U>;
 }
+
+namespace _ {  // private
+
+template <typename T>
+T implicitlyConvert(T value) noexcept;
+// Declared only. A call in an unevaluated operand performs exactly the implicit conversion of its
+// argument to T.
+
+template <typename T, typename U>
+concept ProjectsToPointer = ImplicitlyConstructibleFrom<T, U> ||
+    requires(U&& u) { { kj::fwd<U>(u).operator T() } -> SameAs<T>; };
+// Concept: U&& converts to the pointer type T either implicitly or through an explicit conversion
+// operator of U. Other direct-initializations may convert U to an intermediate temporary and
+// construct T from that, leaving T pointing at an object that dies with the conversion.
+
+template <typename T, typename U>
+constexpr bool isNoThrowProjectionToPointer() {
+  if constexpr (ImplicitlyConstructibleFrom<T, U>) {
+    return noexcept(implicitlyConvert<T>(instance<U&&>()));
+  } else {
+    return noexcept(instance<U&&>().operator T());
+  }
+}
+
+template <typename T, typename U>
+constexpr inline T projectToPointer(U&& u) noexcept(isNoThrowProjectionToPointer<T, U>()) {
+  // Performs exactly the conversion that ProjectsToPointer<T, U> accepted.
+  if constexpr (ImplicitlyConstructibleFrom<T, U>) {
+    return kj::fwd<U>(u);
+  } else {
+    return kj::fwd<U>(u).operator T();
+  }
+}
+
+template <typename T, typename U>
+concept PointerSafeConstructibleFrom = ConstructibleFrom<T, U> &&
+    (!isPointerType<T>() || ProjectsToPointer<RemoveConst<T>, U>);
+// Concept: like ConstructibleFrom, except that a pointer type T must satisfy ProjectsToPointer.
+
+template <typename T, typename U>
+constexpr inline decltype(auto) pointerSafeSource(U&& u) {
+  // The argument from which to direct-initialize a T that satisfies
+  // PointerSafeConstructibleFrom<T, U>: u itself, or the pointer that u projects to.
+  if constexpr (isPointerType<T>()) {
+    return projectToPointer<RemoveConst<T>>(kj::fwd<U>(u));
+  } else {
+    return kj::fwd<U>(u);
+  }
+}
+
+template <typename T, typename U>
+constexpr bool isNoThrowPointerSafeConstructible() {
+  // Whether constructing T from pointerSafeSource<T>(U&&) cannot throw.
+  if constexpr (isPointerType<T>()) {
+    return isNoThrowProjectionToPointer<RemoveConst<T>, U>() &&
+        isNoThrowMoveConstructible<T, RemoveConst<T>>();
+  } else {
+    return isNoThrowMoveConstructible<T, U>();
+  }
+}
+
+}  // namespace _ (private)
 
 template <typename T>
 concept Cloneable = requires(T& value) { value.clone(); };
@@ -1483,22 +1568,6 @@ public:
   inline NullableValue(const T& t)
       : isSet(true) {
     ctor(value, t);
-  }
-  template <typename U>
-  inline NullableValue(NullableValue<U>&& other)
-      : isSet(other != nullptr) {
-    // Written in terms of public API, in case U is niche-optimized.
-    if (isSet) {
-      ctor(value, kj::mv(*other));
-    }
-  }
-  template <typename U>
-  inline NullableValue(const NullableValue<U>& other)
-      : isSet(other != nullptr) {
-    // Written in terms of public API, in case U is niche-optimized.
-    if (isSet) {
-      ctor(value, *other);
-    }
   }
   template <typename U>
     requires _::ConstructibleFrom<T, U>
@@ -1691,24 +1760,6 @@ public:
     return value;
   }
 
-  template <typename U>
-  inline NullableValue(NullableValue<U>&& other) {
-    // Written in terms of public API, in case U is non-niche-optimized.
-    if (other != nullptr) {
-      ctor(value, kj::mv(*other));
-    } else {
-      initNone(&value);
-    }
-  }
-  template <typename U>
-  inline NullableValue(const NullableValue<U>& other) {
-    // Written in terms of public API, in case U is non-niche-optimized.
-    if (other != nullptr) {
-      ctor(value, *other);
-    } else {
-      initNone(&value);
-    }
-  }
   template <typename U>
     requires _::ConstructibleFrom<T, U>
   inline NullableValue(U&& other): value(kj::fwd<U>(other)) {}
@@ -1947,6 +1998,20 @@ inline Maybe<T> some(T&& t) { return Maybe<T>(kj::mv(t)); }
 template <typename T>
 class Maybe {
   // A T, or nullptr.
+  //
+  // Maybe<U> converts to Maybe<T> when U can construct T; the conversion is implicit iff U → T is.
+  // This applies to all types, not only pointer types. A pointer type T (see PointerTraits) must
+  // be produced implicitly or by an explicit conversion operator of U, since other constructions
+  // may build it from a temporary; see ProjectsToPointer. Lvalue sources convert
+  // from U& (or const U& for const sources); moving converts from U&& and clears the source.
+  // Constructing from a moved Maybe<U&> copies from the referent instead of moving it, then clears
+  // the reference. Assignment from a moved Maybe<U&> also clears the reference; see the assignment
+  // operator notes below.
+  // Empty sources produce empty results without invoking the conversion.
+  //
+  // These conversions do not extend the lifetime of borrowed data. For example, converting a
+  // Maybe<String> to Maybe<StringPtr> borrows from the original String; do not move the owner
+  // into such a conversion, since it would be destroyed and leave the pointer dangling.
 
 public:
   Maybe(): ptr(nullptr) {}
@@ -1958,30 +2023,45 @@ public:
   Maybe(Maybe& other): ptr(other.ptr) {}
 
   template <typename U>
-  Maybe(Maybe<U>&& other) noexcept(isNoThrowMoveConstructible<T, U>()) {
+    requires _::PointerSafeConstructibleFrom<T, U>
+  explicit(!_::ImplicitlyConstructibleFrom<T, U>)
+  Maybe(Maybe<U>&& other) noexcept(_::isNoThrowPointerSafeConstructible<T, U>()) {
     KJ_IF_SOME(val, kj::mv(other)) {
-      ptr.emplaceInit(kj::mv(val));
+      ptr.emplaceInit(_::pointerSafeSource<T>(kj::mv(val)));
     }
   }
   template <typename U>
+    requires _::PointerSafeConstructibleFrom<T, U&>
+  explicit(!_::ImplicitlyConstructibleFrom<T, U&>)
   Maybe(Maybe<U&>&& other) {
     KJ_IF_SOME(val, other) {
-      ptr.emplaceInit(val);
+      ptr.emplaceInit(_::pointerSafeSource<T>(val));
       other = kj::none;
     }
   }
   template <typename U>
+    requires _::PointerSafeConstructibleFrom<T, U&>
+  explicit(!_::ImplicitlyConstructibleFrom<T, U&>)
+  Maybe(Maybe<U>& other) {
+    KJ_IF_SOME(val, other) {
+      ptr.emplaceInit(_::pointerSafeSource<T>(val));
+    }
+  }
+  template <typename U>
+    requires _::PointerSafeConstructibleFrom<T, const U&>
+  explicit(!_::ImplicitlyConstructibleFrom<T, const U&>)
   Maybe(const Maybe<U>& other) {
     KJ_IF_SOME(val, other) {
-      ptr.emplaceInit(val);
+      ptr.emplaceInit(_::pointerSafeSource<T>(val));
     }
   }
 
   template <typename U>
     requires _::HasConvertingConstructorFlag<T> &&  // Only when MaybeTraits<T> opts in
-             _::ConstructibleFrom<T, U>
-  explicit(!canConvert<U&&, T>())  // Implicit when U→T is implicit, explicit otherwise
-  Maybe(U&& value) noexcept(isNoThrowMoveConstructible<T, U>()): ptr(kj::fwd<U>(value)) {}
+             _::PointerSafeConstructibleFrom<T, U>
+  explicit(!_::ImplicitlyConstructibleFrom<T, U>)  // Follow the underlying conversion's explicitness
+  Maybe(U&& value) noexcept(_::isNoThrowPointerSafeConstructible<T, U>())
+      : ptr(_::pointerSafeSource<T>(kj::fwd<U>(value))) {}
   // Converting constructor: allows constructing Maybe<T> from a U that is convertible to T.
   // Only exists when MaybeTraits<T>::convertingConstructor is true.
   // Implicit when U is implicitly convertible to T, explicit otherwise.
@@ -2052,10 +2132,15 @@ public:
   //
   // operator=(T&&/T&/const T&) delegates directly to NullableValue::operator=(U&&).
   //
-  // operator=(Maybe&&/const Maybe&/Maybe<U>&&/const Maybe<U>&) uses KJ_IF_SOME to extract
+  // operator=(Maybe&&/const Maybe&/Maybe<U>&&/Maybe<U>&/const Maybe<U>&) uses KJ_IF_SOME to extract
   // the source value, then delegates to NullableValue::operator=(U&&). For the move variants,
   // KJ_IF_SOME goes through NullableValue's move constructor, which clears the source to a
-  // well-defined empty state.
+  // well-defined empty state. Assigning from a moved Maybe<U&> moves from the referent when T is
+  // implicitly constructible from it (otherwise it copies from the referent), and clears the source
+  // reference before assigning, so the source is cleared even if it lives inside *this's value.
+  //
+  // Converting assignments from Maybe<U> require U → T to be implicit, matching the implicit
+  // converting constructors. For explicit conversions, construct first: `m = Maybe<T>(other)`.
   //
   // emplace() and operator=(kj::none) are NOT safe against reentrant access from T's destructor.
   // If T's destructor may reentrantly access the enclosing Maybe, use a pattern that goes through
@@ -2095,6 +2180,7 @@ public:
   }
 
   template <typename U>
+    requires (!isReference<U>()) && _::ImplicitlyConstructibleFrom<T, U&&>
   Maybe& operator=(Maybe<U>&& other) {
     KJ_IF_SOME(val, kj::mv(other)) {
       ptr = kj::mv(val);
@@ -2104,6 +2190,36 @@ public:
     return *this;
   }
   template <typename U>
+    requires _::ImplicitlyConstructibleFrom<T, U&&> || _::ImplicitlyConstructibleFrom<T, U&>
+  Maybe& operator=(Maybe<U&>&& other) {
+    // A moved Maybe<U&> moves from the referent, preserving its constness, or copies from it if
+    // T can't be constructed from an rvalue. Either way, the source reference is cleared.
+    KJ_IF_SOME(val, other) {
+      // Clear the source first: it may live inside *this's value, which assignment may destroy.
+      // `val` refers to the referent, not to `other`, so it remains valid.
+      other = kj::none;
+      if constexpr (_::ImplicitlyConstructibleFrom<T, U&&>) {
+        ptr = kj::mv(val);
+      } else {
+        ptr = val;
+      }
+    } else {
+      ptr = nullptr;
+    }
+    return *this;
+  }
+  template <typename U>
+    requires _::ImplicitlyConstructibleFrom<T, U&>
+  Maybe& operator=(Maybe<U>& other) {
+    KJ_IF_SOME(val, other) {
+      ptr = val;
+    } else {
+      ptr = nullptr;
+    }
+    return *this;
+  }
+  template <typename U>
+    requires _::ImplicitlyConstructibleFrom<T, const U&>
   Maybe& operator=(const Maybe<U>& other) {
     KJ_IF_SOME(val, other) {
       ptr = val;
@@ -2115,14 +2231,16 @@ public:
 
   template <typename U>
     requires _::HasConvertingConstructorFlag<T> &&  // Only when MaybeTraits<T> opts in
-             _::ConstructibleFrom<T, U>
+             _::ImplicitlyConstructibleFrom<T, U>
   Maybe& operator=(U&& value) {
     // Delegate to NullableValue::operator=(U&&).
     ptr = kj::fwd<U>(value);
     return *this;
   }
-  // Converting assignment: allows assigning a U that is convertible to T.
+  // Converting assignment: allows assigning a U that is implicitly convertible to T.
   // Only exists when MaybeTraits<T>::convertingConstructor is true.
+  // Like the converting constructor, this follows the underlying conversion's explicitness;
+  // for explicit conversions, construct first: `m = T(value)`.
   //
   // Note: This converting assignment operator may be preferred over the copy assignment operator
   // for Maybe<T>-derived types. See the longer note on the converting constructor for a deeper
@@ -3442,7 +3560,7 @@ constexpr bool isDisallowedInCoroutine() {
 template<typename T, typename = EnableIf<KJ_HAS_TRIVIAL_CONSTRUCTOR(T)>>
 inline void memzero(T& t) {
   // Zero-initialize memory region belonging to t. Type-safe wrapper around `memset`.
-  memset(&t, 0, sizeof(T));
+  memset(&t, 0, sizeof(T));  // NOLINT(*-ban-memset)
 }
 
 namespace _ {

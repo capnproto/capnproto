@@ -41,11 +41,13 @@
 #include "function.h"
 #include "main.h"
 #include <stdlib.h>
+#include <string.h>
 #include <exception>
 #include <new>
 #include <signal.h>
 #include <stdint.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #endif
 #include "io.h"
@@ -60,6 +62,38 @@
 #if (__linux__ && __GLIBC__ && !__UCLIBC__) || __APPLE__
 #define KJ_HAS_BACKTRACE 1
 #include <execinfo.h>
+#endif
+
+#if __linux__ && KJ_HAS_BACKTRACE && \
+    (KJ_HAS_COMPILER_FEATURE(address_sanitizer) || defined(__SANITIZE_ADDRESS__) || \
+     KJ_HAS_COMPILER_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__))
+// ASan and TSan intercept backtrace().
+#define KJ_BACKTRACE_INTERCEPTED 1
+#else
+#define KJ_BACKTRACE_INTERCEPTED 0
+#endif
+
+#ifndef KJ_BACKTRACE_WITH_UNWINDER
+// The sanitizers' backtrace() interceptor takes a scratch buffer from the sanitizer's internal
+// allocator, under a spin lock that a thread cannot take twice. A signal handler that traces a
+// thread interrupted while it held that lock, as it briefly does in every backtrace() call, would
+// spin forever. So under ASan we call the unwinder directly, as glibc's backtrace() does,
+// bypassing the interceptor.
+//
+// TSan delivers crash signals such as SIGSEGV at once too, but doing so under TSan isn't safe in
+// the first place: the handler's instrumented code takes a TSan lock that the interrupted thread
+// may hold, so it can deadlock before it gets here. Define this to 1 to bypass the interceptor
+// anyway, or to 0 to keep it under ASan.
+#if __linux__ && KJ_HAS_BACKTRACE && \
+    (KJ_HAS_COMPILER_FEATURE(address_sanitizer) || defined(__SANITIZE_ADDRESS__))
+#define KJ_BACKTRACE_WITH_UNWINDER 1
+#else
+#define KJ_BACKTRACE_WITH_UNWINDER 0
+#endif
+#endif
+
+#if KJ_BACKTRACE_WITH_UNWINDER
+#include <unwind.h>
 #endif
 
 #if _WIN32 || __CYGWIN__
@@ -235,9 +269,25 @@ struct PipePair {
 };
 
 PipePair raiiPipe() {
+  // The pipes are close-on-exec so that a subprocess started concurrently by another thread does
+  // not inherit them. If it did, it would hold the write end of this subprocess's stdin open, so
+  // this subprocess would never see EOF. Two threads symbolizing at once could then each wait
+  // forever for a subprocess that is waiting on the other thread's.
   int fds[2]{};
-  KJ_SYSCALL(pipe(fds));
+#if __linux__ && !__BIONIC__
+  KJ_SYSCALL(pipe2(fds, O_CLOEXEC));
   return PipePair { OwnFd(fds[0]), OwnFd(fds[1]) };
+#else
+  // A subprocess that another thread forks between pipe() and fcntl() still inherits the pipe,
+  // and this subprocess won't see EOF until that one exits. If the other thread is symbolizing
+  // too, it made its own pipes close-on-exec before forking, so this thread's subprocess doesn't
+  // inherit them in turn, and the two threads can't deadlock.
+  KJ_SYSCALL(pipe(fds));
+  PipePair result { OwnFd(fds[0]), OwnFd(fds[1]) };
+  KJ_SYSCALL(fcntl(result.readEnd, F_SETFD, FD_CLOEXEC));
+  KJ_SYSCALL(fcntl(result.writeEnd, F_SETFD, FD_CLOEXEC));
+  return result;
+#endif
 }
 
 // A simple subprocess wrapper with in/out pipes.
@@ -263,6 +313,9 @@ struct Subprocess {
       // redirect stdin & stdout
       KJ_SYSCALL(dup2(in.readEnd, 0));
       KJ_SYSCALL(dup2(out.writeEnd, 1));
+      // If a pipe end already had the target number, dup2() leaves it as is, i.e. close-on-exec.
+      KJ_SYSCALL(fcntl(0, F_SETFD, 0));
+      KJ_SYSCALL(fcntl(1, F_SETFD, 0));
 
       KJ_SYSCALL_HANDLE_ERRORS(execvp(argv[0], const_cast<char**>(argv))) {
         case ENOENT:
@@ -383,6 +436,49 @@ String stringifyStackTraceWithLlvm(ArrayPtr<void* const> trace) {
 
 #endif
 
+#if KJ_BACKTRACE_WITH_UNWINDER
+namespace {
+
+struct UnwinderTrace {
+  ArrayPtr<void*> space;
+  size_t size = 0;
+  bool skippedOwnFrame = false;
+  _Unwind_Word lastCfa = 0;
+};
+
+_Unwind_Reason_Code addUnwinderFrame(_Unwind_Context* context, void* arg) {
+  auto& trace = *static_cast<UnwinderTrace*>(arg);
+  if (!trace.skippedOwnFrame) {
+    // The first frame is unwinderBacktrace() itself, which backtrace() wouldn't report either.
+    trace.skippedOwnFrame = true;
+    return _URC_NO_REASON;
+  }
+
+  auto ip = reinterpret_cast<void*>(_Unwind_GetIP(context));
+  auto cfa = _Unwind_GetCFA(context);
+  if (trace.size > 0 && trace.space[trace.size - 1] == ip && trace.lastCfa == cfa) {
+    // Like backtrace(), stop if the unwinder isn't making progress.
+    return _URC_END_OF_STACK;
+  }
+  trace.space[trace.size++] = ip;
+  trace.lastCfa = cfa;
+  return trace.size == trace.space.size() ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+
+KJ_NOINLINE size_t unwinderBacktrace(ArrayPtr<void*> space) {
+  // Equivalent to backtrace(space.begin(), space.size()), without the ASan interceptor.
+  UnwinderTrace trace{.space = space};
+  _Unwind_Backtrace(&addUnwinderFrame, &trace);
+  if (trace.size > 1 && trace.space[trace.size - 1] == nullptr) {
+    // Like backtrace(), drop the null address the unwinder reports above _start.
+    --trace.size;
+  }
+  return trace.size;
+}
+
+}  // namespace
+#endif
+
 bool isStackTraceSupported() {
 #if KJ_USE_WIN32_DBGHELP || KJ_HAS_BACKTRACE
   return true;
@@ -407,7 +503,11 @@ KJ_NOINLINE ArrayPtr<void* const> getStackTrace(ArrayPtr<void*> space) {
   RtlCaptureContext(&context);
   return getStackTrace(space, GetCurrentThread(), context);
 #elif KJ_HAS_BACKTRACE
+#if KJ_BACKTRACE_WITH_UNWINDER
+  size_t size = unwinderBacktrace(space);
+#else
   size_t size = backtrace(space.begin(), space.size());
+#endif
   for (auto& addr: space.first(size)) {
     // The addresses produced by backtrace() are return addresses, which means they point to the
     // instruction immediately after the call. Invoking addr2line on these can be confusing because
@@ -432,10 +532,8 @@ size_t saturatingAdd(size_t a, size_t b) {
 }
 
 ArrayPtr<void* const> trimStackTrace(ArrayPtr<void* const> trace, size_t ignoreCount) {
-#if __linux__ && KJ_HAS_BACKTRACE && \
-    (KJ_HAS_COMPILER_FEATURE(address_sanitizer) || defined(__SANITIZE_ADDRESS__) || \
-     KJ_HAS_COMPILER_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__))
-  // ASan and TSan add a backtrace() interceptor frame.
+#if KJ_BACKTRACE_INTERCEPTED && !KJ_BACKTRACE_WITH_UNWINDER
+  // The sanitizer's backtrace() interceptor adds a frame.
   constexpr size_t interceptorFrames = 1;
 #else
   constexpr size_t interceptorFrames = 0;
@@ -1006,38 +1104,48 @@ kj::StringPtr trimSourceFilename(kj::StringPtr filename) {
   // a new string here, we can't do much about this, so our returned "canonical" name will
   // unfortunately end up with backslashes.
 
-  static constexpr const char* ROOTS[] = {
-    "ekam-provider/canonical/",  // Ekam source file.
-    "ekam-provider/c++header/",  // Ekam include file.
-    "src/",                      // Non-Ekam source root.
-    "tmp/",                      // Non-Ekam generated code.
+  static constexpr kj::StringPtr ROOTS[] = {
+    "ekam-provider/canonical/"_kj,  // Ekam source file.
+    "ekam-provider/c++header/"_kj,  // Ekam include file.
+    "src/"_kj,                      // Non-Ekam source root.
+    "tmp/"_kj,                      // Non-Ekam generated code.
 #if _WIN32
-    "src\\",                     // Win32 source root.
-    "tmp\\",                     // Win32 generated code.
+    "src\\"_kj,                     // Win32 source root.
+    "tmp\\"_kj,                     // Win32 generated code.
 #endif
   };
 
-retry:
-  for (size_t i: kj::indices(filename)) {
-    if (i == 0 || filename[i-1] == '/'
-#if _WIN32
-               || filename[i-1] == '\\'
-#endif
-        ) {
-      // We're at the start of a directory name. Check for valid prefixes.
-      for (kj::StringPtr root: ROOTS) {
-        if (filename.slice(i).startsWith(root)) {
-          filename = filename.slice(i + root.size());
-
-          // We should keep searching to find the last instance of a root name. `i` is no longer
-          // a valid index for `filename` so start the loop over.
-          goto retry;
-        }
+  kj::StringPtr result = filename;
+  kj::StringPtr rest = filename;
+  while (rest.size() > 0) {
+    // `rest` starts with a directory name. Check for valid prefixes.
+    bool matched = false;
+    for (kj::StringPtr root: ROOTS) {
+      if (rest.startsWith(root)) {
+        // We should keep searching to find the last instance of a root name. Every root ends with
+        // a separator, so the rest of the name starts with a directory name too.
+        rest = rest.slice(root.size());
+        result = rest;
+        matched = true;
+        break;
       }
+    }
+
+    if (!matched) {
+      // Skip to the next directory name.
+#if _WIN32
+      size_t i = 0;
+      while (i < rest.size() && rest[i] != '/' && rest[i] != '\\') ++i;
+#else
+      auto separator = static_cast<const char*>(memchr(rest.begin(), '/', rest.size()));
+      size_t i = separator == nullptr ? rest.size() : separator - rest.begin();
+#endif
+      if (i == rest.size()) break;
+      rest = rest.slice(i + 1);
     }
   }
 
-  return filename;
+  return result;
 }
 
 void resetCrashHandlers() {

@@ -216,12 +216,12 @@ KJ_TEST("use pipeline after dropping response") {
   EXPECT_EQ(1, chainedCallCount);
 }
 
-KJ_TEST("context.setPipeline") {
+void testSetPipeline(TestPipelineImpl::SetPipelineMode mode) {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
   int callCount = 0;
-  test::TestPipeline::Client client(kj::heap<TestPipelineImpl>(callCount));
+  test::TestPipeline::Client client(kj::heap<TestPipelineImpl>(callCount, mode));
 
   auto promise = client.getCapPipelineOnlyRequest().send();
 
@@ -244,6 +244,139 @@ KJ_TEST("context.setPipeline") {
 
   // The original promise never completed.
   KJ_EXPECT(!promise.poll(waitScope));
+}
+
+KJ_TEST("context.setPipeline") {
+  testSetPipeline(TestPipelineImpl::SetPipelineMode::RVALUE);
+}
+
+KJ_TEST("context.setPipeline with lvalue") {
+  testSetPipeline(TestPipelineImpl::SetPipelineMode::LVALUE);
+}
+
+class SetHooklessPipelineImpl final: public test::TestPipeline::Server {
+  // Calls setPipeline() with a pipeline that has no hook, as returned by a call made with the
+  // noPromisePipelining hint, then returns real results once `returnPromise` resolves.
+
+public:
+  SetHooklessPipelineImpl(int& callCount, kj::Promise<void> returnPromise, bool useLvalue)
+      : callCount(callCount), returnPromise(kj::mv(returnPromise)), useLvalue(useLvalue) {}
+
+  kj::Promise<void> getCapPipelineOnly(GetCapPipelineOnlyContext context) override {
+    GetCapPipelineOnlyResults::Pipeline pipeline{AnyPointer::Pipeline(kj::none)};
+    if (useLvalue) {
+      context.setPipeline(pipeline);
+    } else {
+      context.setPipeline(kj::mv(pipeline));
+    }
+
+    return kj::mv(returnPromise).then([this, context]() mutable {
+      context.getResults().initOutBox().setCap(kj::heap<TestExtendsImpl>(callCount));
+    });
+  }
+
+private:
+  int& callCount;
+  kj::Promise<void> returnPromise;
+  bool useLvalue;
+};
+
+void testSetHooklessPipeline(bool useLvalue) {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  int callCount = 0;
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test::TestPipeline::Client client(
+      kj::heap<SetHooklessPipelineImpl>(callCount, kj::mv(paf.promise), useLvalue));
+
+  auto promise = client.getCapPipelineOnlyRequest().send();
+
+  auto pipelineRequest = promise.getOutBox().getCap().fooRequest();
+  pipelineRequest.setI(321);
+  auto pipelinePromise = pipelineRequest.send();
+
+  // setPipeline() was a no-op, so the pipelined call waits for the call to return instead of
+  // failing.
+  KJ_EXPECT(!pipelinePromise.poll(waitScope));
+  KJ_EXPECT(!promise.poll(waitScope));
+  KJ_EXPECT(callCount == 0);
+
+  paf.fulfiller->fulfill();
+
+  KJ_EXPECT(pipelinePromise.wait(waitScope).getX() == "bar");
+  promise.wait(waitScope);
+  KJ_EXPECT(callCount == 1);
+}
+
+KJ_TEST("context.setPipeline with a pipeline without a hook is a no-op") {
+  testSetHooklessPipeline(false);
+}
+
+KJ_TEST("context.setPipeline with an lvalue pipeline without a hook is a no-op") {
+  testSetHooklessPipeline(true);
+}
+
+KJ_TEST("noPromisePipelining: call without capabilities in results has no pipeline") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  int callCount = 0;
+  test::TestInterface::Client client(kj::heap<TestInterfaceImpl>(callCount));
+
+  // foo() results contain no capabilities, so the generated code sets noPromisePipelining.
+  auto request = client.fooRequest();
+  request.setI(123);
+  request.setJ(true);
+  auto promise = request.send();
+  KJ_EXPECT(PipelineHook::from(promise) == kj::none);
+
+  KJ_EXPECT(promise.wait(waitScope).getX() == "foo");
+}
+
+KJ_TEST("noPromisePipelining: call queued on promise capability has no pipeline") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto paf = kj::newPromiseAndFulfiller<test::TestInterface::Client>();
+  test::TestInterface::Client client(kj::mv(paf.promise));
+
+  auto request = client.fooRequest();
+  request.setI(123);
+  request.setJ(true);
+  auto promise = request.send();
+  KJ_EXPECT(PipelineHook::from(promise) == kj::none);
+
+  int callCount = 0;
+  paf.fulfiller->fulfill(kj::heap<TestInterfaceImpl>(callCount));
+
+  KJ_EXPECT(promise.wait(waitScope).getX() == "foo");
+}
+
+KJ_TEST("noPromisePipelining: pipelining on the result throws") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  int callCount = 0;
+  test::TestInterface::Client client(kj::heap<TestInterfaceImpl>(callCount));
+
+  // getTestPipeline() returns a capability, so we have to force the hint with a typeless request.
+  auto promise = client.typelessRequest(typeId<test::TestInterface>(), 3, kj::none,
+      { .noPromisePipelining = true }).send();
+  KJ_EXPECT(PipelineHook::from(promise) == kj::none);
+  KJ_EXPECT_THROW_MESSAGE("noPromisePipelining", promise.getPointerField(0).asCap());
+
+  // The call itself still works.
+  auto response = promise.wait(waitScope);
+  KJ_EXPECT(response.getAs<test::TestInterface::GetTestPipelineResults>().hasCap());
+}
+
+KJ_TEST("AnyPointer::Pipeline without a hook") {
+  AnyPointer::Pipeline pipeline(kj::none);
+  KJ_EXPECT(PipelineHook::from(pipeline) == kj::none);
+  KJ_EXPECT(PipelineHook::from(pipeline.noop()) == kj::none);
+  KJ_EXPECT(PipelineHook::from(pipeline.getPointerField(0)) == kj::none);
+  KJ_EXPECT_THROW_MESSAGE("noPromisePipelining", pipeline.asCap());
 }
 
 TEST(Capability, TailCall) {
@@ -278,6 +411,72 @@ TEST(Capability, TailCall) {
 
   EXPECT_EQ(1, calleeCallCount);
   EXPECT_EQ(1, callerCallCount);
+}
+
+class NoPipelineTailCallerImpl final: public test::TestTailCaller::Server {
+  // Tail-calls the callee with a request that has the noPromisePipelining hint, so the tail call
+  // produces no pipeline.
+
+public:
+  kj::Promise<void> foo(FooContext context) override {
+    auto params = context.getParams();
+    auto typeless = params.getCallee().typelessRequest(
+        typeId<test::TestTailCallee>(), 0, kj::none, { .noPromisePipelining = true });
+    auto tailParams = typeless.initAs<test::TestTailCallee::FooParams>();
+    tailParams.setI(params.getI());
+    tailParams.setT("from NoPipelineTailCallerImpl");
+    return context.tailCall(
+        Request<test::TestTailCallee::FooParams, test::TestTailCallee::TailResult>(
+            tailParams, RequestHook::from(kj::mv(typeless))));
+  }
+};
+
+KJ_TEST("tail call without a pipeline breaks pipelined calls") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  int calleeCallCount = 0;
+  test::TestTailCallee::Client callee(kj::heap<TestTailCalleeImpl>(calleeCallCount));
+  test::TestTailCaller::Client caller(kj::heap<NoPipelineTailCallerImpl>());
+
+  auto request = caller.fooRequest();
+  request.setI(456);
+  request.setCallee(callee);
+  auto promise = request.send();
+
+  // Made before the tail call happens, so it is queued until the tail call's pipeline is known.
+  auto dependentCall0 = promise.getC().getCallSequenceRequest().send();
+
+  auto response = promise.wait(waitScope);
+  KJ_EXPECT(response.getI() == 456);
+  KJ_EXPECT(calleeCallCount == 1);
+
+  // Made after the tail call's pipeline resolved to none.
+  auto dependentCall1 = promise.getC().getCallSequenceRequest().send();
+
+  KJ_EXPECT_THROW_MESSAGE("noPromisePipelining", dependentCall0.wait(waitScope));
+  KJ_EXPECT_THROW_MESSAGE("noPromisePipelining", dependentCall1.wait(waitScope));
+
+  // The response itself is still usable.
+  KJ_EXPECT(response.getC().getCallSequenceRequest().send().wait(waitScope).getN() == 0);
+}
+
+KJ_TEST("newLocalPromisePipeline resolving to none breaks pipelined caps") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto paf = kj::newPromiseAndFulfiller<kj::Maybe<kj::Rc<PipelineHook>>>();
+  auto pipeline = newLocalPromisePipeline(kj::mv(paf.promise));
+
+  test::TestInterface::Client early(pipeline->getPipelinedCap(kj::ArrayPtr<const PipelineOp>()));
+  auto earlyCall = early.fooRequest().send();
+
+  paf.fulfiller->fulfill(kj::none);
+
+  KJ_EXPECT_THROW_MESSAGE("noPromisePipelining", earlyCall.wait(waitScope));
+
+  test::TestInterface::Client late(pipeline->getPipelinedCap(kj::ArrayPtr<const PipelineOp>()));
+  KJ_EXPECT_THROW_MESSAGE("noPromisePipelining", late.fooRequest().send().wait(waitScope));
 }
 
 TEST(Capability, AsyncCancelation) {
@@ -510,8 +709,7 @@ public:
       EXPECT_ANY_THROW(context.getParams());
       return kj::READY_NOW;
     } else {
-      KJ_UNIMPLEMENTED("Method not implemented", methodName) { break; }
-      return kj::READY_NOW;
+      KJ_UNIMPLEMENTED("Method not implemented", methodName);
     }
   }
 };
@@ -1158,6 +1356,301 @@ TEST(Capability, TransferCap) {
   }).wait(waitScope);
 }
 
+KJ_TEST("promise client keeps queued calls ahead of calls made on its resolution") {
+  // Once a promise client's getResolved() returns its resolution, callers may call the resolution
+  // directly. Those calls must not overtake calls queued earlier on the promise client, even when
+  // the resolution is itself an already-resolved promise client.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  test::TestCallOrder::Client target = kj::heap<TestCallOrderImpl>();
+  test::TestCallOrder::Client inner = kj::Promise<test::TestCallOrder::Client>(kj::cp(target));
+  waitScope.poll();
+  KJ_ASSERT(ClientHook::from(kj::cp(inner))->getResolved() != kj::none);
+
+  auto paf = kj::newPromiseAndFulfiller<test::TestCallOrder::Client>();
+  test::TestCallOrder::Client outer = kj::mv(paf.promise);
+  auto outerHook = ClientHook::from(kj::cp(outer));
+
+  auto queuedCall = outer.getCallSequenceRequest().send();
+  paf.fulfiller->fulfill(kj::mv(inner));
+
+  // The resolution has arrived, but no queued call has been forwarded yet.
+  auto sameTurnCall = outer.getCallSequenceRequest().send();
+
+  // Make the direct call on the first turn on which the resolution is visible.
+  while (outerHook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+  kj::Rc<ClientHook> resolution = outerHook.addRef();
+  for (;;) {
+    KJ_IF_SOME(next, resolution->getResolved()) {
+      resolution = next.addRef();
+    } else {
+      break;
+    }
+  }
+  auto directCall = test::TestCallOrder::Client(kj::mv(resolution))
+      .getCallSequenceRequest().send();
+  auto laterCall = outer.getCallSequenceRequest().send();
+
+  KJ_EXPECT(queuedCall.wait(waitScope).getN() == 0);
+  KJ_EXPECT(sameTurnCall.wait(waitScope).getN() == 1);
+  KJ_EXPECT(directCall.wait(waitScope).getN() == 2);
+  KJ_EXPECT(laterCall.wait(waitScope).getN() == 3);
+}
+
+KJ_TEST("promise client forwards a queued call after the caller drops the client") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto paf = kj::newPromiseAndFulfiller<test::TestCallOrder::Client>();
+  auto call = [&]() {
+    test::TestCallOrder::Client client = kj::mv(paf.promise);
+    return client.getCallSequenceRequest().send();
+  }();
+
+  paf.fulfiller->fulfill(kj::heap<TestCallOrderImpl>());
+  KJ_EXPECT(call.wait(waitScope).getN() == 0);
+}
+
+KJ_TEST("promise client doesn't forward a queued call whose promise was dropped") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto paf = kj::newPromiseAndFulfiller<test::TestCallOrder::Client>();
+  test::TestCallOrder::Client client = kj::mv(paf.promise);
+
+  {
+    auto droppedCall = client.getCallSequenceRequest().send();
+  }
+  auto keptCall = client.getCallSequenceRequest().send();
+
+  paf.fulfiller->fulfill(kj::heap<TestCallOrderImpl>());
+  KJ_EXPECT(keptCall.wait(waitScope).getN() == 0);
+}
+
+class ForwardingCallOrder final: public test::TestCallOrder::Server {
+  // Forwards calls to `target`, and lets callers call `target` directly once `whenShortened`
+  // resolves.
+
+public:
+  ForwardingCallOrder(test::TestCallOrder::Client target, kj::Promise<void> whenShortened)
+      : target(kj::mv(target)), whenShortened(kj::mv(whenShortened)) {}
+
+  kj::Maybe<kj::Promise<Capability::Client>> shortenPath() override {
+    return whenShortened.then([this]() -> Capability::Client {
+      return target;
+    });
+  }
+
+  kj::Promise<void> getCallSequence(GetCallSequenceContext context) override {
+    ++forwardedCount;
+    auto req = target.getCallSequenceRequest();
+    req.setExpected(context.getParams().getExpected());
+    return req.send().then([context](auto&& response) mutable {
+      context.getResults().setN(response.getN());
+    });
+  }
+
+  uint getForwardedCount() { return forwardedCount; }
+
+private:
+  test::TestCallOrder::Client target;
+  kj::Promise<void> whenShortened;
+  uint forwardedCount = 0;
+};
+
+KJ_TEST("local client keeps calls not yet dispatched ahead of calls made on its shorter path") {
+  // A local client passes a call to its server on a later turn of the event loop. A call made
+  // before the client resolves to a shorter path, but not yet passed to the server, reaches the
+  // shorter path through the server. Calls made after the client resolves, directly or through
+  // the client, must not overtake it.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  test::TestCallOrder::Client target = kj::heap<TestCallOrderImpl>();
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  auto ownServer = kj::heap<ForwardingCallOrder>(target, kj::mv(paf.promise));
+  auto& server = *ownServer;
+  test::TestCallOrder::Client client = kj::mv(ownServer);
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto earlyCall = client.getCallSequenceRequest().send();
+  paf.fulfiller->fulfill();
+
+  // Make the later calls on the first turn on which the resolution is visible, before the server
+  // has received the early call.
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+  KJ_ASSERT(server.getForwardedCount() == 0);
+
+  auto directCall = test::TestCallOrder::Client(KJ_ASSERT_NONNULL(hook->getResolved()).addRef())
+      .getCallSequenceRequest().send();
+  auto laterCall = client.getCallSequenceRequest().send();
+
+  KJ_EXPECT(earlyCall.wait(waitScope).getN() == 0);
+  KJ_EXPECT(directCall.wait(waitScope).getN() == 1);
+  KJ_EXPECT(laterCall.wait(waitScope).getN() == 2);
+  KJ_EXPECT(server.getForwardedCount() == 1);
+}
+
+class RecordingStreaming final: public test::TestStreaming::Server {
+  // Records the values streamed to doStreamI(), in the order they arrive.
+
+public:
+  kj::Vector<uint> received;
+
+  kj::Promise<void> doStreamI(DoStreamIContext context) override {
+    received.add(context.getParams().getI());
+    return kj::READY_NOW;
+  }
+};
+
+class GatedForwardingStreaming final: public test::TestStreaming::Server {
+  // Forwards each doStreamI() to `target` once the test releases it, and lets callers call
+  // `target` directly once `whenShortened` resolves.
+
+public:
+  GatedForwardingStreaming(test::TestStreaming::Client target, kj::Promise<void> whenShortened)
+      : target(kj::mv(target)), whenShortened(kj::mv(whenShortened)) {}
+
+  kj::Maybe<kj::Promise<Capability::Client>> shortenPath() override {
+    return whenShortened.then([this]() -> Capability::Client {
+      return target;
+    });
+  }
+
+  kj::Promise<void> doStreamI(DoStreamIContext context) override {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    gates.add(kj::mv(paf.fulfiller));
+    return paf.promise.then([this, i = context.getParams().getI()]() {
+      auto req = target.doStreamIRequest();
+      req.setI(i);
+      return req.send();
+    });
+  }
+
+  kj::Vector<kj::Own<kj::PromiseFulfiller<void>>> gates;
+
+private:
+  test::TestStreaming::Client target;
+  kj::Promise<void> whenShortened;
+};
+
+KJ_TEST("local client keeps calls not yet dispatched behind a blocked stream ahead of its shorter "
+        "path") {
+  // Like the above, but a streaming call is blocking when the client resolves, so the early calls
+  // will join the stream queue once they're dispatched. Calls made on the shorter path must wait
+  // for all of them, not just for the calls that were already queued.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto ownTarget = kj::heap<RecordingStreaming>();
+  auto& target = *ownTarget;
+  test::TestStreaming::Client targetClient = kj::mv(ownTarget);
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  auto ownServer = kj::heap<GatedForwardingStreaming>(targetClient, kj::mv(paf.promise));
+  auto& server = *ownServer;
+  test::TestStreaming::Client client = kj::mv(ownServer);
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto send = [](test::TestStreaming::Client& cap, uint i) {
+    auto req = cap.doStreamIRequest();
+    req.setI(i);
+    return req.send();
+  };
+
+  // The first call blocks the stream.
+  auto call1 = send(client, 1);
+  waitScope.poll();
+  KJ_ASSERT(server.gates.size() == 1);
+
+  // The next two aren't dispatched yet when the client resolves.
+  auto call2 = send(client, 2);
+  auto call3 = send(client, 3);
+  paf.fulfiller->fulfill();
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+  KJ_ASSERT(server.gates.size() == 1);
+
+  auto shorter = test::TestStreaming::Client(KJ_ASSERT_NONNULL(hook->getResolved()).addRef());
+  auto call4 = send(shorter, 4);
+
+  for (uint i = 0; i < 3; i++) {
+    waitScope.poll();
+    KJ_ASSERT(server.gates.size() == i + 1);
+    server.gates[i]->fulfill();
+  }
+  call1.wait(waitScope);
+  call2.wait(waitScope);
+  call3.wait(waitScope);
+  call4.wait(waitScope);
+
+  KJ_EXPECT(target.received.asPtr() == kj::arr(1u, 2u, 3u, 4u).asPtr());
+}
+
+KJ_TEST("local client and its embargoed resolution can be dropped before the embargo lifts") {
+  // When a local client resolves while a call waits to be dispatched, it resolves to a promise
+  // client that embargoes calls. If the call is canceled and every reference to the client is
+  // dropped, the embargo must not be what destroys them.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  test::TestCallOrder::Client target = kj::heap<TestCallOrderImpl>();
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test::TestCallOrder::Client client =
+      kj::heap<ForwardingCallOrder>(target, kj::mv(paf.promise));
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto earlyCall = client.getCallSequenceRequest().send();
+  paf.fulfiller->fulfill();
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+
+  { auto drop = kj::mv(earlyCall); }
+  client = nullptr;
+  hook = nullptr;
+  waitScope.poll();
+
+  KJ_EXPECT(target.getCallSequenceRequest().send().wait(waitScope).getN() == 0);
+}
+
+KJ_TEST("local client's embargoed resolution works after the local client is destroyed") {
+  // Like the above, but a caller keeps the promise client the local client resolved to. The
+  // local client is destroyed before the embargo lifts, so the embargo must not reach it, and
+  // calls through the promise client must still reach the shorter path.
+
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  test::TestCallOrder::Client target = kj::heap<TestCallOrderImpl>();
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  test::TestCallOrder::Client client =
+      kj::heap<ForwardingCallOrder>(target, kj::mv(paf.promise));
+  auto hook = ClientHook::from(kj::cp(client));
+
+  auto earlyCall = client.getCallSequenceRequest().send();
+  paf.fulfiller->fulfill();
+  while (hook->getResolved() == kj::none) {
+    KJ_ASSERT(waitScope.poll(1) == 1);
+  }
+
+  test::TestCallOrder::Client resolved(KJ_ASSERT_NONNULL(hook->getResolved()).addRef());
+  { auto drop = kj::mv(earlyCall); }
+  client = nullptr;
+  hook = nullptr;
+
+  KJ_EXPECT(resolved.getCallSequenceRequest().send().wait(waitScope).getN() == 0);
+}
+
 KJ_TEST("Promise<RemotePromise<T>> automatically reduces to RemotePromise<T>") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
@@ -1421,6 +1914,189 @@ KJ_TEST("Streaming call throwing cascades to following calls") {
   KJ_EXPECT_THROW_MESSAGE("throw requested", promise4.ignoreResult().wait(waitScope));
 }
 
+KJ_TEST("Canceling an in-flight streaming call breaks subsequent calls") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto ownServer = kj::heap<TestStreamingImpl>();
+  auto& server = *ownServer;
+  test::TestStreaming::Client cap = kj::mv(ownServer);
+
+  kj::Promise<void> promise1 = nullptr, promise2 = nullptr, promise3 = nullptr;
+
+  {
+    auto req = cap.doStreamIRequest();
+    req.setI(123);
+    promise1 = req.send();
+  }
+
+  {
+    auto req = cap.doStreamJRequest();
+    req.setJ(321);
+    promise2 = req.send();
+  }
+
+  {
+    auto req = cap.doStreamIRequest();
+    req.setI(456);
+    promise3 = req.send();
+  }
+
+  auto promise4 = cap.finishStreamRequest().send();
+
+  KJ_EXPECT(!promise1.poll(waitScope));
+  KJ_EXPECT(!promise2.poll(waitScope));
+  KJ_EXPECT(!promise3.poll(waitScope));
+  KJ_EXPECT(!promise4.poll(waitScope));
+
+  KJ_EXPECT(server.iSum == 123);
+  KJ_EXPECT(server.jSum == 0);
+
+  // Cancel the in-flight streaming call. Because it was already dispatched to the server, canceling
+  // it leaves the stream broken rather than dispatching queued calls behind it.
+  promise1 = nullptr;
+
+  KJ_EXPECT(promise2.poll(waitScope));
+  KJ_EXPECT(promise3.poll(waitScope));
+  KJ_EXPECT(promise4.poll(waitScope));
+
+  KJ_EXPECT(server.iSum == 123);
+  KJ_EXPECT(server.jSum == 0);
+
+  KJ_EXPECT_THROW(DISCONNECTED, promise2.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, promise3.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, promise4.ignoreResult().wait(waitScope));
+
+  // Later calls made after cancellation must also fail without reaching the server.
+  auto req5 = cap.doStreamIRequest();
+  req5.setI(789);
+  KJ_EXPECT_THROW(DISCONNECTED, req5.send().wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, cap.finishStreamRequest().send().ignoreResult().wait(waitScope));
+  KJ_EXPECT(server.iSum == 123);
+}
+
+KJ_TEST("Canceling an uncancelable streaming call keeps blocking until completion") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  class UncancelableTestStreamingImpl final: public test::TestStreaming::Server {
+  public:
+    TestStreamingImpl inner;
+
+    DispatchCallResult dispatchCall(
+        uint64_t interfaceId, uint16_t methodId,
+        CallContext<AnyPointer, AnyPointer> context) override {
+      auto result = inner.dispatchCall(interfaceId, methodId, context);
+      result.allowCancellation = false;
+      return result;
+    }
+  };
+
+  {
+    auto ownServer = kj::heap<UncancelableTestStreamingImpl>();
+    auto& server = ownServer->inner;
+    test::TestStreaming::Client cap = kj::mv(ownServer);
+
+    auto req1 = cap.doStreamIRequest();
+    req1.setI(123);
+    auto promise1 = req1.send();
+
+    auto req2 = cap.doStreamJRequest();
+    req2.setJ(321);
+    auto promise2 = req2.send();
+
+    auto promise3 = cap.finishStreamRequest().send();
+
+    KJ_EXPECT(!promise1.poll(waitScope));
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_EXPECT(!promise3.poll(waitScope));
+    KJ_EXPECT(server.iSum == 123);
+    KJ_EXPECT(server.jSum == 0);
+
+    // Dropping the caller's promise for an uncancelable streaming call must not unblock
+    // subsequent calls while the server call is still running.
+    promise1 = nullptr;
+
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_EXPECT(!promise3.poll(waitScope));
+    KJ_EXPECT(server.jSum == 0);
+
+    KJ_ASSERT_NONNULL(server.fulfiller)->fulfill();
+
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_EXPECT(server.jSum == 321);
+
+    KJ_ASSERT_NONNULL(server.fulfiller)->fulfill();
+
+    promise2.wait(waitScope);
+    auto result = promise3.wait(waitScope);
+    KJ_EXPECT(result.getTotalI() == 123);
+    KJ_EXPECT(result.getTotalJ() == 321);
+  }
+
+  {
+    auto ownServer = kj::heap<UncancelableTestStreamingImpl>();
+    auto& server = ownServer->inner;
+    test::TestStreaming::Client cap = kj::mv(ownServer);
+
+    auto req1 = cap.doStreamIRequest();
+    req1.setI(10);
+    auto promise1 = req1.send();
+
+    auto req2 = cap.doStreamIRequest();
+    req2.setI(20);
+    auto promise2 = req2.send();
+
+    auto promise3 = cap.finishStreamRequest().send();
+
+    KJ_EXPECT(!promise1.poll(waitScope));
+    KJ_EXPECT(server.iSum == 10);
+
+    // Drop the caller's promise, then have the still-running server call fail.
+    promise1 = nullptr;
+
+    KJ_EXPECT(!promise2.poll(waitScope));
+    KJ_ASSERT_NONNULL(server.fulfiller)->reject(KJ_EXCEPTION(FAILED, "boom"));
+
+    KJ_EXPECT_THROW_MESSAGE("boom", promise2.wait(waitScope));
+    KJ_EXPECT_THROW_MESSAGE("boom", promise3.ignoreResult().wait(waitScope));
+    KJ_EXPECT(server.iSum == 10);
+  }
+}
+
+KJ_TEST("Revoking a server with an in-flight streaming call preserves the revocation error") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  TestStreamingImpl server;
+  RevocableServer<test::TestStreaming> revocable(server);
+  auto cap = revocable.getClient();
+
+  auto req1 = cap.doStreamIRequest();
+  req1.setI(123);
+  auto promise1 = req1.send();
+
+  auto req2 = cap.doStreamJRequest();
+  req2.setJ(321);
+  auto promise2 = req2.send();
+
+  auto promise3 = cap.finishStreamRequest().send();
+
+  KJ_EXPECT(!promise1.poll(waitScope));
+  KJ_EXPECT(!promise2.poll(waitScope));
+  KJ_EXPECT(server.iSum == 123);
+  KJ_EXPECT(server.jSum == 0);
+
+  // Revoke and immediately drop the in-flight call's promise before polling. The queued calls must
+  // receive the revocation exception, not a cancellation exception.
+  revocable.revoke(KJ_EXCEPTION(FAILED, "custom revoke"));
+  promise1 = nullptr;
+
+  KJ_EXPECT_THROW_MESSAGE("custom revoke", promise2.wait(waitScope));
+  KJ_EXPECT_THROW_MESSAGE("custom revoke", promise3.ignoreResult().wait(waitScope));
+  KJ_EXPECT(server.jSum == 0);
+}
+
 KJ_TEST("RevocableServer") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
@@ -1476,7 +2152,7 @@ KJ_TEST("servers can be refcounted") {
 
     kj::Promise<void> foo(FooContext context) override {
       ++callCount;
-      lastThisCap = ClientHook::from(thisCap());
+      lastThisCap = ClientHook::from(thisCap()).get();
       return kj::READY_NOW;
     }
   };

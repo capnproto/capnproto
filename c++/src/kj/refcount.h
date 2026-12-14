@@ -254,14 +254,14 @@ constexpr bool isValidProjectionResult() {
 
 template <typename U, typename T>
 constexpr bool canConvertRc() {
-  // Whether an Rc/Arc of U converts to one of T: raw pointer conversion for ordinary objects,
-  // noexcept value conversion for pointer types. The two families never convert into each other.
+  // Representation-preserving Rc/Arc conversions: raw pointer conversion for ordinary objects,
+  // noexcept value conversion for pointer types. Owning-to-pointer conversions use project().
   if constexpr (isSameType<U, T>()) {
     // The non-template move constructor handles this case. In particular, checking whether a
     // const pointer type converts to itself may try to copy a move-only pointer from const.
     return false;
   } else if constexpr (isPointerType<T>()) {
-    return isPointerType<U>() && canConvert<U&&, RemoveConst<T>>() &&
+    return isPointerType<U>() && ConstructibleFrom<RemoveConst<T>, U> &&
         isNoThrowMoveConstructible<RemoveConst<T>, RemoveConst<U>>();
   } else {
     return !isPointerType<U>() && canConvert<U*, T*>();
@@ -432,7 +432,7 @@ class Rc {
   // Otherwise, `kj::rc` allocates `RcWrapper<T>` to provide a `refcount`.
   //
   // Rc<T> can also be constructed from:
-  // - kj::Own<T> for all types of T. Allocates a wrapper.
+  // - kj::Own<T> for non-`Refcounted` Ts. Allocates a wrapper.
   // - T for ordinary non-`Refcounted` Ts with move constructor. Allocates a wrapper.
   //
   // Pointer types (registered via PointerTraits, e.g. ArrayPtr or Cap'n Proto readers) are stored
@@ -441,13 +441,22 @@ class Rc {
   //
   //     auto bytes = owner.addRef().project([](auto& array) { return array.asPtr(); });
   //
+  // If T& converts to a pointer type U, implicitly or through an explicit conversion operator of T,
+  // Rc<T> converts to Rc<U> by projection. Conversions are implicit iff the underlying conversion
+  // is implicit. Other explicit constructions of U are excluded because they may construct U from
+  // a temporary that the owner does not keep alive.
+  // The conversion consumes the Rc, preserves null handles, and keeps the original owner alive
+  // without an allocation. The owner must cover the pointer's target and context, as with project():
+  //
+  //     Rc<ArrayPtr<byte>> bytes = owner.addRef();
+  //
   // Returning a pointer type by value copies it, sharing the original refcount without an
   // allocation. rc<Pointer>(...) is not supported because a bare pointer does not identify its
   // owner. Copying *rc only borrows the pointer; addRef() copies ownership as well. The address of
   // the inline pointer changes when the Rc moves, so only null comparison is provided for pointer
   // types, and neither toOwn() nor WeakRc is available (both would have to point into the Rc
-  // itself; downgrade the owner instead). Cross-type Rc/Arc conversions require a noexcept
-  // pointer conversion; use project() for conversions that can throw.
+  // itself; downgrade the owner instead). Conversions between inline pointer types require a
+  // noexcept pointer conversion; use project() for pointer-to-pointer conversions that can throw.
   //
   // Read-only pointer types are always exposed as const, as in Arc, so `*rc = other` cannot
   // re-point the inline value. Mutable pointer types (e.g. builders) must be exposed as non-const
@@ -468,7 +477,7 @@ class Rc {
   //     without being concerned of reference counting behavior.
   //     To improve the transparency of the code, kj::Own<T> shouldn't be used
   //     to call addRef() without kj::Rc.
-  // - convert kj::Own<T> to kj::Rc<T> to wrap an object into refcounted hold.
+  // - convert kj::Own<T> to kj::Rc<T> to wrap a non-refcounted object into a refcounted hold.
   using Impl = _::RcImpl<T>;
   using Exposed = typename _::RcExposed<T>::Type;
 public:
@@ -478,19 +487,36 @@ public:
   Rc(Rc&& other) noexcept = default;
 
   template <typename U = T, typename = EnableIf<_::canConvertRc<U, T>()>>
+  explicit(isPointerType<T>() && !_::ImplicitlyConstructibleFrom<RemoveConst<T>, U>)
   inline Rc(Rc<U>&& other) noexcept: impl(kj::mv(other.impl)) {}
+
+  template <typename U>
+    requires (!isPointerType<U>() && isPointerType<T>() &&
+        _::ProjectsToPointer<RemoveConst<T>, U&>)
+  explicit(!_::ImplicitlyConstructibleFrom<RemoveConst<T>, U&>)
+  inline Rc(Rc<U>&& other) {
+    if (other == nullptr) return;
+    auto projected = kj::mv(other).project([](U& value) {
+      return _::projectToPointer<RemoveConst<T>>(value);
+    });
+    impl = Impl(kj::mv(projected.impl));
+  }
 
   template <typename U, typename = EnableIf<isSameType<U, T>() && !isPointerType<T>()>>
   inline Rc(U t) noexcept {
     // This and below do not use concepts, but templates and static_asserts.
     // Concepts require T to be fully defined, but Rc<T> is often used with forward-declared T.
     // This function is declared as template to help msvc in polymorphic base class case.
-    static_assert(!canConvert<T*, Refcounted*>());
+    static_assert(!canConvert<T*, const Refcounted*>());
     auto wrapper = new _::RcWrapper<U>(mv(t));
     impl = Impl(wrapper, *wrapper->getWrappedPtr());
   }
 
   inline Rc(Own<T> t) noexcept {
+    // Taking over an Own<T> is only supported for non-refcounted types. A type that is already
+    // Refcounted must be managed through its own reference count from the start to end.
+    static_assert(!canConvert<T*, const Refcounted*>(),
+        "Cannot convert Own<T> to Rc<T> when T is already Refcounted; use kj::rc<T>() instead.");
     if (t.get() == nullptr) return;
     auto wrapper = new _::RcOwnWrapper<T>(mv(t));
     impl = Impl(wrapper, *wrapper->getWrappedPtr());
@@ -1080,8 +1106,12 @@ class Arc {
   // exposes only `const` members of T and thus is closer to `kj::Rc<const T>`.
   //
   // Pointer types are stored inline as with Rc, but must be read-only: project mutable
-  // builders/ArrayPtrs to their reader/const-element types first. As with ordinary Arc, the
-  // backing context and its destruction must obey their own threading contracts.
+  // builders/ArrayPtrs to their reader/const-element types first. If const T& converts to a
+  // read-only pointer type U, as for Rc, Arc<T> converts to Arc<U> by projection, implicitly iff
+  // the underlying conversion is implicit, preserving null handles and ownership without an
+  // allocation.
+  // As with project(), the owner must cover the pointer's target and context. As with ordinary Arc,
+  // the backing context and its destruction must obey their own threading contracts.
   static_assert(!isPointerType<T>() || PointerTraits<RemoveConst<T>>::isReadOnly,
       "Arc requires a read-only pointer type; project to its reader/const-element type");
   using Impl = _::ArcImpl<const T>;
@@ -1093,7 +1123,20 @@ public:
   Arc(Arc&& other) noexcept = default;
 
   template <typename U, typename = EnableIf<_::canConvertRc<U, T>()>>
+  explicit(isPointerType<T>() && !_::ImplicitlyConstructibleFrom<RemoveConst<T>, U>)
   inline Arc(Arc<U>&& other) noexcept: impl(kj::mv(other.impl)) {}
+
+  template <typename U>
+    requires (!isPointerType<U>() && isPointerType<T>() &&
+        _::ProjectsToPointer<RemoveConst<T>, const U&>)
+  explicit(!_::ImplicitlyConstructibleFrom<RemoveConst<T>, const U&>)
+  inline Arc(Arc<U>&& other) {
+    if (other == nullptr) return;
+    auto projected = kj::mv(other).project([](const U& value) {
+      return _::projectToPointer<RemoveConst<T>>(value);
+    });
+    impl = Impl(kj::mv(projected.impl));
+  }
 
   template <typename U = T, typename = EnableIf<isSameType<U, T>() && !isPointerType<T>()>>
   inline Arc(U t) {

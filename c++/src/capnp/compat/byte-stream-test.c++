@@ -284,6 +284,26 @@ KJ_TEST("KJ -> ByteStream -> KJ pipe -> ByteStream -> KJ with shortening") {
   writePromise.wait(waitScope);
 }
 
+KJ_TEST("KJ pipe -> ByteStream shortening to a broken ByteStream") {
+  // Sending getSubstream() to a broken capability drops the request synchronously, along with the
+  // SubstreamCallback that owns the PathProber. The PathProber must not touch itself afterwards.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory;
+
+  auto pipe = kj::newOneWayPipe();
+  auto client = factory.kjToCapnp(kj::mv(pipe.out));
+  auto wrapped = factory.capnpToKj(kj::cp(client));
+
+  auto broken = factory.capnpToKj(
+      capnp::ByteStream::Client(KJ_EXCEPTION(DISCONNECTED, "test broken stream")));
+  auto pumpPromise = pipe.in->pumpTo(*broken);
+
+  KJ_EXPECT_THROW(DISCONNECTED, pumpPromise.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, wrapped->write("foo"_kjb).wait(waitScope));
+}
+
 KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ with shortening") {
   // For this test, we're going to verify that if we have ByteStreams over RPC in both directions
   // and we pump a ByteStream to another ByteStream at one end of the connection, it gets shortened
@@ -633,6 +653,97 @@ KJ_TEST("Two Substreams on one destination no limits (pump to EOF)") {
   }
 }
 
+KJ_TEST("Unbounded pump into a bounded pump's substream") {
+  // `middle` pumps three bytes into `back`, so its path shortens to a three-byte substream of
+  // `back`. Then `front` pumps into `middle` with no limit, so its path shortens to a substream of
+  // that substream. Bytes written to `front` must count toward `middle`'s three bytes, so
+  // `middle`'s pump completes once they have been written, rather than waiting for `front` to end.
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory factory;
+
+  auto backPipe = kj::newOneWayPipe();
+  auto middlePipe = kj::newOneWayPipe();
+  auto frontPipe = kj::newOneWayPipe();
+
+  ExactPointerWriter exactPointerWriter;
+  auto backPumpPromise = backPipe.in->pumpTo(exactPointerWriter);
+  auto backWrapped = factory.capnpToKj(factory.kjToCapnp(kj::mv(backPipe.out)));
+
+  auto middleWrapped = factory.capnpToKj(factory.kjToCapnp(kj::mv(middlePipe.out)));
+  auto midPumpPromise = middlePipe.in->pumpTo(*backWrapped, 3);
+
+  auto frontWrapped = factory.capnpToKj(factory.kjToCapnp(kj::mv(frontPipe.out)));
+  auto frontPumpPromise = frontPipe.in->pumpTo(*middleWrapped);
+
+  // Poll whenWriteDisconnected(), mainly as a way to let all the path-shortening settle.
+  auto disconnectPromise = frontWrapped->whenWriteDisconnected();
+  KJ_EXPECT(!disconnectPromise.poll(waitScope));
+
+  auto buffer = "foo"_kjb;
+  auto writePromise = frontWrapped->write(buffer);
+  waitScope.poll();
+  KJ_EXPECT(exactPointerWriter.receivedBuffer == "foo"_kjb);
+  exactPointerWriter.fulfill();
+  writePromise.wait(waitScope);
+
+  KJ_ASSERT(midPumpPromise.poll(waitScope), "bounded pump did not complete at its limit");
+  KJ_EXPECT(midPumpPromise.wait(waitScope) == 3);
+
+  // Later bytes go to wherever `middle` writes once its pump is done: here, its own pipe.
+  auto buffer2 = "bar"_kjb;
+  auto writePromise2 = frontWrapped->write(buffer2);
+  expectRead(*middlePipe.in, "bar").wait(waitScope);
+  writePromise2.wait(waitScope);
+  KJ_EXPECT(exactPointerWriter.receivedBuffer == nullptr);
+}
+
+KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream -> KJ with shortening started mid-write") {
+  // The client writes to a ByteStream over RPC while the server starts pumping it into a second
+  // ByteStream it hosts itself. The bytes must come out in order whichever turn the pump starts on.
+  for (uint turnsBeforePump = 0; turnsBeforePump < 32; turnsBeforePump++) {
+    KJ_CONTEXT(turnsBeforePump);
+
+    kj::EventLoop eventLoop;
+    kj::WaitScope waitScope(eventLoop);
+    ByteStreamFactory factory;
+
+    auto backPipe = kj::newOneWayPipe();
+    auto middlePipe = kj::newOneWayPipe();
+
+    auto rpcConnection = kj::newTwoWayPipe();
+    capnp::TwoPartyClient client(*rpcConnection.ends[0]);
+    capnp::TwoPartyClient server(*rpcConnection.ends[1],
+        factory.kjToCapnp(kj::mv(middlePipe.out)),
+        rpc::twoparty::Side::SERVER);
+    auto stream = client.bootstrap().castAs<ByteStream>();
+    auto backWrapped = factory.capnpToKj(factory.kjToCapnp(kj::mv(backPipe.out)));
+
+    char received[9] = {};
+    auto readPromise = backPipe.in->tryRead(received, sizeof(received), sizeof(received));
+    waitScope.poll();
+
+    kj::Vector<kj::Promise<void>> writes;
+    for (auto text: {"foo"_kj, "bar"_kj, "baz"_kj}) {
+      auto req = stream.writeRequest();
+      req.setBytes(text.asBytes());
+      writes.add(req.send().eagerlyEvaluate(nullptr));
+    }
+    waitScope.poll(turnsBeforePump);
+
+    auto pumpPromise = middlePipe.in->pumpTo(*backWrapped).eagerlyEvaluate(nullptr);
+
+    KJ_ASSERT(readPromise.poll(waitScope));
+    KJ_ASSERT(readPromise.wait(waitScope) == sizeof(received));
+    KJ_EXPECT(kj::heapString(received, sizeof(received)) == "foobarbaz");
+    for (auto& write: writes) {
+      write.wait(waitScope);
+    }
+  }
+}
+
 KJ_TEST("KJ -> ByteStream RPC -> KJ promise stream -> ByteStream -> KJ") {
   // Test what happens if we queue up several requests on a ByteStream and then it resolves to
   // a shorter path.
@@ -881,6 +992,70 @@ KJ_TEST("ExplicitEndOutputStream::wrap") {
   }
 
   KJ_EXPECT(uncleanEndCalled, "uncleanEnd should be called when end was not called");
+}
+
+KJ_TEST("Canceling an in-flight ByteStream write breaks subsequent writes") {
+  // Models an AsyncOutputStream (such as kj::HttpOutputStream) whose state becomes permanently
+  // broken if a write() is canceled mid-operation, forbidding any later write().
+
+  class NonReentrantOutputStream final: public kj::AsyncOutputStream {
+  public:
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> fulfiller;
+    uint writeCount = 0;
+
+    kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed");
+      writeInProgress = true;
+      ++writeCount;
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      fulfiller = kj::mv(paf.fulfiller);
+      return paf.promise.then([this]() {
+        writeInProgress = false;
+      });
+    }
+
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+      KJ_UNIMPLEMENTED("unused");
+    }
+
+    kj::Promise<void> whenWriteDisconnected() override {
+      return kj::NEVER_DONE;
+    }
+
+  private:
+    bool writeInProgress = false;
+  };
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  auto ownStream = kj::heap<NonReentrantOutputStream>();
+  auto& stream = *ownStream;
+  ByteStreamFactory factory;
+  auto cap = factory.kjToCapnp(kj::mv(ownStream));
+
+  auto req1 = cap.writeRequest();
+  req1.setBytes("first"_kjb);
+  auto write1 = req1.send();
+
+  auto req2 = cap.writeRequest();
+  req2.setBytes("second"_kjb);
+  auto write2 = req2.send();
+
+  auto endPromise = cap.endRequest().send();
+
+  KJ_EXPECT(!write1.poll(waitScope));
+  KJ_EXPECT(!write2.poll(waitScope));
+  KJ_EXPECT(!endPromise.poll(waitScope));
+  KJ_EXPECT(stream.writeCount == 1);
+
+  // Cancel the in-flight write. Subsequent queued calls must fail with DISCONNECTED rather than
+  // invoking write() again on the broken underlying stream.
+  write1 = nullptr;
+
+  KJ_EXPECT_THROW(DISCONNECTED, write2.wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, endPromise.ignoreResult().wait(waitScope));
+  KJ_EXPECT(stream.writeCount == 1);
 }
 
 // TODO:

@@ -22,7 +22,6 @@
 #include <kj/array.h>
 #include <kj/async-coroutine-alloc.h>
 #include <kj/async.h>
-#include <kj/compat/http.h>
 #include <kj/debug.h>
 #include <kj/exception.h>
 #include <kj/test.h>
@@ -177,7 +176,7 @@ KJ_TEST("Coroutine Frame sizes") {
     DebugCoroutineAllocator allocator;
     auto promise = immediateCoroutine(allocator);
     KJ_EXPECT(allocator.totalAllocCount == 1);
-    KJ_EXPECT_CORO_SIZE(allocator.totalAllocSize == 160);
+    KJ_EXPECT_CORO_SIZE(allocator.totalAllocSize == 152);
   }
 
   {

@@ -23,6 +23,7 @@
 #include "kj/exception.h"
 #include "url.h"
 #include <kj/debug.h>
+#include <kj/hash.h>
 #include <kj/parse/char.h>
 #include <kj/string.h>
 #include <unordered_map>
@@ -332,50 +333,76 @@ void SHA1Final(
 // End SHA-1 implementation.
 // =======================================================================================
 
-static const char* METHOD_NAMES[] = {
-#define METHOD_NAME(id) #id,
+static constexpr kj::LiteralStringConst METHOD_NAMES[] = {
+#define METHOD_NAME(id) #id ""_kjc,
 KJ_HTTP_FOR_EACH_METHOD(METHOD_NAME)
 #undef METHOD_NAME
 };
 
-kj::StringPtr KJ_STRINGIFY(HttpMethod method) {
-  auto index = static_cast<uint>(method);
-  KJ_ASSERT(index < size(METHOD_NAMES), "invalid HTTP method");
+// Listed names are within the limit, so no method's name() is longer than MAX_NAME_SIZE.
+#define CHECK_NAME_SIZE(id) static_assert(sizeof(#id) - 1 <= HttpMethod::MAX_NAME_SIZE);
+KJ_HTTP_FOR_EACH_METHOD(CHECK_NAME_SIZE)
+#undef CHECK_NAME_SIZE
 
-  return METHOD_NAMES[index];
+constexpr auto HTTP_METHOD_CHARS = kj::parse::alphaNumeric.orAny("!#$%&'*+-.^_`|~");
+// The characters allowed in a method name: RFC 9110 section 5.6.2 `tchar`.
+
+kj::ArrayPtr<const char> HttpMethod::name() const {
+  if (id == Known::OTHER) {
+    return nameText.asPtr();
+  }
+  return METHOD_NAMES[static_cast<uint>(id)].asArray();
 }
 
-kj::StringPtr KJ_STRINGIFY(HttpConnectMethod method) {
-  return "CONNECT"_kj;
+uint HttpMethod::hashCode() const {
+  if (id == Known::OTHER) {
+    return kj::hashCode(name());
+  }
+  return static_cast<uint>(id);
 }
 
-static kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> consumeHttpMethod(char*& ptr) {
-  char* p = ptr;
+HttpMethod::HttpMethod(kj::ArrayPtr<const char> otherName)
+    : id(Known::OTHER) {
+  KJ_ASSERT(otherName.size() <= MAX_NAME_SIZE);
+  nameText.setSize(otherName.size());
+  nameText.asPtr().copyFrom(otherName);
+}
+
+void HttpMethod::throwInvalidKnown() {
+  KJ_FAIL_REQUIRE("HttpMethod must be constructed from a method listed in "
+      "KJ_HTTP_FOR_EACH_METHOD; use HttpMethod::tryParse() for other methods");
+}
+
+kj::ArrayPtr<const char> KJ_STRINGIFY(const HttpMethod& method) {
+  return method.name();
+}
+
+static kj::Maybe<HttpMethod> consumeKnownHttpMethod(kj::ArrayPtr<const char>& text) {
+  // Matches a method listed in KJ_HTTP_FOR_EACH_METHOD at the start of `text`, and on success
+  // removes its name from the front of `text`. Only checks that the text begins with the method
+  // name; the caller must check what follows.
+
+  size_t i = 0;
+  auto next = [&]() -> char { return i < text.size() ? text[i++] : '\0'; };
 
 #define EXPECT_REST(prefix, suffix) \
-  if (strncmp(p, #suffix, sizeof(#suffix)-1) == 0) { \
-    ptr = p + (sizeof(#suffix)-1); \
-    return kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>>(HttpMethod::prefix##suffix); \
+  if (text.slice(i).startsWith(#suffix ""_kj)) { \
+    text = text.slice(i + sizeof(#suffix) - 1); \
+    return HttpMethod::prefix##suffix; \
   } else { \
     return kj::none; \
   }
 
-  switch (*p++) {
+  switch (next()) {
     case 'A': EXPECT_REST(A,CL)
     case 'B': EXPECT_REST(B,AN)
     case 'C':
-      switch (*p++) {
+      switch (next()) {
         case 'H': EXPECT_REST(CH,ECKOUT)
         case 'O':
-          switch (*p++) {
+          switch (next()) {
             case 'P': EXPECT_REST(COP,Y)
-            case 'N':
-              if (strncmp(p, "NECT", 4) == 0) {
-                ptr = p + 4;
-                return kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>>(HttpConnectMethod());
-              } else {
-                return kj::none;
-              }
+            case 'N': EXPECT_REST(CON,NECT)
             default: return kj::none;
           }
         default: return kj::none;
@@ -385,10 +412,10 @@ static kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> consumeHttpMethod(cha
     case 'H': EXPECT_REST(H,EAD)
     case 'L': EXPECT_REST(L,OCK)
     case 'M':
-      switch (*p++) {
+      switch (next()) {
         case 'E': EXPECT_REST(ME,RGE)
         case 'K':
-          switch (*p++) {
+          switch (next()) {
             case 'A': EXPECT_REST(MKA,CTIVITY)
             case 'C': EXPECT_REST(MKC,OL)
             default: return kj::none;
@@ -400,18 +427,18 @@ static kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> consumeHttpMethod(cha
     case 'N': EXPECT_REST(N,OTIFY)
     case 'O': EXPECT_REST(O,PTIONS)
     case 'P':
-      switch (*p++) {
+      switch (next()) {
         case 'A': EXPECT_REST(PA,TCH)
         case 'O': EXPECT_REST(PO,ST)
         case 'R':
-          if (*p++ != 'O' || *p++ != 'P') return kj::none;
-          switch (*p++) {
+          if (next() != 'O' || next() != 'P') return kj::none;
+          switch (next()) {
             case 'F': EXPECT_REST(PROPF,IND)
             case 'P': EXPECT_REST(PROPP,ATCH)
             default: return kj::none;
           }
         case 'U':
-          switch (*p++) {
+          switch (next()) {
             case 'R': EXPECT_REST(PUR,GE)
             case 'T': EXPECT_REST(PUT,)
             default: return kj::none;
@@ -421,15 +448,15 @@ static kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> consumeHttpMethod(cha
     case 'Q': EXPECT_REST(Q,UERY)
     case 'R': EXPECT_REST(R,EPORT)
     case 'S':
-      switch (*p++) {
+      switch (next()) {
         case 'E': EXPECT_REST(SE,ARCH)
         case 'U': EXPECT_REST(SU,BSCRIBE)
         default: return kj::none;
       }
     case 'T': EXPECT_REST(T,RACE)
     case 'U':
-      if (*p++ != 'N') return kj::none;
-      switch (*p++) {
+      if (next() != 'N') return kj::none;
+      switch (next()) {
         case 'L': EXPECT_REST(UNL,OCK)
         case 'S': EXPECT_REST(UNS,UBSCRIBE)
         default: return kj::none;
@@ -440,29 +467,68 @@ static kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> consumeHttpMethod(cha
 #undef EXPECT_REST
 }
 
-kj::Maybe<HttpMethod> tryParseHttpMethod(kj::StringPtr name) {
-  KJ_IF_SOME(method, tryParseHttpMethodAllowingConnect(name)) {
-    KJ_SWITCH_ONEOF(method) {
-      KJ_CASE_ONEOF(m, HttpMethod) { return m; }
-      KJ_CASE_ONEOF(m, HttpConnectMethod) { return kj::none; }
-    }
-    KJ_UNREACHABLE;
-  } else {
-    return kj::none;
+kj::Maybe<HttpMethod> HttpMethod::consumeOther(kj::ArrayPtr<const char>& text) {
+  // Like consumeKnownHttpMethod(), the caller must check what follows the name.
+
+  size_t size = 0;
+  while (size < text.size() && HTTP_METHOD_CHARS.contains(text[size])) {
+    if (size == MAX_NAME_SIZE) return kj::none;  // Too long; don't scan the rest.
+    ++size;
   }
+  if (size == 0) return kj::none;
+
+  HttpMethod result(text.first(size));
+  text = text.slice(size);
+  return result;
 }
 
-kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> tryParseHttpMethodAllowingConnect(
-    kj::StringPtr name) {
-  // const_cast OK because we don't actually access it. consumeHttpMethod() is also called by some
-  // code later than explicitly needs to use a non-const pointer.
-  char* ptr = const_cast<char*>(name.begin());
-  auto result = consumeHttpMethod(ptr);
-  if (*ptr == '\0') {
-    return result;
-  } else {
-    return kj::none;
+kj::Maybe<HttpMethod> HttpMethod::tryParse(kj::ArrayPtr<const char> name) {
+  auto rest = name;
+  KJ_IF_SOME(known, consumeKnownHttpMethod(rest)) {
+    if (rest.size() == 0) return known;
   }
+
+  rest = name;
+  KJ_IF_SOME(other, consumeOther(rest)) {
+    if (rest.size() == 0) return other;
+  }
+
+  return kj::none;
+}
+
+HttpMethod HttpMethod::parse(kj::ArrayPtr<const char> name) {
+  KJ_IF_SOME(method, tryParse(name)) {
+    return method;
+  }
+  // The name may come from a peer, so only include enough of it to show what's wrong.
+  auto prefix = name.first(kj::min(name.size(), MAX_NAME_SIZE + 1));
+  KJ_FAIL_REQUIRE("invalid HTTP method", kj::encodeCEscape(prefix.asBytes()));
+}
+
+kj::Maybe<HttpMethod> consumeHttpMethod(kj::ArrayPtr<const char>& text, bool allowOtherMethods) {
+  // Consumes the method at the start of a request line. On success, `text` is left starting at the
+  // first character after the method name, which the caller must check.
+
+  auto rest = text;
+  KJ_IF_SOME(known, consumeKnownHttpMethod(rest)) {
+    // Not a prefix of a longer name, such as "GETX".
+    if (rest.size() == 0 || !HTTP_METHOD_CHARS.contains(rest[0])) {
+      text = rest;
+      return known;
+    }
+  }
+
+  if (allowOtherMethods) return HttpMethod::consumeOther(text);
+
+  return kj::none;
+}
+
+kj::Maybe<HttpMethod> tryParseHttpMethod(kj::StringPtr name) {
+  kj::ArrayPtr<const char> rest = name;
+  KJ_IF_SOME(method, consumeKnownHttpMethod(rest)) {
+    if (rest.size() == 0) return method;
+  }
+  return kj::none;
 }
 
 // =======================================================================================
@@ -1016,8 +1082,9 @@ static char* trimHeaderEnding(kj::ArrayPtr<char> content) {
   return end;
 }
 
-HttpHeaders::RequestOrProtocolError HttpHeaders::tryParseRequest(kj::ArrayPtr<char> content) {
-  KJ_SWITCH_ONEOF(tryParseRequestOrConnect(content)) {
+HttpHeaders::RequestOrProtocolError HttpHeaders::tryParseRequest(
+    kj::ArrayPtr<char> content, bool allowOtherMethods) {
+  KJ_SWITCH_ONEOF(tryParseRequestOrConnect(content, allowOtherMethods)) {
     KJ_CASE_ONEOF(request, Request) {
       return kj::mv(request);
     }
@@ -1032,8 +1099,17 @@ HttpHeaders::RequestOrProtocolError HttpHeaders::tryParseRequest(kj::ArrayPtr<ch
   KJ_UNREACHABLE;
 }
 
+static kj::OneOf<HttpHeaders::Request, HttpHeaders::ConnectRequest> requestOrConnect(
+    HttpMethod method, kj::StringPtr target) {
+  if (method == HttpMethod::CONNECT) {
+    return HttpHeaders::ConnectRequest { target };
+  } else {
+    return HttpHeaders::Request { method, target };
+  }
+}
+
 HttpHeaders::RequestConnectOrProtocolError HttpHeaders::tryParseRequestOrConnect(
-    kj::ArrayPtr<char> content) {
+    kj::ArrayPtr<char> content, bool allowOtherMethods) {
   char* end = trimHeaderEnding(content);
   if (end == nullptr) {
     return ProtocolError { 400, "Bad Request",
@@ -1044,7 +1120,9 @@ HttpHeaders::RequestConnectOrProtocolError HttpHeaders::tryParseRequestOrConnect
 
   HttpHeaders::RequestConnectOrProtocolError result;
 
-  KJ_IF_SOME(method, consumeHttpMethod(ptr)) {
+  kj::ArrayPtr<const char> rest(ptr, end);
+  KJ_IF_SOME(method, consumeHttpMethod(rest, allowOtherMethods)) {
+    ptr += rest.begin() - ptr;
     if (*ptr != ' ' && *ptr != '\t') {
       return ProtocolError { 501, "Not Implemented",
           "Unrecognized request method.", content };
@@ -1059,14 +1137,7 @@ HttpHeaders::RequestConnectOrProtocolError HttpHeaders::tryParseRequestOrConnect
           "Invalid request line.", content };
     }
 
-    KJ_SWITCH_ONEOF(method) {
-      KJ_CASE_ONEOF(m, HttpMethod) {
-        result = HttpHeaders::Request { m, KJ_ASSERT_NONNULL(path) };
-      }
-      KJ_CASE_ONEOF(m, HttpConnectMethod) {
-        result = HttpHeaders::ConnectRequest { KJ_ASSERT_NONNULL(path) };
-      }
-    }
+    result = requestOrConnect(method, KJ_ASSERT_NONNULL(path));
   } else {
     return ProtocolError { 501, "Not Implemented",
         "Unrecognized request method.", content };
@@ -1162,8 +1233,7 @@ kj::String HttpHeaders::serializeRequest(
 kj::String HttpHeaders::serializeConnectRequest(
     kj::StringPtr authority,
     kj::ArrayPtr<const kj::StringPtr> connectionHeaders) const {
-  requireValidRequestUrl(authority);
-  return serialize("CONNECT"_kj, authority, "HTTP/1.1"_kj, connectionHeaders);
+  return serializeRequest(HttpMethod::CONNECT, authority, connectionHeaders);
 }
 
 kj::String HttpHeaders::serializeResponse(
@@ -1442,38 +1512,28 @@ static constexpr size_t MAX_CHUNK_HEADER_SIZE = 32;
 
 class HttpInputStreamImpl final: public HttpInputStream,
                                  public WrappableStreamMixin<HttpInputStreamImpl> {
-private:
-  static kj::OneOf<HttpHeaders::Request, HttpHeaders::ConnectRequest> getResumingRequest(
-      kj::OneOf<HttpMethod, HttpConnectMethod> method,
-      kj::StringPtr url) {
-    KJ_SWITCH_ONEOF(method) {
-      KJ_CASE_ONEOF(m, HttpMethod) {
-        return HttpHeaders::Request { m, url };
-      }
-      KJ_CASE_ONEOF(m, HttpConnectMethod) {
-        return HttpHeaders::ConnectRequest { url };
-      }
-    }
-    KJ_UNREACHABLE;
-  }
 public:
-  explicit HttpInputStreamImpl(AsyncInputStream& inner, const HttpHeaderTable& table)
-      : inner(inner), headerBuffer(kj::heapArray<char>(MIN_BUFFER)), headers(table) {
+  explicit HttpInputStreamImpl(AsyncInputStream& inner, const HttpHeaderTable& table,
+      size_t maxBuffer = MAX_BUFFER)
+      : inner(inner), headerBuffer(kj::heapArray<char>(MIN_BUFFER)), maxBuffer(maxBuffer),
+        headers(table) {
   }
 
   explicit HttpInputStreamImpl(AsyncInputStream& inner,
       kj::Array<char> headerBufferParam,
       kj::ArrayPtr<char> leftoverParam,
-      kj::OneOf<HttpMethod, HttpConnectMethod> method,
+      HttpMethod method,
       kj::StringPtr url,
-      HttpHeaders headers)
+      HttpHeaders headers,
+      size_t maxBuffer)
       : inner(inner),
         headerBuffer(kj::mv(headerBufferParam)),
+        maxBuffer(maxBuffer),
         // Initialize `messageHeaderEnd` to a safe value, we'll adjust it below.
         messageHeaderEnd(leftoverParam.begin() - headerBuffer.begin()),
         leftover(leftoverParam),
         headers(kj::mv(headers)),
-        resumingRequest(getResumingRequest(method, url)) {
+        resumingRequest(requestOrConnect(method, url)) {
     // Constructor used for resuming a SuspendedRequest.
 
     // We expect headerBuffer to look like this:
@@ -1497,6 +1557,10 @@ public:
 
   bool canReuse() {
     return !broken && pendingMessageCount == 0;
+  }
+
+  void setAllowOtherMethods(bool allow) {
+    allowOtherMethods = allow;
   }
 
   bool canSuspend() {
@@ -1534,7 +1598,7 @@ public:
         co_return HttpInputStream::Request { request.method, request.url, headers, kj::mv(body) };
       }
       KJ_CASE_ONEOF(request, HttpHeaders::ConnectRequest) {
-        auto body = getEntityBody(HttpInputStreamImpl::REQUEST, HttpConnectMethod(), 0, headers);
+        auto body = getEntityBody(HttpInputStreamImpl::REQUEST, HttpMethod::CONNECT, 0, headers);
         co_return HttpInputStream::Connect { request.authority, headers, kj::mv(body) };
       }
       KJ_CASE_ONEOF(error, HttpHeaders::ProtocolError) {
@@ -1656,7 +1720,7 @@ public:
         co_return protocolError;
       }
       KJ_CASE_ONEOF(text, kj::ArrayPtr<char>) {
-        KJ_REQUIRE(text.size() > 0) { break; }
+        KJ_REQUIRE(text.size() > 0);
 
         uint64_t value = 0;
         for (char c: text) {
@@ -1668,11 +1732,10 @@ public:
           } else if ('A' <= c && c <= 'F') {
             digit = c - 'A' + 10;
           } else {
-            KJ_FAIL_REQUIRE("invalid HTTP chunk size", text, text.asBytes()) { break; }
-            co_return value;
+            KJ_FAIL_REQUIRE("invalid HTTP chunk size", text, text.asBytes());
           }
           KJ_REQUIRE(value <= (uint64_t(kj::maxValue) >> 4),
-              "HTTP chunk size overflow", text, text.asBytes()) { break; }
+              "HTTP chunk size overflow", text, text.asBytes());
           value = value * 16 + digit;
         }
 
@@ -1696,7 +1759,7 @@ public:
       }
       KJ_CASE_ONEOF(text, kj::ArrayPtr<char>) {
         headers.clear();
-        co_return headers.tryParseRequestOrConnect(text);
+        co_return headers.tryParseRequestOrConnect(text, allowOtherMethods);
       }
     }
 
@@ -1782,7 +1845,7 @@ public:
 
   kj::Own<kj::AsyncInputStream> getEntityBody(
       RequestOrResponse type,
-      kj::OneOf<HttpMethod, HttpConnectMethod> method,
+      HttpMethod method,
       uint statusCode,
       const kj::HttpHeaders& headers);
 
@@ -1811,6 +1874,7 @@ public:
 private:
   AsyncInputStream& inner;
   kj::Array<char> headerBuffer;
+  size_t maxBuffer;
 
   size_t messageHeaderEnd = 0;
   // Position in headerBuffer where the message headers end -- further buffer space can
@@ -1824,6 +1888,9 @@ private:
 
   kj::Maybe<kj::OneOf<HttpHeaders::Request, HttpHeaders::ConnectRequest>> resumingRequest;
   // Non-null if we're resuming a SuspendedRequest.
+
+  bool allowOtherMethods = false;
+  // Whether request methods not listed in KJ_HTTP_FOR_EACH_METHOD are accepted.
 
   bool lineBreakBeforeNextHeader = false;
   // If true, the next await should expect to start with a spurious '\n' or '\r\n'. This happens
@@ -1857,7 +1924,8 @@ private:
   };
 
   void growHeaderBuffer() {
-    auto newBuffer = kj::heapArray<char>(headerBuffer.size() * 2);
+    // Double the buffer, but stop at maxBuffer.
+    auto newBuffer = kj::heapArray<char>(kj::min(headerBuffer.size() * 2, maxBuffer));
     memcpy(newBuffer.begin(), headerBuffer.begin(), headerBuffer.size());
 
     // A non-empty leftover is consumed and cleared before we get here. An empty leftover may still
@@ -1865,6 +1933,14 @@ private:
     // reading the next header.
     leftover = nullptr;
     headerBuffer = kj::mv(newBuffer);
+  }
+
+  static HttpHeaders::ProtocolError headerTooLargeError() {
+    return HttpHeaders::ProtocolError {
+        .statusCode = 431,
+        .statusMessage = "Request Header Fields Too Large",
+        .description = "header too large.",
+        .rawContent = nullptr };
   }
 
   kj::Promise<kj::OneOf<kj::ArrayPtr<char>, HttpHeaders::ProtocolError>> readHeader(
@@ -1913,12 +1989,8 @@ private:
               // Can't grow because we'd invalidate the HTTP headers.
               kj::throwException(KJ_EXCEPTION(FAILED, "invalid HTTP chunk size"));
             }
-            if (headerBuffer.size() >= MAX_BUFFER) {
-              co_return HttpHeaders::ProtocolError {
-                  .statusCode = 431,
-                  .statusMessage = "Request Header Fields Too Large",
-                  .description = "header too large.",
-                  .rawContent = nullptr };
+            if (headerBuffer.size() >= maxBuffer) {
+              co_return headerTooLargeError();
             }
             growHeaderBuffer();
           }
@@ -1990,9 +2062,14 @@ private:
           endIndex -= 1 + (nl[-1] == '\r');
 
           if (type == HeaderType::MESSAGE) {
-            if (headerBuffer.size() - newEnd < MAX_CHUNK_HEADER_SIZE) {
-              // Ugh, there's not enough space for the secondary await buffer. Grow once more.
-              growHeaderBuffer();
+            if (headerBuffer.size() - leftoverStart < MAX_CHUNK_HEADER_SIZE) {
+              // Make room after the head for reading chunk sizes, but don't grow past the limit.
+              if (headerBuffer.size() < maxBuffer) {
+                growHeaderBuffer();
+              }
+              if (headerBuffer.size() - leftoverStart < MAX_CHUNK_HEADER_SIZE) {
+                co_return headerTooLargeError();
+              }
             }
             messageHeaderEnd = endIndex;
           } else {
@@ -2337,16 +2414,13 @@ static_assert(!fastCaseCmp<'f','O','o','B','1','a'>("FooB1"), "");
 
 kj::Own<kj::AsyncInputStream> HttpInputStreamImpl::getEntityBody(
     RequestOrResponse type,
-    kj::OneOf<HttpMethod, HttpConnectMethod> method,
+    HttpMethod method,
     uint statusCode,
     const kj::HttpHeaders& headers) {
   KJ_REQUIRE(headerBuffer.size() > 0, "Cannot get entity body after header buffer release.");
 
-  auto isHeadRequest = method.tryGet<HttpMethod>().map([](auto& m) {
-    return m == HttpMethod::HEAD;
-  }).orDefault(false);
-
-  auto isConnectRequest = method.is<HttpConnectMethod>();
+  auto isHeadRequest = method == HttpMethod::HEAD;
+  auto isConnectRequest = method == HttpMethod::CONNECT;
 
   // Rules to determine how HTTP entity-body is delimited:
   //   https://tools.ietf.org/html/rfc7230#section-3.3.3
@@ -2416,7 +2490,7 @@ kj::Own<kj::AsyncInputStream> HttpInputStreamImpl::getEntityBody(
       return kj::heap<HttpConnectionCloseEntityReader>(*this);
     }
 
-    KJ_FAIL_REQUIRE("unknown transfer encoding", te) { break; };
+    KJ_FAIL_REQUIRE("unknown transfer encoding", te);
   }
 
   // #4 and #5
@@ -2494,7 +2568,7 @@ public:
   void writeHeaders(String content) {
     // Writes some header content and begins a new entity body.
 
-    KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed") { return; }
+    KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed");
     KJ_REQUIRE(!inBody, "previous HTTP message body incomplete; can't write more messages");
     inBody = true;
 
@@ -2502,8 +2576,8 @@ public:
   }
 
   void writeBodyData(kj::String content) {
-    KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed") { return; }
-    KJ_REQUIRE(inBody) { return; }
+    KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed");
+    KJ_REQUIRE(inBody);
 
     queueWrite(kj::mv(content));
   }
@@ -2581,7 +2655,7 @@ public:
   void finishBody() {
     // Called when entire body was written.
 
-    KJ_REQUIRE(inBody) { return; }
+    KJ_REQUIRE(inBody);
     inBody = false;
 
     if (writeInProgress) {
@@ -2597,8 +2671,12 @@ public:
   }
 
   void abortBody() {
-    // Called if the application failed to write all expected body bytes.
-    KJ_REQUIRE(inBody) { return; }
+    // Called if the application failed to write all expected body bytes. Called from
+    // ~HttpEntityBodyWriter(), so don't throw during unwind.
+    if (!inBody) {
+      KJ_DTOR_FAIL_REQUIRE("abortBody() called outside of a message body");
+      return;
+    }
     inBody = false;
     broken = true;
 
@@ -2935,9 +3013,7 @@ public:
     if (actual < length) {
       getInner().abortBody();
       KJ_FAIL_REQUIRE(
-          "value returned by input.tryGetLength() was greater than actual bytes transferred") {
-        break;
-      }
+          "value returned by input.tryGetLength() was greater than actual bytes transferred");
     }
 
     getInner().writeBodyData(kj::str("\r\n"));
@@ -3049,17 +3125,32 @@ public:
       if (recvHeader.hasRsv2or3()) {
         return sendCloseDueToError(1002, "Received frame had RSV bits 2 or 3 set");
       }
+      // RFC 7692 section 6: RSV1 (Per-Message Compressed bit) MUST only appear on the first
+      // frame of a data message. Reject it on control frames and continuation frames to prevent
+      // over-allocating the payload buffer without initializing the trailing bytes.
+      if (recvHeader.isCompressed() &&
+          (recvHeader.getOpcode() >= OPCODE_FIRST_CONTROL ||
+           recvHeader.getOpcode() == OPCODE_CONTINUATION)) {
+        return sendCloseDueToError(
+            1002, "Received frame had RSV1 set on a control or continuation frame");
+      }
 
       recvData = recvData.slice(headerSize, recvData.size());
 
       size_t payloadLen = recvHeader.getPayloadLen();
+      auto opcode = recvHeader.getOpcode();
+      bool isData = opcode < OPCODE_FIRST_CONTROL;
+      if (!isData) {
+        if (payloadLen > 125) {
+          return sendCloseDueToError(
+              1002, "Received control frame with payload larger than 125 bytes");
+        }
+      }
       if (payloadLen > maxSize) {
         auto description = kj::str("Message is too large: ", payloadLen, " > ", maxSize);
         return sendCloseDueToError(1009, description.asPtr()).attach(kj::mv(description));
       }
 
-      auto opcode = recvHeader.getOpcode();
-      bool isData = opcode < OPCODE_FIRST_CONTROL;
       if (opcode == OPCODE_CONTINUATION) {
         if (fragments.empty()) {
           return sendCloseDueToError(1002, "Unexpected continuation frame");
@@ -3080,7 +3171,7 @@ public:
       kj::Maybe<size_t> originalMaxSize; // maxSize from first `receive()` call
       if (isFin) {
         size_t amountToAllocate;
-        if (recvHeader.isCompressed() || fragmentCompressed) {
+        if (isData && (recvHeader.isCompressed() || fragmentCompressed)) {
           // Add 4 since we append 0x00 0x00 0xFF 0xFF to the tail of the payload.
           // See: https://datatracker.ietf.org/doc/html/rfc7692#section-7.2.2
           amountToAllocate = payloadLen + 4;
@@ -3651,18 +3742,32 @@ private:
       // If (de)compression is successful, the result is returned as a Vector, otherwise,
       // an Exception is thrown.
 
-      ctx.next_in = const_cast<byte*>(reinterpret_cast<const byte*>(message.begin()));
-      ctx.avail_in = message.size();
-
       kj::Vector<Result> parts;
-      KJ_SWITCH_ONEOF(processLoop(maxSize)) {
-        KJ_CASE_ONEOF(protocolError, ProtocolError) {
-          return kj::mv(protocolError);
+      do {
+        // Intermediate Z_SYNC_FLUSH boundaries are valid within a single compressed message.
+        size_t size = kj::min(message.size(), uInt(kj::maxValue));
+        ctx.next_in = const_cast<byte*>(message.begin());
+        ctx.avail_in = static_cast<uInt>(size);
+        KJ_SWITCH_ONEOF(processLoop(maxSize)) {
+          KJ_CASE_ONEOF(protocolError, ProtocolError) {
+            return kj::mv(protocolError);
+          }
+          KJ_CASE_ONEOF(dataParts, kj::Vector<Result>) {
+            KJ_IF_SOME(limit, maxSize) {
+              if (size < message.size()) {
+                // The output limit applies to the whole message, not independently to each chunk.
+                for (auto& part: dataParts) limit -= part.size;
+              }
+            }
+            if (parts.empty()) {
+              parts = kj::mv(dataParts);
+            } else {
+              for (auto& part: dataParts) parts.add(kj::mv(part));
+            }
+          }
         }
-        KJ_CASE_ONEOF(dataParts, kj::Vector<Result>) {
-          parts = kj::mv(dataParts);
-        }
-      }
+        message = message.slice(size);
+      } while (message.size() > 0);
 
       size_t amountToAllocate = 0;
       for (const auto& part : parts) {
@@ -4214,11 +4319,8 @@ class WebSocketPipeImpl final: public WebSocket, public kj::Refcounted {
 
 public:
   ~WebSocketPipeImpl() noexcept(false) {
-    KJ_REQUIRE(state == kj::none || ownState.get() != nullptr,
-        "destroying WebSocketPipe with operation still in-progress; probably going to segfault") {
-      // Don't std::terminate().
-      break;
-    }
+    KJ_DTOR_REQUIRE(state == kj::none || ownState.get() != nullptr,
+        "destroying WebSocketPipe with operation still in-progress; probably going to segfault");
   }
 
   void abort() override {
@@ -5786,6 +5888,7 @@ public:
 
   Request request(HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
                   kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
+    KJ_REQUIRE(method != HttpMethod::CONNECT, "use connect() for CONNECT requests");
     KJ_REQUIRE(!upgraded,
         "can't make further requests on this HttpClient because it has been or is in the process "
         "of being upgraded");
@@ -6083,7 +6186,7 @@ public:
               kj::heap(responseHeaders.clone()),
               httpInput.getEntityBody(
                   HttpInputStreamImpl::RESPONSE,
-                  HttpConnectMethod(),
+                  HttpMethod::CONNECT,
                   response.statusCode,
                   responseHeaders)),
               KJ_EXCEPTION(DISCONNECTED, "the connect request was rejected"));
@@ -6200,8 +6303,7 @@ kj::Own<HttpClient> newHttpClient(
 
 HttpClient::Response HttpClientErrorHandler::handleProtocolError(
       HttpHeaders::ProtocolError protocolError) {
-  KJ_FAIL_REQUIRE(protocolError.description) { break; }
-  return HttpClient::Response();
+  KJ_FAIL_REQUIRE(protocolError.description);
 }
 
 HttpClient::WebSocketResponse HttpClientErrorHandler::handleWebSocketProtocolError(
@@ -7902,9 +8004,11 @@ public:
       : server(server),
         stream(stream),
         factory(kj::mv(factory)),
-        httpInput(makeHttpInput(stream, server.requestHeaderTable, kj::mv(suspendedRequest))),
+        httpInput(makeHttpInput(stream, server.requestHeaderTable, kj::mv(suspendedRequest),
+            server.settings.maxHeaderSize)),
         httpOutput(stream),
         wantCleanDrain(wantCleanDrain) {
+    httpInput.setAllowOtherMethods(server.settings.allowOtherMethods);
     ++server.connectionCount;
   }
   ~Connection() noexcept(false) {
@@ -7977,7 +8081,7 @@ private:
 
   HttpInputStreamImpl httpInput;
   HttpOutputStream httpOutput;
-  kj::Maybe<kj::OneOf<HttpMethod, HttpConnectMethod>> currentMethod;
+  kj::Maybe<HttpMethod> currentMethod;
   bool timedOut = false;
   bool closed = false;
   bool upgraded = false;
@@ -7992,7 +8096,8 @@ private:
   static HttpInputStreamImpl makeHttpInput(
       kj::AsyncIoStream& stream,
       const kj::HttpHeaderTable& table,
-      kj::Maybe<SuspendedRequest> suspendedRequest) {
+      kj::Maybe<SuspendedRequest> suspendedRequest,
+      size_t maxHeaderSize) {
     // Constructor helper function to create our HttpInputStreamImpl.
 
     KJ_IF_SOME(sr, suspendedRequest) {
@@ -8001,9 +8106,10 @@ private:
           sr.leftover.asChars(),
           sr.method,
           sr.url,
-          kj::mv(sr.headers));
+          kj::mv(sr.headers),
+          maxHeaderSize);
     }
-    return HttpInputStreamImpl(stream, table);
+    return HttpInputStreamImpl(stream, table, maxHeaderSize);
   }
 
   kj::Promise<LoopResult> loop() {
@@ -8184,7 +8290,7 @@ private:
   kj::Promise<LoopResult> onConnect(HttpHeaders::ConnectRequest& request) {
     auto& headers = httpInput.getHeaders();
 
-    currentMethod = HttpConnectMethod();
+    currentMethod = HttpMethod::CONNECT;
 
     // The HTTP specification says that CONNECT requests have no meaningful payload
     // but stops short of saying that CONNECT *cannot* have a payload. Implementations
@@ -8213,7 +8319,7 @@ private:
       });
     }
 
-    SuspendableRequest suspendable(*this, HttpConnectMethod(), request.authority, headers);
+    SuspendableRequest suspendable(*this, HttpMethod::CONNECT, request.authority, headers);
     auto maybeService = factory(suspendable);
 
     if (suspended) {
@@ -8404,9 +8510,7 @@ private:
       connectionHeaders[HttpHeaders::BuiltinIndices::CONNECTION] = "close";
     }
 
-    bool isHeadRequest = method.tryGet<HttpMethod>().map([](auto& m) {
-        return m == HttpMethod::HEAD;
-      }).orDefault(false);
+    bool isHeadRequest = method == HttpMethod::HEAD;
 
     if (statusCode == 204 || statusCode == 304) {
       // No entity-body.
@@ -8466,9 +8570,7 @@ private:
         "can't call acceptWebSocket() if the request headers didn't have Upgrade: WebSocket");
 
     auto method = KJ_REQUIRE_NONNULL(currentMethod, "already called send()");
-    KJ_REQUIRE(method.tryGet<HttpMethod>().map([](auto& m) {
-      return m == HttpMethod::GET;
-    }).orDefault(false), "WebSocket must be initiated with a GET request.");
+    KJ_REQUIRE(method == HttpMethod::GET, "WebSocket must be initiated with a GET request.");
 
     if (requestHeaders.get(HttpHeaderId::SEC_WEBSOCKET_VERSION).orDefault(nullptr) != "13") {
       return sendWebSocketError("The requested WebSocket version is not supported.");
@@ -8622,7 +8724,7 @@ private:
   void accept(uint statusCode, kj::StringPtr statusText, const HttpHeaders& headers) override {
     auto method = KJ_REQUIRE_NONNULL(currentMethod, "already called send()");
     currentMethod = kj::none;
-    KJ_ASSERT(method.is<HttpConnectMethod>(), "only use accept() with CONNECT requests");
+    KJ_ASSERT(method == HttpMethod::CONNECT, "only use accept() with CONNECT requests");
     KJ_REQUIRE(statusCode >= 200 && statusCode < 300, "the statusCode must be 2xx for accept");
     tunnelRejected = kj::none;
 
@@ -8640,7 +8742,7 @@ private:
       const HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize) override {
     auto method = KJ_REQUIRE_NONNULL(currentMethod, "already called send()");
-    KJ_REQUIRE(method.is<HttpConnectMethod>(), "Only use reject() with CONNECT requests.");
+    KJ_REQUIRE(method == HttpMethod::CONNECT, "Only use reject() with CONNECT requests.");
     KJ_REQUIRE(statusCode < 200 || statusCode >= 300, "the statusCode must not be 2xx for reject.");
     tunnelRejected = Maybe<kj::Promise<LoopResult>>(BREAK_LOOP_CONN_OK);
 
@@ -8774,7 +8876,7 @@ void HttpServer::taskFailed(kj::Exception&& exception) {
 
 HttpServer::SuspendedRequest::SuspendedRequest(
     kj::Array<byte> bufferParam, kj::ArrayPtr<byte> leftoverParam,
-    kj::OneOf<HttpMethod, HttpConnectMethod> method,
+    HttpMethod method,
     kj::StringPtr url, HttpHeaders headers)
     : buffer(kj::mv(bufferParam)),
       leftover(leftoverParam),

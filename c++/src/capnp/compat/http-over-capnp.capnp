@@ -30,14 +30,19 @@ $Cxx.allowCancellation;
 
 interface HttpService {
   request @1 (request :HttpRequest, context :ClientRequestContext)
-          -> (requestBody :ByteStream);
+          -> (requestBody :ByteStream, response :HttpResponse);
   # Perform an HTTP request.
   #
   # The client sends the request method/url/headers. The server responds with a `ByteStream` where
   # the client can make calls to stream up the request body. `requestBody` will be null in the case
   # that request.bodySize.fixed == 0.
   #
-  # The server will send a response by invoking a method on `callback`.
+  # The server will send a response by invoking a method on `context`.
+  #
+  # Alternatively, if `response` is non-null in the results, it is the whole response, and the
+  # server made no call to `context`. The body is `inlineBody`, or empty if that is null. A server
+  # only does this if the request's `maxResponseForm` is at least `responseFormReturned`: a client
+  # that does not look for a response in the results finishes the request without one.
   #
   # `request()` does not return until the server is completely done processing the request,
   # including sending the response. The client therefore must use promise pipelining to send the
@@ -73,9 +78,11 @@ interface HttpService {
     # Provides callbacks for the server to send the response.
 
     startResponse @0 (response :HttpResponse) -> (body :ByteStream);
-    # Server calls this method to send the response status and headers and to begin streaming the
-    # response body. `body` will be null in the case that response.bodySize.fixed == 0, which is
-    # required for HEAD responses and status codes 204, 205, and 304.
+    # The server calls this method to send the response status and headers. If `response.inlineBody`
+    # is non-null, the client reads the body from that field and returns a null `body`, even if
+    # `inlineBody` is empty. The client also returns null when `response.bodySize.fixed == 0`,
+    # as for HEAD responses and status codes 204 and 304. Otherwise it returns a stream for the
+    # server to write.
 
     startWebSocket @1 (headers :List(HttpHeader), upSocket :WebSocket)
                    -> (downSocket :WebSocket);
@@ -153,6 +160,29 @@ struct HttpRequest {
     unknown @3 :Void;   # e.g. due to transfer-encoding: chunked
     fixed @4 :UInt64;   # e.g. due to content-length
   }
+
+  methodName @5 :Text;
+  # The method's name, if `method` is `other`. Null otherwise.
+
+  maxResponseForm @6 :UInt8;
+  # The highest form of response that the client reads: one of the `responseForm` constants
+  # below. Each form includes the ones before it, and the server uses none above this one. A
+  # client that does not set the field, as one that predates it, gets `responseFormStreamed`.
+  #
+  # An intermediary that passes a request on with the value it received has to relay the response
+  # in whichever of those forms it arrives.
+
+  const responseFormStreamed :UInt8 = 0;
+  # `startResponse()` carries the status and headers, and returns the stream that the server
+  # writes the body to.
+
+  const responseFormInlineBody :UInt8 = 1;
+  # `startResponse()` may also carry the body, in `HttpResponse.inlineBody`, and then returns no
+  # stream.
+
+  const responseFormReturned :UInt8 = 2;
+  # The results of `request()` may also carry the whole response, in which case the server makes
+  # no call to `context`.
 }
 
 struct HttpResponse {
@@ -165,13 +195,21 @@ struct HttpResponse {
     unknown @3 :Void;   # e.g. due to transfer-encoding: chunked
     fixed @4 :UInt64;   # e.g. due to content-length
   }
+
+  inlineBody @5 :Data;
+  # If non-null, the response body. `bodySize` is `fixed`; if `inlineBody` is shorter than that,
+  # the body ended early, as if the stream had been dropped at that point.
+  #
+  # Sent in `startResponse()`, which then returns no `body` stream, and in the results of
+  # `request()`. Only sent if the request's `maxResponseForm` is at least
+  # `responseFormInlineBody`: a client that does not know this field returns a stream from
+  # `startResponse()`, which is then dropped unused, and sees the body end before its first byte.
 }
 
 enum HttpMethod {
-  # This enum aligns precisely with the kj::HttpMethod enum. However, the backwards-compat
-  # constraints of a public-facing C++ enum vs. an internal Cap'n Proto interface differ in
-  # several ways, which could possibly lead to divergence someday. For now, a unit test verifies
-  # that they match exactly; if that test ever fails, we'll have to figure out what to do about it.
+  # Each enumerant except `other` stands for the kj::HttpMethod of the same name. A method added
+  # to KJ_HTTP_FOR_EACH_REQUEST_METHOD needs an enumerant here too, after `other`. CONNECT has
+  # none: CONNECT requests use `HttpService.connect()`.
 
   get @0;
   head @1;
@@ -205,6 +243,10 @@ enum HttpMethod {
 
   query @26;
   ban @27;
+
+  other @28;
+  # A method kj doesn't list; see `HttpRequest.methodName`. Peers that predate `other` will
+  # reject requests that use it as having an unknown method.
 }
 
 annotation commonText @0x857745131db6fc83(enumerant) :Text;

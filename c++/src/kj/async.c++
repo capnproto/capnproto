@@ -565,8 +565,8 @@ public:
     if (error != 0) {
       KJ_FAIL_SYSCALL("posix_memalign", error);
     }
-    memset(allocPtr, 0, totalSize);
     coreLocalFreelists = reinterpret_cast<CoreLocalFreelist*>(allocPtr);
+    kj::asBytes(coreLocalFreelists, nproc).fill(0);
 #endif
   }
 
@@ -838,7 +838,7 @@ struct Executor::Impl {
     KJ_DEFER(state.lockExclusive());
 
     for (auto& event: s.start) {
-      KJ_ASSERT(event.state == _::XThreadEvent::QUEUED, event.state) { break; }
+      KJ_DTOR_ASSERT(event.state == _::XThreadEvent::QUEUED, event.state);
       s.start.remove(event);
       event.setDisconnected();
       event.sendReply();
@@ -846,7 +846,7 @@ struct Executor::Impl {
     }
 
     for (auto& event: s.executing) {
-      KJ_ASSERT(event.state == _::XThreadEvent::EXECUTING, event.state) { break; }
+      KJ_DTOR_ASSERT(event.state == _::XThreadEvent::EXECUTING, event.state);
       s.executing.remove(event);
       event.promiseNode = kj::none;
       event.setDisconnected();
@@ -855,7 +855,7 @@ struct Executor::Impl {
     }
 
     for (auto& event: s.cancel) {
-      KJ_ASSERT(event.state == _::XThreadEvent::CANCELING, event.state) { break; }
+      KJ_DTOR_ASSERT(event.state == _::XThreadEvent::CANCELING, event.state);
       s.cancel.remove(event);
       event.promiseNode = kj::none;
       event.setDoneState();
@@ -900,16 +900,17 @@ void XThreadEvent::ensureDoneOrCanceled() {
   if (kj::atomicLoad(&state, kj::AtomicMemoryOrder::ACQUIRE) != DONE) {
     auto lock = targetExecutor->impl->state.lockExclusive();
 
-    const EventLoop* loop;
+    const EventLoop* loop = nullptr;
     KJ_IF_SOME(l, lock->loop) {
       loop = &l;
     } else {
       // Target event loop is already dead, so we know it's already working on transitioning all
-      // events to the DONE state. We can just wait.
+      // events to the DONE state. We can just wait. The switch below then has nothing to do, but
+      // disconnect() queues a reply to this thread before marking the event DONE, so we must still
+      // remove the event from our reply queue afterwards.
       lock.wait([&](auto&) {
         return kj::atomicLoad(&state, kj::AtomicMemoryOrder::ACQUIRE) == DONE;
       });
-      return;
     }
 
     switch (state) {
@@ -1417,7 +1418,7 @@ struct FiberStack::Impl {
       KJ_FAIL_SYSCALL("mmap(new stack)", errno);
     }
     KJ_ON_SCOPE_FAILURE({
-      KJ_SYSCALL(munmap(stackMapping, allocSize)) { break; }
+      KJ_DTOR_SYSCALL(munmap(stackMapping, allocSize));
     });
 
 #if __linux__
@@ -1467,7 +1468,8 @@ struct FiberStack::Impl {
   static void free(Impl* impl, size_t stackSize) {
     size_t allocSize = stackSize + getPageSize();
     void* stack = reinterpret_cast<byte*>(impl + 1) - allocSize;
-    KJ_SYSCALL(munmap(stack, allocSize)) { break; }
+    // Called from ~FiberStack().
+    KJ_DTOR_SYSCALL(munmap(stack, allocSize));
   }
 
   static size_t getPageSize() {
@@ -1808,9 +1810,9 @@ EventLoop::~EventLoop() noexcept(false) {
   // EventLoop itself, so if there are events on the loop, this indicates a memory leak.
   _::Event* firstEvent = head();
 
-  KJ_REQUIRE(firstEvent == &tailSentinel,
-             "EventLoop destroyed with events still in the queue.  Memory leak?",
-             firstEvent->traceEvent()) {
+  if (firstEvent != &tailSentinel) {
+    // Trace the event before unlinking anything.
+    auto trace = firstEvent->traceEvent();
 
     // Unlink all the events and hope that no one ever fires them...
     for (_::Event* event = firstEvent; event != &tailSentinel;) {
@@ -1820,7 +1822,9 @@ EventLoop::~EventLoop() noexcept(false) {
       event->prev = nullptr;
       event = next;
     }
-    break;
+
+    KJ_DTOR_FAIL_REQUIRE(
+        "EventLoop destroyed with events still in the queue.  Memory leak?", trace);
   }
 
   threadLocalEventLoop = nullptr;
@@ -1899,16 +1903,21 @@ EventLoop::Id EventLoop::id() const { return Id(loopId); }
 
 EventLoop::Id EventLoop::Id::current() { return currentEventLoop().id(); }
 
+Maybe<EventLoop::Id> EventLoop::Id::tryCurrent() {
+  EventLoop* loop = threadLocalEventLoop;
+  if (loop == nullptr) return kj::none;
+  return loop->id();
+}
+
 void EventLoop::Id::assertCurrentEventLoop() const {
   EventLoop* loop = threadLocalEventLoop;
   KJ_ASSERT(loop != nullptr && loop->loopId == id);
 }
 
 void EventLoop::leaveScope() {
-  KJ_REQUIRE(threadLocalEventLoop == this,
-             "WaitScope destroyed in a different thread than it was created in.") {
-    break;
-  }
+  // Called from ~WaitScope().
+  KJ_DTOR_REQUIRE(threadLocalEventLoop == this,
+                  "WaitScope destroyed in a different thread than it was created in.");
   threadLocalEventLoop = nullptr;
 }
 
@@ -2212,14 +2221,24 @@ void NeverDone::wait(WaitScope& waitScope, SourceLocation location) const {
 
 void detach(kj::Promise<void>&& promise) {
   EventLoop& loop = currentEventLoop();
-  KJ_REQUIRE(loop.daemons.get() != nullptr, "EventLoop is shutting down.") { return; }
+  if (loop.daemons.get() == nullptr) {
+    // Destructors may call this while the EventLoop is being torn down, so don't throw during
+    // unwind.
+    KJ_DTOR_FAIL_REQUIRE("EventLoop is shutting down.");
+    return;
+  }
   loop.daemons->add(kj::mv(promise));
 }
 
 Event::Event(SourceLocation location)
     : next(nullptr), prev(nullptr), location(location) {}
 
-kj::EventLoop& Event::requireEventLoop() {
+// Not inlined, so that it reads the thread-local on the thread it runs on. Its callers can run on
+// a fiber whose event loop moved to another thread while the fiber was suspended, as an event loop
+// may be entered on one thread at a time (each WaitScope sets the thread's event loop); inlined,
+// the compiler could reuse the thread-local's address that the caller computed on the thread it
+// started on.
+KJ_NOINLINE kj::EventLoop& Event::requireEventLoop() {
   return KJ_REQUIRE_NONNULL(threadLocalEventLoop, "No event loop is running on this thread.");
 }
 
