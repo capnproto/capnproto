@@ -4241,6 +4241,20 @@ private:
           // Compression configurations differ.
           return false;
         }
+#if KJ_HAS_ZLIB
+        if (!config.outboundNoContextTakeover &&
+            (optOther.decompressionContext != kj::none || compressionContext != kj::none)) {
+          // Context takeover is enabled and at least one side has already advanced its DEFLATE
+          // history, so raw compressed frames would reference mismatched dictionaries.
+          return false;
+        }
+        if (!config.inboundNoContextTakeover &&
+            (optOther.compressionContext != kj::none || decompressionContext != kj::none)) {
+          // The reverse pump has to handle messages. It needs to answer Pings, but a raw pump
+          // in this direction would suppress its Pongs.
+          return false;
+        }
+#endif
       } else {
         // Only one websocket uses compression.
         return false;
