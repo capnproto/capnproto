@@ -3453,6 +3453,154 @@ KJ_TEST("WebSocket maximum compressed message size") {
   auto nread = clientTask.wait(waitScope);
   assertContainsWebSocketClose(rawCloseMessage.first(nread), 1009, "too large"_kjc);
 }
+
+KJ_TEST("WebSocket tryPumpFrom rejects used DEFLATE contexts with context takeover") {
+  KJ_HTTP_TEST_SETUP_IO;
+  FakeEntropySource maskGenerator;
+  CompressionParameters takeoverConfig{
+      .outboundNoContextTakeover = false,
+      .inboundNoContextTakeover = false,
+      .outboundMaxWindowBits = 15,
+      .inboundMaxWindowBits = 15,
+  };
+
+  // Case 1: Both source inbound and destination outbound have used context takeover.
+  // Pumping raw frames here would silently corrupt "Hello" into "Horld".
+  {
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, takeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, takeoverConfig);
+
+    auto sendFirst = client->send("Hello"_kj);
+    auto msg1 = proxyIn->receive().wait(waitScope);
+    sendFirst.wait(waitScope);
+    KJ_ASSERT(msg1.is<kj::String>());
+    KJ_EXPECT(msg1.get<kj::String>() == "Hello");
+
+    auto sendOriginFirst = proxyOut->send("World"_kj);
+    auto originMsg1 = origin->receive().wait(waitScope);
+    sendOriginFirst.wait(waitScope);
+    KJ_ASSERT(originMsg1.is<kj::String>());
+    KJ_EXPECT(originMsg1.get<kj::String>() == "World");
+
+    // tryPumpFrom() must refuse raw forwarding and fall back to message pumping.
+    KJ_EXPECT(proxyOut->tryPumpFrom(*proxyIn) == kj::none);
+
+    auto pump = proxyIn->pumpTo(*proxyOut);
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->close(1000, "bye"_kj); });
+    auto originMsg2 = origin->receive().wait(waitScope);
+    KJ_ASSERT(originMsg2.is<kj::String>());
+    KJ_EXPECT(originMsg2.get<kj::String>() == "Hello");
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    KJ_EXPECT(originClose.get<WebSocket::Close>().code == 1000);
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+
+  // Case 2: Only source inbound has used context takeover; destination is fresh.
+  // Pumping raw frames here would trigger 1002 Invalid compressed data at the origin.
+  {
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, takeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, takeoverConfig);
+
+    auto sendFirst = client->send("Hello"_kj);
+    auto msg1 = proxyIn->receive().wait(waitScope);
+    sendFirst.wait(waitScope);
+    KJ_ASSERT(msg1.is<kj::String>());
+    KJ_EXPECT(msg1.get<kj::String>() == "Hello");
+
+    KJ_EXPECT(proxyOut->tryPumpFrom(*proxyIn) == kj::none);
+
+    auto pump = proxyIn->pumpTo(*proxyOut);
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->close(1000, "bye"_kj); });
+    auto originMsg2 = origin->receive().wait(waitScope);
+    KJ_ASSERT(originMsg2.is<kj::String>());
+    KJ_EXPECT(originMsg2.get<kj::String>() == "Hello");
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+
+  // Case 3: Fresh compressed sockets with context takeover still use optimized raw pumping.
+  {
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, takeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, takeoverConfig);
+
+    auto maybePump = proxyOut->tryPumpFrom(*proxyIn);
+    KJ_ASSERT(maybePump != kj::none);
+    auto pump = KJ_ASSERT_NONNULL(kj::mv(maybePump));
+
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->send("Hello"_kj); })
+        .then([&]() { return client->close(1000, "bye"_kj); })
+        .then([&]() { client->disconnect(); });
+    for (int i = 0; i < 2; ++i) {
+      auto msg = origin->receive().wait(waitScope);
+      KJ_ASSERT(msg.is<kj::String>());
+      KJ_EXPECT(msg.get<kj::String>() == "Hello");
+    }
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+
+  // Case 4: With no_context_takeover, prior messages do not prevent optimized raw pumping.
+  {
+    CompressionParameters noTakeoverConfig{
+        .outboundNoContextTakeover = true,
+        .inboundNoContextTakeover = true,
+        .outboundMaxWindowBits = 15,
+        .inboundMaxWindowBits = 15,
+    };
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, noTakeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, noTakeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, noTakeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, noTakeoverConfig);
+
+    auto sendFirst = client->send("Hello"_kj);
+    auto msg1 = proxyIn->receive().wait(waitScope);
+    sendFirst.wait(waitScope);
+    KJ_ASSERT(msg1.is<kj::String>());
+
+    auto sendOriginFirst = proxyOut->send("World"_kj);
+    auto originMsg1 = origin->receive().wait(waitScope);
+    sendOriginFirst.wait(waitScope);
+    KJ_ASSERT(originMsg1.is<kj::String>());
+
+    auto maybePump = proxyOut->tryPumpFrom(*proxyIn);
+    KJ_ASSERT(maybePump != kj::none);
+    auto pump = KJ_ASSERT_NONNULL(kj::mv(maybePump));
+
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->close(1000, "bye"_kj); })
+        .then([&]() { client->disconnect(); });
+    auto originMsg2 = origin->receive().wait(waitScope);
+    KJ_ASSERT(originMsg2.is<kj::String>());
+    KJ_EXPECT(originMsg2.get<kj::String>() == "Hello");
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+}
 #endif
 
 class TestWebSocketService final: public HttpService, private kj::TaskSet::ErrorHandler {

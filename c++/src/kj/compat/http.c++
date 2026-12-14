@@ -3924,6 +3924,14 @@ private:
           // Compression configurations differ.
           return false;
         }
+#if KJ_HAS_ZLIB
+        if (!config.outboundNoContextTakeover &&
+            (optOther.decompressionContext != kj::none || compressionContext != kj::none)) {
+          // Context takeover is enabled and at least one side has already advanced its DEFLATE
+          // history, so raw compressed frames would reference mismatched dictionaries.
+          return false;
+        }
+#endif
       } else {
         // Only one websocket uses compression.
         return false;
