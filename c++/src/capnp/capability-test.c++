@@ -1518,6 +1518,35 @@ KJ_TEST("promise client resolves a queued call's pipelined cap before forwarding
     KJ_EXPECT(target->sawResolvedLeaf);
   }
 
+  // Multiple pipelined caps from one queued call (including one dropped before resolution): all
+  // surviving pipelined caps resolve before the next queued call is forwarded.
+  {
+    auto target = kj::rc<RecordingTarget>(leafClient.addRef());
+    auto paf = kj::newPromiseAndFulfiller<test::TestMoreStuff::Client>();
+    test::TestMoreStuff::Client client = kj::mv(paf.promise);
+
+    auto pipeline = ClientHook::from(kj::cp(client))
+        ->newCall(0, 5, kj::none, { .onlyPromisePipeline = true })
+        .sendForPipeline();
+    {
+      auto dropped = pipeline.getPointerField(0).getPointerField(1).asCap();
+    }
+    auto kept1 = pipeline.getPointerField(0).asCap();
+    auto kept2 = pipeline.getPointerField(1).asCap();
+    pipeline = nullptr;
+
+    auto callReq = client.callFooRequest();
+    callReq.setCap(test::TestInterface::Client(kj::mv(kept2)));
+    auto callPromise = callReq.send();
+
+    paf.fulfiller->fulfill(test::TestMoreStuff::Client(target.addRef()));
+
+    KJ_EXPECT(callPromise.wait(waitScope).getS() == "ok");
+    KJ_EXPECT(target->getHeldCount == 1);
+    KJ_EXPECT(target->sawResolvedLeaf);
+    KJ_EXPECT(kept1->getResolved() != kj::none);
+  }
+
   // Rejecting a promise client with multiple queued pipelined calls still drains the queue and
   // propagates the rejection to whenMoreResolved() before and after settlement.
   {

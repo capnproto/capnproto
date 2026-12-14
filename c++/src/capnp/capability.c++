@@ -313,12 +313,20 @@ static kj::Exception noPipelineException() {
       "caller specified noPromisePipelining hint, but then tried to pipeline");
 }
 
+struct PipelinedClients: public kj::Refcounted {
+  // Tracks the QueuedClients created from a queued call's QueuedPipeline so QueuedClient::resolve()
+  // can await their resolution before forwarding the next queued call — even if the caller dropped
+  // the QueuedPipeline immediately after calling getPipelinedCap().
+  kj::Vector<kj::WeakRc<ClientHook>> clients;
+};
+
 class QueuedPipeline final: public PipelineHook {
   // A PipelineHook which simply queues calls while waiting for a PipelineHook to which to forward
   // them.
 
 public:
-  QueuedPipeline(kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>>&& promiseParam)
+  QueuedPipeline(kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>>&& promiseParam,
+                 kj::Maybe<kj::Rc<PipelinedClients>> pipelinedClients)
       : promise(promiseParam.fork()),
         selfResolutionOp(promise.addBranch().then(
             [this](kj::Maybe<kj::Rc<PipelineHook>> inner) {
@@ -329,7 +337,8 @@ public:
           }
         }, [this](kj::Exception&& exception) {
           redirect = newBrokenPipeline(kj::mv(exception));
-        }).eagerlyEvaluate(nullptr)) {}
+        }).eagerlyEvaluate(nullptr)),
+        pipelinedClients(kj::mv(pipelinedClients)) {}
 
   kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
     auto copy = kj::heapArrayBuilder<PipelineOp>(ops.size());
@@ -349,6 +358,10 @@ private:
 
   kj::Promise<void> selfResolutionOp;
   // Represents the operation which will set `redirect` when possible.
+
+  kj::Maybe<kj::Rc<PipelinedClients>> pipelinedClients;
+  // Shared with the originating QueuedCall, if any, so it can await resolution of any pipelined
+  // capabilities created from this pipeline.
 
   kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>> clientMap;
   // If the same pipelined cap is requested twice, we have to return the same object. This is
@@ -430,8 +443,13 @@ public:
       return r->call(interfaceId, methodId, kj::mv(context), hints);
     }
 
+    auto pipelinedClients = hints.noPromisePipelining
+        ? kj::Maybe<kj::Rc<PipelinedClients>>(kj::none)
+        : kj::Maybe<kj::Rc<PipelinedClients>>(kj::rc<PipelinedClients>());
+
     auto promise = kj::newAdaptedPromise<CallResult, QueuedCall>(
-        *this, interfaceId, methodId, kj::mv(context), hints);
+        *this, interfaceId, methodId, kj::mv(context), hints,
+        pipelinedClients.map([](kj::Rc<PipelinedClients>& p) { return p.addRef(); }));
 
     if (hints.noPromisePipelining) {
       // Optimize for no pipelining.
@@ -445,7 +463,7 @@ public:
       });
       return VoidPromiseAndPipeline {
         kj::NEVER_DONE,
-        kj::rc<QueuedPipeline>(kj::mv(pipelinePromise))
+        kj::rc<QueuedPipeline>(kj::mv(pipelinePromise), kj::mv(pipelinedClients))
       };
     } else {
       auto split = promise.then([](CallResult&& result) {
@@ -455,7 +473,7 @@ public:
       kj::Promise<void> completionPromise = kj::mv(kj::get<0>(split));
       kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>> pipelinePromise = kj::mv(kj::get<1>(split));
 
-      auto pipeline = kj::rc<QueuedPipeline>(kj::mv(pipelinePromise));
+      auto pipeline = kj::rc<QueuedPipeline>(kj::mv(pipelinePromise), kj::mv(pipelinedClients));
 
       // OK, now we can actually return our thing.
       return VoidPromiseAndPipeline { kj::mv(completionPromise), kj::mv(pipeline) };
@@ -507,9 +525,10 @@ private:
   public:
     QueuedCall(kj::PromiseFulfiller<CallResult>& fulfiller, QueuedClient& queuedClient,
                uint64_t interfaceId, uint16_t methodId, kj::Rc<CallContextHook> context,
-               CallHints hints)
+               CallHints hints, kj::Maybe<kj::Rc<PipelinedClients>> pipelinedClients)
         : fulfiller(fulfiller), client(queuedClient.addRefToThis()), interfaceId(interfaceId),
-          methodId(methodId), context(kj::mv(context)), hints(hints) {
+          methodId(methodId), context(kj::mv(context)), hints(hints),
+          pipelinedClients(kj::mv(pipelinedClients)) {
       client->queue.add(*this);
     }
     ~QueuedCall() noexcept(false) {
@@ -519,15 +538,31 @@ private:
     }
     KJ_DISALLOW_COPY_AND_MOVE(QueuedCall);
 
-    void forward(ClientHook& target) {
+    kj::Maybe<kj::Promise<void>> forward(ClientHook& target, bool waitForPipelined) {
       // The caller has already removed this call from the queue.
       fulfiller.rejectIfThrows([&]() {
         auto vpap = target.call(interfaceId, methodId, kj::mv(context), hints);
         fulfiller.fulfill({ kj::mv(vpap.promise), kj::mv(vpap.pipeline) });
       });
-    }
 
-    bool hasPipeline() const { return !hints.noPromisePipelining; }
+      if (!waitForPipelined) return kj::none;
+      KJ_IF_SOME(p, pipelinedClients) {
+        if (p->clients.empty()) return kj::none;
+        kj::Vector<kj::Promise<void>> waits;
+        for (auto& weak: p->clients) {
+          KJ_IF_SOME(c, weak) {
+            KJ_IF_SOME(more, c->whenMoreResolved()) {
+              waits.add(more.then(
+                  [](kj::Rc<ClientHook>&&) {}, [](kj::Exception&&) {}).attach(kj::mv(c)));
+            }
+          }
+        }
+        if (waits.empty()) return kj::none;
+        if (waits.size() == 1) return kj::mv(waits[0]);
+        return kj::joinPromises(waits.releaseAsArray());
+      }
+      return kj::none;
+    }
 
     kj::ListLink<QueuedCall> link;
 
@@ -542,27 +577,31 @@ private:
     uint16_t methodId;
     kj::Rc<CallContextHook> context;
     CallHints hints;
+    kj::Maybe<kj::Rc<PipelinedClients>> pipelinedClients;
   };
 
-  kj::Promise<void> resolve(kj::Rc<ClientHook> inner) {
-    // Forward queued calls in order, pausing depth-first after any call with a pipeline when more
-    // calls follow so its pipelined capabilities resolve before the next call is forwarded.
-    // Because `resolveOp` is the first branch of `promise`, all of its depth-first continuations
-    // finish and set `redirect` before any `whenMoreResolved()` branch runs, and before any queued
-    // call can return via `evalLater()`.
+  kj::Promise<void> forwardQueue(kj::Rc<ClientHook> inner) {
+    // Forward queued calls in order, awaiting resolution of any pipelined capabilities produced by
+    // a call before forwarding the next call. Because `resolveOp` is the first branch of `promise`
+    // and each awaited `whenMoreResolved()` resolves depth-first, `queue` drains and `redirect` is
+    // set before any `whenMoreResolved()` branch on this client runs, and before any queued call
+    // can return via `evalLater()`.
     while (!queue.empty()) {
       auto& call = queue.front();
       queue.remove(call);
-      if (call.hasPipeline() && !queue.empty()) {
-        call.forward(*inner);
-        return kj::yieldDepthFirst().then([this, inner = kj::mv(inner)]() mutable {
-          return resolve(kj::mv(inner));
-        });
+      KJ_IF_SOME(wait, call.forward(*inner, !queue.empty())) {
+        co_await kj::mv(wait);
       }
-      call.forward(*inner);
     }
     redirect = kj::mv(inner);
-    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> resolve(kj::Rc<ClientHook> inner) {
+    if (queue.empty()) {
+      redirect = kj::mv(inner);
+      return kj::READY_NOW;
+    }
+    return forwardQueue(kj::mv(inner));
   }
 
   kj::Maybe<kj::Rc<ClientHook>> redirect;
@@ -595,8 +634,12 @@ kj::Rc<ClientHook> QueuedPipeline::getPipelinedCap(kj::Array<PipelineOp>&& ops) 
           return newBrokenCap(noPipelineException());
         }
       });
+      auto client = kj::rc<QueuedClient>(kj::mv(clientPromise));
+      KJ_IF_SOME(p, pipelinedClients) {
+        p->clients.add(client.downgrade());
+      }
       return kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>>::Entry {
-        kj::mv(ops), kj::rc<QueuedClient>(kj::mv(clientPromise))
+        kj::mv(ops), kj::mv(client)
       };
     }).addRef();
   }
@@ -754,7 +797,7 @@ public:
     pipelinePromise = pipelinePromise.exclusiveJoin(kj::mv(tailPipelinePromise));
 
     return VoidPromiseAndPipeline { kj::mv(completionPromise),
-        kj::rc<QueuedPipeline>(kj::mv(pipelinePromise)) };
+        kj::rc<QueuedPipeline>(kj::mv(pipelinePromise), kj::none) };
   }
 
   kj::Maybe<ClientHook&> getResolved() override {
@@ -1124,7 +1167,7 @@ kj::Rc<ClientHook> newLocalPromiseClient(kj::Promise<kj::Rc<ClientHook>>&& promi
 
 kj::Rc<PipelineHook> newLocalPromisePipeline(
     kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>>&& promise) {
-  return kj::rc<QueuedPipeline>(kj::mv(promise));
+  return kj::rc<QueuedPipeline>(kj::mv(promise), kj::none);
 }
 
 // =======================================================================================
