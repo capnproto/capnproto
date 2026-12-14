@@ -3087,6 +3087,7 @@ public:
     sendingControlMessage = kj::none;
     disconnected = true;
     stream->abortRead();
+    stream->abortWrite(KJ_EXCEPTION(DISCONNECTED, "WebSocket aborted"));
     stream->shutdownWrite();
   }
 
@@ -4294,8 +4295,13 @@ private:
       // We don't know if it was a read or a write that threw. If it was a read that threw, we need
       // to send a disconnect on the destination. If it was the destination that threw, it
       // shouldn't hurt to disconnect() it again, but we'll catch and squelch any exceptions.
+      // Signal `abortWrite()` first so streams that distinguish abort from clean half-close (like
+      // `ByteStreamIoStream`) drop the stream as aborted instead of sending a clean `end()`.
       other.disconnected = true;
-      kj::runCatchingExceptions([&other]() { other.stream->shutdownWrite(); });
+      kj::runCatchingExceptions([&other, &e]() {
+        other.stream->abortWrite(e.clone());
+        other.stream->shutdownWrite();
+      });
       return kj::mv(e);
     }).exclusiveJoin(kj::mv(cancelPromise));
 
@@ -8175,6 +8181,9 @@ public:
     writeShutDown = true;
     writeDisconnectCanceler.cancel("server shut down write side of upgraded stream");
     inner.shutdownWrite();
+  }
+  void abortWrite(kj::Exception&& exception) override {
+    inner.abortWrite(kj::mv(exception));
   }
   void abortRead() override {
     inner.abortRead();

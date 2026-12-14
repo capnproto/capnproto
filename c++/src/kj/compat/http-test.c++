@@ -10225,5 +10225,123 @@ KJ_TEST("WebSocket optimizedPumpTo preserves active reverse raw pump on destinat
   }
 }
 
+KJ_TEST("WebSocket abort and pump failure signal abortWrite on underlying stream") {
+  class AbortTrackingStream final: public kj::AsyncIoStream {
+  public:
+    AbortTrackingStream(kj::Own<kj::AsyncIoStream> inner, bool& sawAbortWrite, bool failRead = false)
+        : inner(kj::mv(inner)), sawAbortWrite(sawAbortWrite), failRead(failRead) {}
+
+    kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+      if (failRead) {
+        return KJ_EXCEPTION(DISCONNECTED, "injected read failure");
+      }
+      return inner->tryRead(buffer, minBytes, maxBytes);
+    }
+    kj::Promise<uint64_t> pumpTo(kj::AsyncOutputStream& output, uint64_t amount) override {
+      if (failRead) {
+        return KJ_EXCEPTION(DISCONNECTED, "injected pump failure");
+      }
+      return inner->pumpTo(output, amount);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      return inner->write(buffer);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+      return inner->write(pieces);
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return inner->whenWriteDisconnected(); }
+    void shutdownWrite() override { inner->shutdownWrite(); }
+    void abortWrite(kj::Exception&& exception) override {
+      sawAbortWrite = true;
+      inner->abortWrite(kj::mv(exception));
+    }
+    void abortRead() override { inner->abortRead(); }
+
+  private:
+    kj::Own<kj::AsyncIoStream> inner;
+    bool& sawAbortWrite;
+    bool failRead;
+  };
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  // 1) WebSocketImpl::abort() calls stream->abortWrite() before shutdownWrite().
+  {
+    auto pipe = kj::newTwoWayPipe();
+    bool sawAbortWrite = false;
+    auto ws = kj::newWebSocket(
+        kj::heap<AbortTrackingStream>(kj::mv(pipe.ends[0]), sawAbortWrite), entropy);
+    ws->abort();
+    KJ_EXPECT(sawAbortWrite);
+  }
+
+  // 2) optimizedPumpTo() error handler calls other.stream->abortWrite() before shutdownWrite().
+  {
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+    bool srcAbort = false;
+    bool dstAbort = false;
+    auto srcWs = kj::newWebSocket(
+        kj::heap<AbortTrackingStream>(kj::mv(leftPipe.ends[1]), srcAbort, /*failRead=*/true),
+        kj::none);
+    auto dstWs = kj::newWebSocket(
+        kj::heap<AbortTrackingStream>(kj::mv(rightPipe.ends[0]), dstAbort), entropy);
+    KJ_EXPECT_THROW(DISCONNECTED, srcWs->pumpTo(*dstWs).wait(waitScope));
+    KJ_EXPECT(dstAbort);
+  }
+
+  // 3) HttpServer's WebSocketStreamWrapper forwards abortWrite() to the underlying stream.
+  {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    kj::HttpHeaderTable table;
+    bool sawAbortWrite = false;
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+
+    class CapturingWsService final: public kj::HttpService {
+    public:
+      CapturingWsService(kj::HttpHeaderTable& table,
+                         kj::Own<kj::PromiseFulfiller<kj::Own<kj::WebSocket>>> wsFulfiller,
+                         kj::Promise<void> donePromise)
+          : table(table), wsFulfiller(kj::mv(wsFulfiller)), donePromise(kj::mv(donePromise)) {}
+      kj::Promise<void> request(
+          kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&, kj::AsyncInputStream&,
+          Response& response) override {
+        wsFulfiller->fulfill(response.acceptWebSocket(kj::HttpHeaders(table)));
+        return kj::mv(donePromise);
+      }
+      kj::HttpHeaderTable& table;
+      kj::Own<kj::PromiseFulfiller<kj::Own<kj::WebSocket>>> wsFulfiller;
+      kj::Promise<void> donePromise;
+    };
+
+    CapturingWsService service(table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise));
+    kj::HttpServer server(timer, table, service);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(
+        kj::heap<AbortTrackingStream>(kj::mv(pipe.ends[1]), sawAbortWrite));
+
+    kj::HttpClientSettings settings;
+    settings.entropySource = entropy;
+    auto client = kj::newHttpClient(table, *pipe.ends[0], settings);
+    auto resp = client->openWebSocket("/abort", kj::HttpHeaders(table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto ws = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    serverWs->abort();
+    KJ_EXPECT(sawAbortWrite);
+    KJ_EXPECT_THROW(DISCONNECTED, ws->receive().wait(waitScope));
+    serverWs = nullptr;
+    donePaf.fulfiller->fulfill();
+    ws = nullptr;
+    client = nullptr;
+    pipe.ends[0] = nullptr;
+    listenTask.wait(waitScope);
+  }
+}
+
 }  // namespace
 }  // namespace kj
