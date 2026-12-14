@@ -2157,6 +2157,85 @@ KJ_TEST("HTTP-over-Cap'n Proto WebSocket over HttpServer and TwoParty RPC") {
   front.closeAndWait(waitScope);
 }
 
+KJ_TEST("HTTP-over-Cap'n Proto LEVEL_2 WebSocket disconnect releases downSocket with active whenAborted watchers") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  // Part 1: Two concurrent whenAborted() watchers, local disconnect(), repeated disconnect(),
+  // and post-disconnect whenAborted() do not pin downSocket or report a peer abort.
+  {
+    TwoPartyHop hop(HttpOverCapnpFactory::LEVEL_2, HttpOverCapnpFactory::LEVEL_2);
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+    auto& ingress = hop.wrapOverRpc(kj::heap<WebSocketAccepter>(
+        *hop.table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)));
+    auto client = kj::newHttpClient(ingress);
+
+    auto resp = client->openWebSocket("/ws", kj::HttpHeaders(*hop.table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    auto watch1 = serverWs->whenAborted();
+    auto watch2 = serverWs->whenAborted();
+    KJ_EXPECT(!watch1.poll(waitScope));
+    KJ_EXPECT(!watch2.poll(waitScope));
+
+    // Local disconnect() and repeated disconnect() release `out` and cancel both `whenResolved()`
+    // branches on the next turn without reporting a peer abort.
+    serverWs->disconnect();
+    serverWs->disconnect();
+
+    // Poll watchers once so the signaled StickyFlag cancels `whenResolved()` and releases the
+    // remote downSocket capability; neither watcher may resolve.
+    KJ_EXPECT(!watch1.poll(waitScope));
+    KJ_EXPECT(!watch2.poll(waitScope));
+
+    // Post-disconnect whenAborted() stays pending (NEVER_DONE) rather than throwing.
+    auto watchAfter = serverWs->whenAborted();
+    KJ_EXPECT(!watchAfter.poll(waitScope));
+
+    // Because downSocket was actually released on the wire, clientWs->receive() sees DISCONNECTED
+    // even while all three watchers remain alive.
+    KJ_EXPECT_THROW(DISCONNECTED, clientWs->receive().wait(waitScope));
+    KJ_EXPECT(!watch1.poll(waitScope));
+    KJ_EXPECT(!watch2.poll(waitScope));
+    KJ_EXPECT(!watchAfter.poll(waitScope));
+
+    watch1 = kj::READY_NOW;
+    watch2 = kj::READY_NOW;
+    watchAfter = kj::READY_NOW;
+    serverWs = nullptr;
+    donePaf.fulfiller->fulfill();
+    clientWs = nullptr;
+  }
+
+  // Part 2: Independent real-peer-abort control — without local disconnect(), client abort still
+  // resolves serverWs->whenAborted().
+  {
+    TwoPartyHop hop(HttpOverCapnpFactory::LEVEL_2, HttpOverCapnpFactory::LEVEL_2);
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+    auto& ingress = hop.wrapOverRpc(kj::heap<WebSocketAccepter>(
+        *hop.table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)));
+    auto client = kj::newHttpClient(ingress);
+
+    auto resp = client->openWebSocket("/ws", kj::HttpHeaders(*hop.table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    auto watch = serverWs->whenAborted();
+    KJ_EXPECT(!watch.poll(waitScope));
+    clientWs->abort();
+    watch.wait(waitScope);
+
+    serverWs = nullptr;
+    donePaf.fulfiller->fulfill();
+    clientWs = nullptr;
+  }
+}
+
 KJ_TEST("HttpOverCapnpFactory::connectWebSocket()") {
   kj::EventLoop eventLoop;
   kj::WaitScope waitScope(eventLoop);
