@@ -30,6 +30,7 @@
 #include "encoding.h"
 #include "vector.h"
 #include <algorithm>
+#include <atomic>
 #include <wchar.h>
 
 #include <windows.h>
@@ -767,9 +768,11 @@ public:
       KJ_FAIL_REQUIRE("can't replace self");
     }
 
-    static uint counter = 0;
+    // Atomic because const Directory methods may be called concurrently from multiple threads.
+    static std::atomic<uint> counter(0);
     static const DWORD pid = GetCurrentProcessId();
-    auto tempName = kj::str(HIDDEN_PREFIX, pid, '.', counter++, '.',
+    auto tempName = kj::str(HIDDEN_PREFIX, pid, '.',
+                            counter.fetch_add(1, std::memory_order_relaxed), '.',
                             finalName.basename()[0], ".partial");
     kjTempPath = finalName.parent().append(tempName);
     auto path = nativePath(kjTempPath);

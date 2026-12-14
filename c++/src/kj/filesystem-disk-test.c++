@@ -29,6 +29,7 @@
 #include "string.h"
 #include "test.h"
 #include "encoding.h"
+#include "thread.h"
 #include <stdlib.h>
 #include <string>
 #if _WIN32
@@ -802,6 +803,36 @@ KJ_TEST("DiskDirectory createTemporary") {
   file->writeAll("foobar");
   KJ_EXPECT(file->readAllText() == "foobar");
   KJ_EXPECT(dir->listNames() == nullptr);
+}
+
+KJ_TEST("DiskDirectory replaceFile() from multiple threads") {
+  // Each replaceFile() names its temporary file with a process-wide counter. Run under
+  // ThreadSanitizer, this checks that concurrent calls update it without a data race.
+  TempDir tempDir;
+  auto dir = tempDir.get();
+
+  constexpr uint THREAD_COUNT = 4;
+  constexpr uint FILES_PER_THREAD = 50;
+  {
+    auto threads = kj::heapArrayBuilder<kj::Own<kj::Thread>>(THREAD_COUNT);
+    for (uint t = 0; t < THREAD_COUNT; t++) {
+      threads.add(kj::heap<kj::Thread>([&dir = *dir, t]() {
+        for (uint i = 0; i < FILES_PER_THREAD; i++) {
+          auto replacer = dir.replaceFile(Path(kj::str(t, '-', i)), WriteMode::CREATE);
+          replacer->get().writeAll(kj::str(t, '-', i));
+          replacer->commit();
+        }
+      }));
+    }
+  }
+
+  KJ_EXPECT(dir->listNames().size() == THREAD_COUNT * FILES_PER_THREAD);
+  for (uint t = 0; t < THREAD_COUNT; t++) {
+    for (uint i = 0; i < FILES_PER_THREAD; i++) {
+      auto name = kj::str(t, '-', i);
+      KJ_EXPECT(dir->openFile(Path(name))->readAllText() == name);
+    }
+  }
 }
 
 #if !__CYGWIN__  // TODO(someday): Figure out why this doesn't work on Cygwin.
