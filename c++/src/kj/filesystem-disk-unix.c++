@@ -694,18 +694,24 @@ public:
   template <typename Func>
   auto list(bool needTypes, Func&& func) const
       -> Array<Decay<decltype(func(instance<StringPtr>(), instance<FsNode::Type>()))>> {
-    // Seek to start of directory.
-    KJ_SYSCALL(lseek(fd, 0, SEEK_SET));
-
-    // Unfortunately, fdopendir() takes ownership of the file descriptor. Therefore we need to
-    // make a duplicate.
-    int duped;
-    KJ_SYSCALL(duped = dup(fd));
-    DIR* dir = fdopendir(duped);
+    // fdopendir() takes ownership of the descriptor it is given, so we need a new one. Reopening
+    // the directory gives each listing its own read position. A dup() of `fd` would share `fd`'s
+    // read position, so concurrent listings would move each other's position and see incomplete
+    // or repeated entries. Listings in other processes can share `fd`'s read position too, through
+    // fork() or descriptor passing, so a lock in this process couldn't prevent that either.
+    //
+    // Reopening needs search permission on the directory, as do the *at() calls that the other
+    // methods of ReadableDirectory make.
+    auto listFd = KJ_SYSCALL_FD(openat(fd, ".", O_RDONLY | MAYBE_O_DIRECTORY | MAYBE_O_CLOEXEC));
+#ifndef O_CLOEXEC
+    setCloexec(listFd);
+#endif
+    DIR* dir = fdopendir(listFd);
     if (dir == nullptr) {
-      close(duped);
       KJ_FAIL_SYSCALL("fdopendir", errno);
     }
+    // Now owned by `dir`; closedir() closes it.
+    listFd.release();
 
     KJ_DEFER(closedir(dir));
     typedef Decay<decltype(func(instance<StringPtr>(), instance<FsNode::Type>()))> Entry;

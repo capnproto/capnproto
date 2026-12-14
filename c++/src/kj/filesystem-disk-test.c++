@@ -29,7 +29,9 @@
 #include "string.h"
 #include "test.h"
 #include "encoding.h"
+#include "thread.h"
 #include <stdlib.h>
+#include <algorithm>
 #include <string>
 #if _WIN32
 #include <windows.h>
@@ -1028,6 +1030,79 @@ KJ_TEST("DiskFile holes") {
 #endif
 
 #if !_WIN32 // Only applies to Unix.
+KJ_TEST("DiskDirectory listing doesn't move the directory's file position") {
+  // listNames() and listEntries() are const, so they must be safe to call from several threads
+  // at once. That requires each listing to read the directory through its own file position,
+  // rather than through the one shared by the directory's fd.
+  TempDir tempDir;
+  auto dir = tempDir.get();
+  dir->openFile(Path("foo"), WriteMode::CREATE);
+  dir->openFile(Path("bar"), WriteMode::CREATE);
+
+  int fd = KJ_ASSERT_NONNULL(dir->getFd());
+  off_t position;
+  KJ_SYSCALL(position = lseek(fd, 0, SEEK_CUR));
+  KJ_EXPECT(position == 0, position);
+
+  KJ_EXPECT(dir->listNames().size() == 2);
+  KJ_EXPECT(dir->listEntries().size() == 2);
+
+  KJ_SYSCALL(position = lseek(fd, 0, SEEK_CUR));
+  KJ_EXPECT(position == 0, position);
+}
+
+// Creates `count` files in `dir` and returns their names in sorted order.
+Array<String> createFilesForListing(const Directory& dir, uint count) {
+  auto names = heapArrayBuilder<String>(count);
+  for (auto i: zeroTo(count)) {
+    auto name = kj::str("file", i);
+    dir.openFile(Path(name), WriteMode::CREATE);
+    names.add(kj::mv(name));
+  }
+  auto result = names.finish();
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
+void expectNames(const Directory& dir, ArrayPtr<const String> expected) {
+  auto names = dir.listNames();
+  KJ_ASSERT(names.size() == expected.size(), names.size());
+  for (auto i: zeroTo(names.size())) {
+    KJ_ASSERT(names[i] == expected[i], names[i], expected[i]);
+  }
+}
+
+void expectEntries(const Directory& dir, ArrayPtr<const String> expected) {
+  auto entries = dir.listEntries();
+  KJ_ASSERT(entries.size() == expected.size(), entries.size());
+  for (auto i: zeroTo(entries.size())) {
+    KJ_ASSERT(entries[i].name == expected[i], entries[i].name, expected[i]);
+    KJ_ASSERT(entries[i].type == FsNode::Type::FILE, entries[i].name);
+  }
+}
+
+// Calls `expectListing(dir, expected)` repeatedly from several threads at once.
+void expectConcurrently(void (*expectListing)(const Directory&, ArrayPtr<const String>),
+                        const Directory& dir, ArrayPtr<const String> expected) {
+  auto listRepeatedly = [expectListing, &dir, expected]() {
+    for (auto i KJ_UNUSED: zeroTo(50)) {
+      expectListing(dir, expected);
+    }
+  };
+  Thread thread1(listRepeatedly);
+  Thread thread2(listRepeatedly);
+  Thread thread3(listRepeatedly);
+}
+
+KJ_TEST("DiskDirectory concurrent listings") {
+  TempDir tempDir;
+  auto dir = tempDir.get();
+  auto expected = createFilesForListing(*dir, 500);
+
+  expectConcurrently(expectNames, *dir, expected);
+  expectConcurrently(expectEntries, *dir, expected);
+}
+
 // Ensure the current path is correctly computed.
 //
 // See issue #1425.
