@@ -3400,51 +3400,26 @@ public:
 
   kj::Maybe<kj::Promise<void>> tryPumpFrom(WebSocket& other) override {
     KJ_IF_SOME(optOther, kj::dynamicDowncastIfAvailable<WebSocketImpl>(other)) {
-      // Both WebSockets are raw WebSockets, so we can pump the streams directly rather than read
-      // whole messages.
+      if (canRawPumpFrom(optOther)) {
+        // Both websockets use compatible compression configurations so we can pump directly.
 
-      if ((maskKeyGenerator == kj::none) == (optOther.maskKeyGenerator == kj::none)) {
-        // Oops, it appears that we either believe we are the client side of both sockets, or we
-        // are the server side of both sockets. Since clients must "mask" their outgoing frames but
-        // servers must *not* do so, we can't direct-pump. Sad.
-        return kj::none;
+        // Check same error conditions as with sendImpl().
+        KJ_REQUIRE(!disconnected, "WebSocket can't send after disconnect()");
+        KJ_REQUIRE(!currentlySending, "another message send is already in progress");
+        currentlySending = true;
+
+        // If the application chooses to pump messages out, but receives incoming messages normally
+        // with `receive()`, then we will receive pings and attempt to send pongs. But we can't
+        // safely insert a pong in the middle of a pumped stream. We kind of don't have a choice
+        // except to drop them on the floor, which is what will happen if we set `hasSentClose` true.
+        // Hopefully most apps that set up a pump do so in both directions at once, and so pings will
+        // flow through and pongs will flow back.
+        hasSentClose = true;
+
+        return optOther.optimizedPumpTo(*this);
       }
 
-      KJ_IF_SOME(config, compressionConfig) {
-        KJ_IF_SOME(otherConfig, optOther.compressionConfig) {
-          if (config.outboundMaxWindowBits != otherConfig.inboundMaxWindowBits ||
-              config.inboundMaxWindowBits != otherConfig.outboundMaxWindowBits ||
-              config.inboundNoContextTakeover!= otherConfig.outboundNoContextTakeover ||
-              config.outboundNoContextTakeover!= otherConfig.inboundNoContextTakeover) {
-            // Compression configurations differ.
-            return kj::none;
-          }
-        } else {
-          // Only one websocket uses compression.
-          return kj::none;
-        }
-      } else {
-        if (optOther.compressionConfig != kj::none) {
-          // Only one websocket uses compression.
-          return kj::none;
-        }
-      }
-      // Both websockets use compatible compression configurations so we can pump directly.
-
-      // Check same error conditions as with sendImpl().
-      KJ_REQUIRE(!disconnected, "WebSocket can't send after disconnect()");
-      KJ_REQUIRE(!currentlySending, "another message send is already in progress");
-      currentlySending = true;
-
-      // If the application chooses to pump messages out, but receives incoming messages normally
-      // with `receive()`, then we will receive pings and attempt to send pongs. But we can't
-      // safely insert a pong in the middle of a pumped stream. We kind of don't have a choice
-      // except to drop them on the floor, which is what will happen if we set `hasSentClose` true.
-      // Hopefully most apps that set up a pump do so in both directions at once, and so pings will
-      // flow through and pongs will flow back.
-      hasSentClose = true;
-
-      return optOther.optimizedPumpTo(*this);
+      return kj::none;
     }
 
     return kj::none;
@@ -3931,6 +3906,36 @@ private:
   kj::Maybe<ZlibContext> compressionContext;
   kj::Maybe<ZlibContext> decompressionContext;
 #endif // KJ_HAS_ZLIB
+
+  bool canRawPumpFrom(const WebSocketImpl& optOther) const {
+    if ((maskKeyGenerator == kj::none) == (optOther.maskKeyGenerator == kj::none)) {
+      // Oops, it appears that we either believe we are the client side of both sockets, or we
+      // are the server side of both sockets. Since clients must "mask" their outgoing frames but
+      // servers must *not* do so, we can't direct-pump. Sad.
+      return false;
+    }
+
+    KJ_IF_SOME(config, compressionConfig) {
+      KJ_IF_SOME(otherConfig, optOther.compressionConfig) {
+        if (config.outboundMaxWindowBits != otherConfig.inboundMaxWindowBits ||
+            config.inboundMaxWindowBits != otherConfig.outboundMaxWindowBits ||
+            config.inboundNoContextTakeover != otherConfig.outboundNoContextTakeover ||
+            config.outboundNoContextTakeover != otherConfig.inboundNoContextTakeover) {
+          // Compression configurations differ.
+          return false;
+        }
+      } else {
+        // Only one websocket uses compression.
+        return false;
+      }
+    } else {
+      if (optOther.compressionConfig != kj::none) {
+        // Only one websocket uses compression.
+        return false;
+      }
+    }
+    return true;
+  }
 
   bool hasSentClose = false;
   bool disconnected = false;
