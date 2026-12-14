@@ -21,6 +21,7 @@
 
 #include "http-over-capnp.h"
 #include <capnp/message.h>
+#include <capnp/rpc-twoparty.h>
 #include <kj/test.h>
 
 #ifndef TEST_PEER_OPTIMIZATION_LEVEL
@@ -1892,6 +1893,92 @@ private:
   kj::Promise<void> done;
 };
 
+class TestEntropySource final: public kj::EntropySource {
+public:
+  void generate(kj::ArrayPtr<byte> buffer) override {
+    for (byte& b: buffer) b = static_cast<byte>(++n);
+  }
+  uint8_t n = 0;
+};
+
+// Plain-struct Cap'n Proto HTTP hop: owns client/server ByteStreamFactory & HttpOverCapnpFactory
+// plus a shared HttpHeaderTable, and wraps a backend service directly or across TwoParty RPC.
+struct TwoPartyHop {
+  ByteStreamFactory clientStreamFactory;
+  ByteStreamFactory serverStreamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory clientFactory;
+  HttpOverCapnpFactory serverFactory;
+  kj::Own<kj::HttpHeaderTable> table;
+
+  kj::Maybe<kj::TwoWayPipe> rpcPipe;
+  kj::Maybe<kj::Own<TwoPartyServer>> rpcServer;
+  kj::Maybe<kj::Own<TwoPartyClient>> rpcClient;
+  kj::Maybe<kj::Own<kj::HttpService>> ingress;
+
+  explicit TwoPartyHop(
+      HttpOverCapnpFactory::OptimizationLevel clientLevel = TEST_PEER_OPTIMIZATION_LEVEL,
+      HttpOverCapnpFactory::OptimizationLevel serverLevel = TEST_PEER_OPTIMIZATION_LEVEL)
+      : clientFactory(clientStreamFactory, tableBuilder, clientLevel),
+        serverFactory(serverStreamFactory, tableBuilder, serverLevel),
+        table(tableBuilder.build()) {}
+
+  kj::HttpService& wrapDirect(kj::Own<kj::HttpService> backend) {
+    ingress = clientFactory.capnpToKj(serverFactory.kjToCapnp(kj::mv(backend)));
+    return *KJ_ASSERT_NONNULL(ingress);
+  }
+
+  kj::HttpService& wrapOverRpc(kj::Own<kj::HttpService> backend) {
+    return wrapCapnpOverRpc(serverFactory.kjToCapnp(kj::mv(backend)));
+  }
+
+  kj::HttpService& wrapCapnpOverRpc(capnp::HttpService::Client capnpBackend) {
+    rpcPipe = kj::newTwoWayPipe();
+    rpcServer = kj::heap<TwoPartyServer>(kj::mv(capnpBackend));
+    KJ_ASSERT_NONNULL(rpcServer)->accept(kj::mv(KJ_ASSERT_NONNULL(rpcPipe).ends[1]));
+    rpcClient = kj::heap<TwoPartyClient>(*KJ_ASSERT_NONNULL(rpcPipe).ends[0]);
+    ingress = clientFactory.capnpToKj(
+        KJ_ASSERT_NONNULL(rpcClient)->bootstrap().castAs<capnp::HttpService>());
+    return *KJ_ASSERT_NONNULL(ingress);
+  }
+};
+
+// Plain-struct HttpServer + TwoWayPipe + HttpClient front for real HTTP/1.1 WebSocket upgrades.
+struct HttpServerFront {
+  kj::TimerImpl timer;
+  kj::HttpServer server;
+  kj::TwoWayPipe pipe;
+  kj::Promise<void> listenTask;
+  kj::Own<kj::HttpClient> client;
+
+  HttpServerFront(kj::HttpHeaderTable& table, kj::HttpService& service,
+                  kj::HttpClientSettings settings)
+      : timer(kj::origin<kj::TimePoint>()),
+        server(timer, table, service),
+        pipe(kj::newTwoWayPipe()),
+        listenTask(server.listenHttp(kj::mv(pipe.ends[1]))),
+        client(kj::newHttpClient(table, *pipe.ends[0], settings)) {}
+
+  HttpServerFront(kj::HttpHeaderTable& table, kj::HttpService& service,
+                  kj::EntropySource& entropy)
+      : HttpServerFront(table, service, [&]() {
+          kj::HttpClientSettings s;
+          s.entropySource = entropy;
+          return s;
+        }()) {}
+
+  kj::HttpClient::WebSocketResponse openWebSocket(
+      kj::StringPtr url, kj::HttpHeaders headers, kj::WaitScope& waitScope) {
+    return client->openWebSocket(url, headers).wait(waitScope);
+  }
+
+  void closeAndWait(kj::WaitScope& waitScope) {
+    client = nullptr;
+    pipe.ends[0] = nullptr;
+    listenTask.wait(waitScope);
+  }
+};
+
 void runWebSocketBasicTestCase(
     kj::WebSocket& clientWs, kj::WebSocket& serverWs, kj::WaitScope& waitScope) {
   // Called by `runWebSocketTests()`.
@@ -2022,14 +2109,8 @@ KJ_TEST("HTTP-over-Cap'n Proto WebSocket, no path shortening") {
   kj::EventLoop eventLoop;
   kj::WaitScope waitScope(eventLoop);
 
-  ByteStreamFactory streamFactory1;
-  ByteStreamFactory streamFactory2;
-  kj::HttpHeaderTable::Builder tableBuilder;
-  HttpOverCapnpFactory factory1(streamFactory1, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
-  HttpOverCapnpFactory factory2(streamFactory2, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
-  auto headerTable = tableBuilder.build();
-
-  runWebSocketTests(*headerTable, factory1, factory2, waitScope);
+  TwoPartyHop hop;
+  runWebSocketTests(*hop.table, hop.clientFactory, hop.serverFactory, waitScope);
 }
 
 KJ_TEST("HTTP-over-Cap'n Proto WebSocket, with path shortening") {
@@ -2048,14 +2129,32 @@ KJ_TEST("HTTP-over-Cap'n Proto WebSocket reports overload") {
   kj::EventLoop eventLoop;
   kj::WaitScope waitScope(eventLoop);
 
-  ByteStreamFactory streamFactory1;
-  ByteStreamFactory streamFactory2;
-  kj::HttpHeaderTable::Builder tableBuilder;
-  HttpOverCapnpFactory factory1(streamFactory1, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
-  HttpOverCapnpFactory factory2(streamFactory2, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
-  auto headerTable = tableBuilder.build();
+  TwoPartyHop hop;
+  runWebSocketOverloadTest(*hop.table, hop.clientFactory, hop.serverFactory, waitScope);
+}
 
-  runWebSocketOverloadTest(*headerTable, factory1, factory2, waitScope);
+KJ_TEST("HTTP-over-Cap'n Proto WebSocket over HttpServer and TwoParty RPC") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  TestEntropySource entropy;
+
+  TwoPartyHop hop(HttpOverCapnpFactory::LEVEL_2, HttpOverCapnpFactory::LEVEL_2);
+  auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+  auto donePaf = kj::newPromiseAndFulfiller<void>();
+  auto& ingress = hop.wrapOverRpc(kj::heap<WebSocketAccepter>(
+      *hop.table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)));
+  HttpServerFront front(*hop.table, ingress, entropy);
+
+  auto resp = front.openWebSocket("/ws", kj::HttpHeaders(*hop.table), waitScope);
+  KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+  auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+  auto serverWs = wsPaf.promise.wait(waitScope);
+
+  runWebSocketBasicTestCase(*clientWs, *serverWs, waitScope);
+  serverWs = nullptr;
+  donePaf.fulfiller->fulfill();
+  clientWs = nullptr;
+  front.closeAndWait(waitScope);
 }
 
 KJ_TEST("HttpOverCapnpFactory::connectWebSocket()") {
