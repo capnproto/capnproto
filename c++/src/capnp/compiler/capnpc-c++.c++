@@ -369,6 +369,11 @@ private:
   std::unordered_set<uint64_t> usedImports;
   bool hasInterfaces = false;
 
+  std::map<uint64_t, kj::Array<kj::String>> cppParamNames;
+  // C++ names of the generic parameters of each node we've generated code for, keyed by node ID.
+  // makeNodeText() fills in a node's entry before generating any code inside it. See
+  // makeCppParamNames().
+
   CppTypeName cppFullName(Schema schema, kj::Maybe<InterfaceSchema::Method> method) {
     return cppFullName(schema, schema, method);
   }
@@ -489,6 +494,43 @@ private:
     return kj::mv(result);
   }
 
+  kj::Array<kj::String> makeCppParamNames(
+      List<schema::Node::Parameter>::Reader params, uint64_t scopeId) {
+    // Chooses the C++ names for generic parameters declared directly inside the scope `scopeId`.
+    //
+    // A nested type (or a generic method) may declare a parameter with the same name as a
+    // parameter of an enclosing type, which shadows the outer one. C++ does not allow a template
+    // parameter to be redeclared in a nested scope, so such a parameter gets underscores appended
+    // until its name is unique. All other parameters keep their schema names.
+
+    std::set<kj::StringPtr> enclosing;
+    while (scopeId != 0) {
+      auto iter = cppParamNames.find(scopeId);
+      if (iter != cppParamNames.end()) {
+        for (auto& name: iter->second) {
+          enclosing.insert(name);
+        }
+      }
+      scopeId = schemaLoader.get(scopeId).getProto().getScopeId();
+    }
+
+    std::set<kj::StringPtr> used = enclosing;
+    for (auto param: params) {
+      used.insert(param.getName());
+    }
+
+    return KJ_MAP(param, params) {
+      auto name = kj::heapString(param.getName());
+      if (enclosing.count(name) > 0) {
+        do {
+          name = kj::str(name, '_');
+        } while (used.count(name) > 0);
+        used.insert(name);
+      }
+      return name;
+    };
+  }
+
   CppTypeName typeName(Type type, kj::Maybe<InterfaceSchema::Method> method) {
     switch (type.which()) {
       case schema::Type::VOID: return CppTypeName::makePrimitive(" ::capnp::Void");
@@ -530,13 +572,20 @@ private:
 
       case schema::Type::ANY_POINTER:
         KJ_IF_SOME(param, type.getBrandParameter()) {
+          auto iter = cppParamNames.find(param.scopeId);
+          if (iter != cppParamNames.end()) {
+            KJ_REQUIRE(param.index < iter->second.size());
+            return CppTypeName::makeTemplateParam(iter->second[param.index]);
+          }
+          // A parameter can only be referenced inside its own scope, so we shouldn't get here.
           return CppTypeName::makeTemplateParam(schemaLoader.get(param.scopeId).getProto()
               .getParameters()[param.index].getName());
         } else KJ_IF_SOME(param, type.getImplicitParameter()) {
           KJ_IF_SOME(m, method) {
-            auto params = m.getProto().getImplicitParameters();
-            KJ_REQUIRE(param.index < params.size());
-            return CppTypeName::makeTemplateParam(params[param.index].getName());
+            auto names = makeCppParamNames(m.getProto().getImplicitParameters(),
+                                           m.getContainingInterface().getProto().getId());
+            KJ_REQUIRE(param.index < names.size());
+            return CppTypeName::makeTemplateParam(names[param.index]);
           } else {
             return CppTypeName::makePrimitive(" ::capnp::AnyPointer");
           }
@@ -630,10 +679,9 @@ private:
   class TemplateContext {
   public:
     TemplateContext(): parent(kj::none) {}
-    explicit TemplateContext(schema::Node::Reader node)
-        : parent(kj::none), node(node) {}
-    TemplateContext(const TemplateContext& parent, kj::StringPtr name, schema::Node::Reader node)
-        : parent(parent), name(name), node(node) {}
+    TemplateContext(const TemplateContext& parent, kj::StringPtr name, schema::Node::Reader node,
+                    kj::ArrayPtr<const kj::String> paramNames)
+        : parent(parent), name(name), node(node), paramNames(paramNames) {}
 
     bool hasParams() const {
       return node.getParameters().size() > 0;
@@ -645,20 +693,19 @@ private:
       return parent;
     }
     kj::StringPtr getName() const { return name; }
+    uint64_t getId() const { return node.getId(); }
 
     kj::StringTree decl(bool withDefaults, kj::StringPtr suffix = nullptr) const {
       // "template <typename T, typename U>" for this type. Includes default assignments
       // ("= ::capnp::AnyPointer") if `withDefaults` is true. Returns empty string if this type
       // is not parameterized.
 
-      auto params = node.getParameters();
-
-      if (params.size() == 0) {
+      if (paramNames.size() == 0) {
         return kj::strTree();
       } else {
         return kj::strTree(
-            "template <", kj::StringTree(KJ_MAP(p, params) {
-              return kj::strTree("typename ", p.getName(), suffix,
+            "template <", kj::StringTree(KJ_MAP(p, paramNames) {
+              return kj::strTree("typename ", p, suffix,
                   withDefaults ? " = ::capnp::AnyPointer" : "");
             }, ", "), ">\n");
       }
@@ -680,14 +727,12 @@ private:
 
     kj::StringTree args(kj::StringPtr suffix = nullptr) const {
       // "<T, U>" for this type.
-      auto params = node.getParameters();
-
-      if (params.size() == 0) {
+      if (paramNames.size() == 0) {
         return kj::strTree();
       } else {
         return kj::strTree(
-            "<", kj::StringTree(KJ_MAP(p, params) {
-              return kj::strTree(p.getName(), suffix);
+            "<", kj::StringTree(KJ_MAP(p, paramNames) {
+              return kj::strTree(p, suffix);
             }, ", "), ">");
       }
     }
@@ -695,9 +740,7 @@ private:
     kj::StringTree allArgs() const {
       // "S, T, U, V" -- listing all args for all enclosing scopes starting from the outermost.
 
-      auto params = node.getParameters();
-
-      kj::StringTree self(KJ_MAP(p, params) { return kj::strTree(p.getName()); }, ", ");
+      kj::StringTree self(KJ_MAP(p, paramNames) { return kj::strTree(p); }, ", ");
       kj::StringTree up;
       KJ_IF_SOME(p, parent) {
         up = p.allArgs();
@@ -712,13 +755,12 @@ private:
       }
     }
 
-    std::map<uint64_t, List<schema::Node::Parameter>::Reader> getScopeMap() const {
-      std::map<uint64_t, List<schema::Node::Parameter>::Reader> result;
+    std::map<uint64_t, kj::ArrayPtr<const kj::String>> getScopeMap() const {
+      std::map<uint64_t, kj::ArrayPtr<const kj::String>> result;
       const TemplateContext* current = this;
       for (;;) {
-        auto params = current->node.getParameters();
-        if (params.size() > 0) {
-          result[current->node.getId()] = params;
+        if (current->paramNames.size() > 0) {
+          result[current->node.getId()] = current->paramNames;
         }
         KJ_IF_SOME(p, current->parent) {
           current = &p;
@@ -732,6 +774,8 @@ private:
     kj::Maybe<const TemplateContext&> parent;
     kj::StringPtr name;
     schema::Node::Reader node;
+    kj::ArrayPtr<const kj::String> paramNames;
+    // C++ names of this node's generic parameters, from makeCppParamNames().
   };
 
   struct BrandInitializerText {
@@ -763,8 +807,8 @@ private:
         "false"
       "},\n"));
 
-      for (auto param: scope.second) {
-        bindings.add(kj::strTree("  ::capnp::_::brandBindingFor<", param.getName(), ">(),\n"));
+      for (auto& param: scope.second) {
+        bindings.add(kj::strTree("  ::capnp::_::brandBindingFor<", param, ">(),\n"));
       }
     }
 
@@ -2204,10 +2248,11 @@ private:
 
     bool isStreaming = method.isStreaming();
 
-    auto implicitParamsReader = proto.getImplicitParameters();
-    auto implicitParamsBuilder = kj::heapArrayBuilder<CppTypeName>(implicitParamsReader.size());
-    for (auto param: implicitParamsReader) {
-      implicitParamsBuilder.add(CppTypeName::makeTemplateParam(param.getName()));
+    auto implicitParamNames = makeCppParamNames(proto.getImplicitParameters(),
+                                                method.getContainingInterface().getProto().getId());
+    auto implicitParamsBuilder = kj::heapArrayBuilder<CppTypeName>(implicitParamNames.size());
+    for (auto& name: implicitParamNames) {
+      implicitParamsBuilder.add(CppTypeName::makeTemplateParam(name));
     }
     auto implicitParams = implicitParamsBuilder.finish();
 
@@ -2743,7 +2788,9 @@ private:
     }
     auto hexId = kj::hex(proto.getId());
 
-    TemplateContext templateContext(parentTemplateContext, name, proto);
+    auto& paramNames = cppParamNames[proto.getId()];
+    paramNames = makeCppParamNames(proto.getParameters(), parentTemplateContext.getId());
+    TemplateContext templateContext(parentTemplateContext, name, proto, paramNames);
 
     auto subScope = kj::str(scope, name, templateContext.args(), "::");
 

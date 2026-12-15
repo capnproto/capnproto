@@ -1982,6 +1982,63 @@ TEST(Encoding, UnionInGenerics) {
   builder.initUg();
 }
 
+TEST(Encoding, GenericsShadowing) {
+  // Nested types whose parameters have the same names as parameters of the enclosing type. Each
+  // name must refer to the innermost parameter, while names that aren't redeclared still refer to
+  // the enclosing type's parameters.
+
+  {
+    MallocMessageBuilder message;
+    auto root = message.initRoot<test::TestGenericsShadowing<Text, Data>>();
+    auto reader = root.asReader();
+
+    root.setFoo("foo");
+    auto inner = root.initInner();  // Inner(Bar, Foo)
+    inner.setFoo(data("inner foo"));
+    inner.setBar(data("bar"));
+    inner.setBaz("baz");
+
+    Text::Reader foo = reader.getFoo();
+    Data::Reader innerFoo = reader.getInner().getFoo();
+    Data::Reader innerBar = reader.getInner().getBar();
+    Text::Reader innerBaz = reader.getInner().getBaz();
+    EXPECT_EQ("foo", foo);
+    EXPECT_EQ(data("inner foo"), innerFoo);
+    EXPECT_EQ(data("bar"), innerBar);
+    EXPECT_EQ("baz", innerBaz);
+  }
+
+  {
+    MallocMessageBuilder message;
+    auto root = message.initRoot<
+        test::TestGenericsShadowing<Text, Data>::Inner<TestAllTypes, List<uint32_t>>>();
+    auto reader = root.asReader();
+
+    initTestMessage(root.initFoo());
+    root.setBar(data("bar"));
+    root.initBaz(3).set(2, 123);
+
+    auto deepNest = root.initDeepNest();  // DeepNest(Bar, Foo)
+    deepNest.setFoo(data("deep foo"));
+    initTestMessage(deepNest.initBar());
+    deepNest.initBaz(2).set(1, 456);
+
+    TestAllTypes::Reader foo = reader.getFoo();
+    Data::Reader bar = reader.getBar();
+    List<uint32_t>::Reader baz = reader.getBaz();
+    checkTestMessage(foo);
+    EXPECT_EQ(data("bar"), bar);
+    EXPECT_EQ(123u, baz[2]);
+
+    Data::Reader deepFoo = reader.getDeepNest().getFoo();
+    TestAllTypes::Reader deepBar = reader.getDeepNest().getBar();
+    List<uint32_t>::Reader deepBaz = reader.getDeepNest().getBaz();
+    EXPECT_EQ(data("deep foo"), deepFoo);
+    checkTestMessage(deepBar);
+    EXPECT_EQ(456u, deepBaz[1]);
+  }
+}
+
 TEST(Encoding, DefaultListBuilder) {
   // At one point, this wouldn't compile.
 
