@@ -4197,5 +4197,509 @@ KJ_TEST("HTTP-over-Cap'n Proto raw WebSocket permessage-deflate pass-through") {
 
 #endif  // KJ_HAS_ZLIB
 
+// Forwarding WebSocket for fallback-only and delegating wrapper-chain tests (zero hidden behavior).
+// Matches production wrappers (e.g. MetricsWebSocket, DelayedCloseWebSocket) when `delegatePumps`
+// is true, or forces message-level fallback when false.
+class ForwardingWebSocket final: public kj::WebSocket {
+public:
+  explicit ForwardingWebSocket(kj::Own<kj::WebSocket> inner, bool delegatePumps = false)
+      : inner(kj::mv(inner)), delegatePumps(delegatePumps) {}
+  kj::Promise<void> send(kj::ArrayPtr<const byte> msg) override { return inner->send(msg); }
+  kj::Promise<void> send(kj::ArrayPtr<const char> msg) override { return inner->send(msg); }
+  kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
+    return inner->close(code, reason);
+  }
+  void disconnect() override { inner->disconnect(); }
+  void abort() override { inner->abort(); }
+  kj::Promise<void> whenAborted() override { return inner->whenAborted(); }
+  kj::Promise<Message> receive(size_t maxSize) override { return inner->receive(maxSize); }
+  kj::Promise<void> pumpTo(kj::WebSocket& other) override {
+    return delegatePumps ? inner->pumpTo(other) : kj::WebSocket::pumpTo(other);
+  }
+  kj::Maybe<kj::Promise<void>> tryPumpFrom(kj::WebSocket& other) override {
+    if (delegatePumps) {
+      return other.pumpTo(*inner);
+    }
+    return kj::none;
+  }
+  uint64_t sentByteCount() override { return inner->sentByteCount(); }
+  uint64_t receivedByteCount() override { return inner->receivedByteCount(); }
+  kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext ctx) override {
+    return inner->getPreferredExtensions(ctx);
+  }
+private:
+  kj::Own<kj::WebSocket> inner;
+  bool delegatePumps;
+};
+
+kj::Own<kj::WebSocket> makeDelegatingWebSocket(kj::Own<kj::WebSocket> inner) {
+  return kj::heap<ForwardingWebSocket>(kj::mv(inner), /*delegatePumps=*/true);
+}
+
+// Wraps acceptWebSocket() on an HttpService using a caller-supplied wrapper function.
+template <typename WrapFn>
+class WebSocketWrappingService final: public kj::HttpService {
+public:
+  WebSocketWrappingService(kj::Own<kj::HttpService> inner, WrapFn wrapFn)
+      : inner(kj::mv(inner)), wrapFn(kj::mv(wrapFn)) {}
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
+                            const kj::HttpHeaders& headers, kj::AsyncInputStream& body,
+                            Response& response) override {
+    class WrappedResponse final: public Response {
+    public:
+      WrappedResponse(Response& inner, WrapFn& wrapFn) : inner(inner), wrapFn(wrapFn) {}
+      kj::Own<kj::AsyncOutputStream> send(
+          uint statusCode, kj::StringPtr statusText, const kj::HttpHeaders& headers,
+          kj::Maybe<uint64_t> expectedBodySize) override {
+        return inner.send(statusCode, statusText, headers, expectedBodySize);
+      }
+      kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+        return wrapFn(inner.acceptWebSocket(headers));
+      }
+    private:
+      Response& inner;
+      WrapFn& wrapFn;
+    };
+    auto wrapped = kj::heap<WrappedResponse>(response, wrapFn);
+    auto& wrappedRef = *wrapped;
+    return inner->request(method, url, headers, body, wrappedRef).attach(kj::mv(wrapped));
+  }
+private:
+  kj::Own<kj::HttpService> inner;
+  WrapFn wrapFn;
+};
+
+template <typename WrapFn>
+kj::Own<kj::HttpService> wrapAcceptedWebSockets(kj::Own<kj::HttpService> inner, WrapFn wrapFn) {
+  return kj::heap<WebSocketWrappingService<WrapFn>>(kj::mv(inner), kj::mv(wrapFn));
+}
+
+#if KJ_HAS_ZLIB
+KJ_TEST("HTTP-over-Cap'n Proto raw WebSocket fallback respects maxFallbackWebSocketMessageSize") {
+  // With AUTOMATIC_COMPRESSION at ingress and no extension from the backend, both directions use
+  // message-level fallback forwarding, which must honor `Settings::maxFallbackWebSocketMessageSize`
+  // (default 32 MiB) in both directions.
+  KJ_EXPECT(HttpOverCapnpFactory::Settings{}.maxFallbackWebSocketMessageSize ==
+            kj::WebSocket::SUGGESTED_MAX_MESSAGE_SIZE);
+
+  // Part 1: Explicit budget > 32 MiB allows > 32 MiB in BOTH download and upload directions on
+  // a non-raw fallback WebSocket (verifying neither direction hits a hardcoded 32 MiB cap, while
+  // avoiding redundant zlib work here since the delegating-wrapper test exercises > 32 MiB with
+  // compression mismatch).
+  {
+    constexpr size_t BIG_SIZE = (32u << 20) + 1024;
+    auto payload = kj::heapArray<byte>(BIG_SIZE);
+    payload.asPtr().fill(byte(0x42));
+
+    kj::EventLoop eventLoop;
+    kj::WaitScope waitScope(eventLoop);
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    TestEntropySource entropy;
+
+    ByteStreamFactory clientStreamFactory;
+    ByteStreamFactory serverStreamFactory;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    HttpOverCapnpFactory clientFactory(
+        clientStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+        {.enableRawWebSocket = true,
+         .entropySource = entropy,
+         .maxFallbackWebSocketMessageSize = BIG_SIZE + 65536});
+    HttpOverCapnpFactory serverFactory(
+        serverStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+        {.enableRawWebSocket = true, .entropySource = entropy});
+    auto table = tableBuilder.build();
+
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+    auto ingressService = wrapAcceptedWebSockets(
+        clientFactory.capnpToKj(serverFactory.kjToCapnp(
+            kj::heap<WebSocketAccepter>(
+                *table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)))),
+        [](kj::Own<kj::WebSocket> ws) -> kj::Own<kj::WebSocket> {
+          return kj::heap<ForwardingWebSocket>(kj::mv(ws));
+        });
+
+    kj::HttpServer server(timer, *table, *ingressService);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    kj::HttpClientSettings clientSettings;
+    clientSettings.entropySource = entropy;
+    auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+    auto resp = client->openWebSocket("/big-fallback", kj::HttpHeaders(*table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    // Download (server -> client): >32 MiB.
+    {
+      auto sendTask = serverWs->send(payload);
+      auto msg = clientWs->receive(BIG_SIZE + 65536).wait(waitScope);
+      sendTask.wait(waitScope);
+      KJ_ASSERT(msg.is<kj::Array<byte>>());
+      KJ_EXPECT(msg.get<kj::Array<byte>>().size() == BIG_SIZE);
+    }
+
+    // Upload (client -> server): >32 MiB.
+    {
+      auto sendTask = clientWs->send(payload);
+      auto msg = serverWs->receive(BIG_SIZE + 65536).wait(waitScope);
+      sendTask.wait(waitScope);
+      KJ_ASSERT(msg.is<kj::Array<byte>>());
+      KJ_EXPECT(msg.get<kj::Array<byte>>().size() == BIG_SIZE);
+    }
+
+    auto sClose = serverWs->close(1000, "done"_kj);
+    KJ_ASSERT(clientWs->receive().wait(waitScope).is<kj::WebSocket::Close>());
+    sClose.wait(waitScope);
+    serverWs = nullptr;
+    donePaf.fulfiller->fulfill();
+    clientWs = nullptr;
+    client = nullptr;
+    listenTask.wait(waitScope);
+  }
+
+  // Part 2: Budget caps inflated download from a compressed hop (preventing a small compressed
+  // write from forcing unbounded buffering in the hop client). Uses a 64 KiB budget with a 128 KiB
+  // compressible payload so this stays fast under sanitizers.
+  {
+    constexpr size_t LIMIT = 64 * 1024;
+    auto overLimitPayload = kj::heapArray<byte>(LIMIT * 2);
+    overLimitPayload.asPtr().fill(byte(0x42));
+
+    kj::EventLoop eventLoop;
+    kj::WaitScope waitScope(eventLoop);
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    TestEntropySource entropy;
+
+    ByteStreamFactory clientStreamFactory;
+    ByteStreamFactory serverStreamFactory;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    auto extHeaderId = tableBuilder.add("Sec-WebSocket-Extensions"_kj);
+    HttpOverCapnpFactory clientFactory(
+        clientStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+        {.enableRawWebSocket = true,
+         .entropySource = entropy,
+         .maxFallbackWebSocketMessageSize = LIMIT});
+    HttpOverCapnpFactory serverFactory(
+        serverStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+        {.enableRawWebSocket = true, .entropySource = entropy});
+    auto table = tableBuilder.build();
+
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+    auto ingressService = clientFactory.capnpToKj(serverFactory.kjToCapnp(
+        kj::heap<CustomExtWebSocketAccepter>(
+            *table, extHeaderId, kj::StringPtr("permessage-deflate"_kj),
+            kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise))));
+
+    // Front server has compression disabled while the hop negotiates permessage-deflate, forcing
+    // the fallback down loop.
+    kj::HttpServer server(timer, *table, *ingressService);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    kj::HttpClientSettings clientSettings;
+    clientSettings.entropySource = entropy;
+    clientSettings.webSocketCompressionMode = kj::HttpClientSettings::MANUAL_COMPRESSION;
+    auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+    kj::HttpHeaders reqHeaders(*table);
+    reqHeaders.setPtr(extHeaderId, "permessage-deflate"_kj);
+    auto resp = client->openWebSocket("/deflate-bomb", reqHeaders).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    auto sendTask = serverWs->send(overLimitPayload);
+    // The hop's rpcWs->receive(LIMIT) rejects the inflated 128 KiB message with Close(1009) back
+    // to serverWs and disconnects clientWs instead of buffering past the budget.
+    auto serverRecv = serverWs->receive().wait(waitScope);
+    KJ_ASSERT(serverRecv.is<kj::WebSocket::Close>());
+    KJ_EXPECT(serverRecv.get<kj::WebSocket::Close>().code == 1009);
+    sendTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+    KJ_EXPECT_THROW(DISCONNECTED, clientWs->receive(LIMIT * 4).wait(waitScope));
+
+    serverWs = nullptr;
+    donePaf.fulfiller->fulfill();
+    clientWs = nullptr;
+    client = nullptr;
+    listenTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+  }
+
+  // Part 3: Budget also caps upload in the fallback up loop with Close(1009).
+  {
+    constexpr size_t LIMIT = 64 * 1024;
+    auto overLimitPayload = kj::heapArray<byte>(LIMIT * 2);
+    overLimitPayload.asPtr().fill(byte(0x42));
+
+    kj::EventLoop eventLoop;
+    kj::WaitScope waitScope(eventLoop);
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    TestEntropySource entropy;
+
+    ByteStreamFactory clientStreamFactory;
+    ByteStreamFactory serverStreamFactory;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    auto extHeaderId = tableBuilder.add("Sec-WebSocket-Extensions"_kj);
+    HttpOverCapnpFactory clientFactory(
+        clientStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+        {.enableRawWebSocket = true,
+         .entropySource = entropy,
+         .maxFallbackWebSocketMessageSize = LIMIT});
+    HttpOverCapnpFactory serverFactory(
+        serverStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+        {.enableRawWebSocket = true, .entropySource = entropy});
+    auto table = tableBuilder.build();
+
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+    auto ingressService = clientFactory.capnpToKj(serverFactory.kjToCapnp(
+        kj::heap<CustomExtWebSocketAccepter>(
+            *table, extHeaderId, kj::none, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise))));
+
+    kj::HttpServerSettings serverSettings;
+    serverSettings.webSocketCompressionMode = kj::HttpServerSettings::AUTOMATIC_COMPRESSION;
+    kj::HttpServer server(timer, *table, *ingressService, serverSettings);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+    kj::HttpClientSettings clientSettings;
+    clientSettings.entropySource = entropy;
+    clientSettings.webSocketCompressionMode = kj::HttpClientSettings::AUTOMATIC_COMPRESSION;
+    auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+    auto resp = client->openWebSocket("/upload-cap", kj::HttpHeaders(*table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    KJ_EXPECT_LOG(ERROR, "HttpService threw exception after generating a partial response");
+    auto sendTask = clientWs->send(overLimitPayload);
+    auto closeMsg = clientWs->receive().wait(waitScope);
+    KJ_ASSERT(closeMsg.is<kj::WebSocket::Close>());
+    KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().code == 1009);
+    sendTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+    KJ_EXPECT_THROW(DISCONNECTED, serverWs->receive(LIMIT * 4).wait(waitScope));
+
+    serverWs = nullptr;
+    donePaf.fulfiller->fulfill();
+    clientWs = nullptr;
+    client = nullptr;
+    listenTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+  }
+}
+
+
+KJ_TEST("HTTP-over-Cap'n Proto raw WebSocket fallback budget applies through delegating wrapper chains") {
+  auto wrapTwoLayers = [](kj::Own<kj::WebSocket> ws) -> kj::Own<kj::WebSocket> {
+    return makeDelegatingWebSocket(makeDelegatingWebSocket(kj::mv(ws)));
+  };
+
+  // Part 1: Budget > 32 MiB allows > 32 MiB in BOTH download and upload directions through the
+  // 2-layer wrapper chain under compression mismatch (each direction on a fresh connection).
+  {
+    constexpr size_t BIG_SIZE = (32u << 20) + 1024;
+    auto payload = kj::heapArray<byte>(BIG_SIZE);
+    payload.asPtr().fill(byte(0x42));
+
+    for (bool testUpload: {false, true}) {
+      KJ_CONTEXT(testUpload);
+      kj::EventLoop eventLoop;
+      kj::WaitScope waitScope(eventLoop);
+      kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+      TestEntropySource entropy;
+
+      ByteStreamFactory clientStreamFactory;
+      ByteStreamFactory serverStreamFactory;
+      kj::HttpHeaderTable::Builder tableBuilder;
+      auto extHeaderId = tableBuilder.add("Sec-WebSocket-Extensions"_kj);
+      HttpOverCapnpFactory clientFactory(
+          clientStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+          {.enableRawWebSocket = true,
+           .entropySource = entropy,
+           .maxFallbackWebSocketMessageSize = BIG_SIZE + 65536});
+      HttpOverCapnpFactory serverFactory(
+          serverStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+          {.enableRawWebSocket = true, .entropySource = entropy});
+      auto table = tableBuilder.build();
+
+      auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+      auto donePaf = kj::newPromiseAndFulfiller<void>();
+      auto ingressService = wrapAcceptedWebSockets(
+          clientFactory.capnpToKj(serverFactory.kjToCapnp(
+              kj::heap<CustomExtWebSocketAccepter>(
+                  *table, extHeaderId, kj::none,
+                  kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)))),
+          wrapTwoLayers);
+
+      kj::HttpServerSettings serverSettings;
+      serverSettings.webSocketCompressionMode = kj::HttpServerSettings::AUTOMATIC_COMPRESSION;
+      kj::HttpServer server(timer, *table, *ingressService, serverSettings);
+      auto pipe = kj::newTwoWayPipe();
+      auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+      kj::HttpClientSettings clientSettings;
+      clientSettings.entropySource = entropy;
+      clientSettings.webSocketCompressionMode = kj::HttpClientSettings::AUTOMATIC_COMPRESSION;
+      auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+      auto resp = client->openWebSocket("/wrapped-big", kj::HttpHeaders(*table)).wait(waitScope);
+      KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+      auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+      auto serverWs = wsPaf.promise.wait(waitScope);
+
+      if (testUpload) {
+        auto sendTask = clientWs->send(payload);
+        auto msg = serverWs->receive(BIG_SIZE + 65536).wait(waitScope);
+        sendTask.wait(waitScope);
+        KJ_ASSERT(msg.is<kj::Array<byte>>());
+        KJ_EXPECT(msg.get<kj::Array<byte>>().size() == BIG_SIZE);
+      } else {
+        auto sendTask = serverWs->send(payload);
+        auto msg = clientWs->receive(BIG_SIZE + 65536).wait(waitScope);
+        sendTask.wait(waitScope);
+        KJ_ASSERT(msg.is<kj::Array<byte>>());
+        KJ_EXPECT(msg.get<kj::Array<byte>>().size() == BIG_SIZE);
+      }
+
+      auto sClose = serverWs->close(1000, "done"_kj);
+      KJ_ASSERT(clientWs->receive().wait(waitScope).is<kj::WebSocket::Close>());
+      sClose.wait(waitScope);
+      serverWs = nullptr;
+      donePaf.fulfiller->fulfill();
+      clientWs = nullptr;
+      client = nullptr;
+      listenTask.wait(waitScope);
+    }
+  }
+
+
+  // Part 2: Tight 64 KiB budget rejects 128 KiB with Close(1009) in BOTH upload and download
+  // directions through the 2-layer wrapper chain when compression mismatches (observing 1009 at
+  // the sending peer with the receiver's cap > 128 KiB), yet matched compression takes raw
+  // pass-through and passes 128 KiB cleanly in both directions.
+  {
+    constexpr size_t LIMIT = 64 * 1024;
+    auto bigPayload = kj::heapArray<byte>(LIMIT * 2);
+    bigPayload.asPtr().fill(byte(0x42));
+
+    enum class Mode { MISMATCH_UPLOAD, MISMATCH_DOWNLOAD, MATCHED };
+    for (auto mode: {Mode::MISMATCH_UPLOAD, Mode::MISMATCH_DOWNLOAD, Mode::MATCHED}) {
+      bool matchedCompression = (mode == Mode::MATCHED);
+      KJ_CONTEXT(static_cast<int>(mode));
+      kj::EventLoop eventLoop;
+      kj::WaitScope waitScope(eventLoop);
+      kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+      TestEntropySource entropy;
+
+      ByteStreamFactory clientStreamFactory;
+      ByteStreamFactory serverStreamFactory;
+      kj::HttpHeaderTable::Builder tableBuilder;
+      auto extHeaderId = tableBuilder.add("Sec-WebSocket-Extensions"_kj);
+      HttpOverCapnpFactory clientFactory(
+          clientStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+          {.enableRawWebSocket = true,
+           .entropySource = entropy,
+           .maxFallbackWebSocketMessageSize = LIMIT});
+      HttpOverCapnpFactory serverFactory(
+          serverStreamFactory, tableBuilder, HttpOverCapnpFactory::LEVEL_3,
+          {.enableRawWebSocket = true, .entropySource = entropy});
+      auto table = tableBuilder.build();
+
+      auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+      auto donePaf = kj::newPromiseAndFulfiller<void>();
+      kj::Maybe<kj::StringPtr> backendExt = matchedCompression
+          ? kj::Maybe<kj::StringPtr>(kj::StringPtr("permessage-deflate"_kj))
+          : kj::Maybe<kj::StringPtr>(kj::none);
+      auto ingressService = wrapAcceptedWebSockets(
+          clientFactory.capnpToKj(serverFactory.kjToCapnp(
+              kj::heap<CustomExtWebSocketAccepter>(
+                  *table, extHeaderId, backendExt,
+                  kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise)))),
+          wrapTwoLayers);
+
+      kj::HttpServerSettings serverSettings;
+      serverSettings.webSocketCompressionMode = matchedCompression
+          ? kj::HttpServerSettings::MANUAL_COMPRESSION
+          : kj::HttpServerSettings::AUTOMATIC_COMPRESSION;
+      kj::HttpServer server(timer, *table, *ingressService, serverSettings);
+      auto pipe = kj::newTwoWayPipe();
+      auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+      kj::HttpClientSettings clientSettings;
+      clientSettings.entropySource = entropy;
+      clientSettings.webSocketCompressionMode = matchedCompression
+          ? kj::HttpClientSettings::MANUAL_COMPRESSION
+          : kj::HttpClientSettings::AUTOMATIC_COMPRESSION;
+      auto client = kj::newHttpClient(*table, *pipe.ends[1], clientSettings);
+
+      kj::HttpHeaders reqHeaders(*table);
+      if (matchedCompression) {
+        reqHeaders.setPtr(extHeaderId, "permessage-deflate"_kj);
+      }
+      auto resp = client->openWebSocket("/wrapped-cap", reqHeaders).wait(waitScope);
+      KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+      auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+      auto serverWs = wsPaf.promise.wait(waitScope);
+
+      if (mode == Mode::MATCHED) {
+        auto sendUp = clientWs->send(bigPayload);
+        auto recvUp = serverWs->receive(LIMIT * 4).wait(waitScope);
+        sendUp.wait(waitScope);
+        KJ_ASSERT(recvUp.is<kj::Array<byte>>());
+        KJ_EXPECT(recvUp.get<kj::Array<byte>>().size() == bigPayload.size());
+
+        auto sendDown = serverWs->send(bigPayload);
+        auto recvDown = clientWs->receive(LIMIT * 4).wait(waitScope);
+        sendDown.wait(waitScope);
+        KJ_ASSERT(recvDown.is<kj::Array<byte>>());
+        KJ_EXPECT(recvDown.get<kj::Array<byte>>().size() == bigPayload.size());
+
+        auto sClose = serverWs->close(1000, "done"_kj);
+        KJ_ASSERT(clientWs->receive().wait(waitScope).is<kj::WebSocket::Close>());
+        sClose.wait(waitScope);
+        serverWs = nullptr;
+        donePaf.fulfiller->fulfill();
+        clientWs = nullptr;
+        client = nullptr;
+        listenTask.wait(waitScope);
+      } else if (mode == Mode::MISMATCH_UPLOAD) {
+        KJ_EXPECT_LOG(ERROR, "HttpService threw exception after generating a partial response");
+        auto sendUp = clientWs->send(bigPayload);
+        auto closeMsg = clientWs->receive().wait(waitScope);
+        KJ_ASSERT(closeMsg.is<kj::WebSocket::Close>());
+        KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().code == 1009);
+        sendUp.catch_([](kj::Exception&&) {}).wait(waitScope);
+        KJ_EXPECT_THROW(DISCONNECTED, serverWs->receive(LIMIT * 4).wait(waitScope));
+
+        serverWs = nullptr;
+        donePaf.fulfiller->fulfill();
+        clientWs = nullptr;
+        client = nullptr;
+        listenTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+      } else {
+        // MISMATCH_DOWNLOAD: client endpoint receive limit (LIMIT * 4) exceeds the 128 KiB payload
+        // so the test cannot pass by tripping clientWs's own cap; the sending backend must observe
+        // Close(1009) from the 64 KiB fallback pump cap.
+        auto sendDown = serverWs->send(bigPayload);
+        auto closeMsg = serverWs->receive().wait(waitScope);
+        KJ_ASSERT(closeMsg.is<kj::WebSocket::Close>());
+        KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().code == 1009);
+        sendDown.catch_([](kj::Exception&&) {}).wait(waitScope);
+        KJ_EXPECT_THROW(DISCONNECTED, clientWs->receive(LIMIT * 4).wait(waitScope));
+
+        serverWs = nullptr;
+        donePaf.fulfiller->fulfill();
+        clientWs = nullptr;
+        client = nullptr;
+        listenTask.catch_([](kj::Exception&&) {}).wait(waitScope);
+      }
+    }
+  }
+}
+#endif  // KJ_HAS_ZLIB
+
 }  // namespace
 }  // namespace capnp
