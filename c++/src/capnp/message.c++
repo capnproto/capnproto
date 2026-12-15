@@ -40,6 +40,7 @@ public:
     return kj::none;
 #endif
   }
+  uint size() override { return 0; }
 };
 static KJ_CONSTEXPR(const) DummyCapTableReader dummyCapTableReader = DummyCapTableReader();
 

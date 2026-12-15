@@ -39,13 +39,18 @@ namespace _ {  // private
 Arena::~Arena() noexcept(false) {}
 
 void ReadLimiter::unread(WordCount64 amount) {
-  // Be careful not to overflow here.  Since ReadLimiter has no thread-safety, it's possible that
-  // the limit value was not updated correctly for one or more reads, and therefore unread() could
-  // overflow it even if it is only unreading bytes that were actually read.
+  // Be careful not to overflow or reach the kj::maxValue "unlimited" sentinel.  Since ReadLimiter
+  // has no thread-safety, it's possible that the limit value was not updated correctly for one or
+  // more reads, and therefore unread() could overflow it even if it is only unreading words that
+  // were actually read.
   uint64_t oldValue = readLimit();
-  uint64_t newValue = oldValue + unbound(amount / WORDS);
-  if (newValue > oldValue) {
-    setLimit(newValue);
+  if (oldValue == kj::maxValue) return;
+  constexpr uint64_t MAX_FINITE = static_cast<uint64_t>(kj::maxValue) - 1;
+  uint64_t delta = unbound(amount / WORDS);
+  if (delta >= MAX_FINITE - oldValue) {
+    setLimit(MAX_FINITE);
+  } else {
+    setLimit(oldValue + delta);
   }
 }
 
@@ -358,6 +363,14 @@ kj::Maybe<kj::Rc<ClientHook>> BuilderArena::LocalCapTable::extractCap(uint index
   } else {
     return kj::none;
   }
+#endif
+}
+
+uint BuilderArena::LocalCapTable::size() {
+#if CAPNP_LITE
+  return 0;
+#else
+  return capTable.size();
 #endif
 }
 

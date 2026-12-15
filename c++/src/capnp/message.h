@@ -70,7 +70,7 @@ struct ReaderOptions {
   //
   // The default limit is 64 MiB.  This may or may not be a sensible number for any given use case,
   // but probably at least prevents easy exploitation while also avoiding causing problems in most
-  // typical cases.
+  // typical cases.  Setting this to kj::maxValue disables the traversal limit.
 
   int nestingLimit = 64;
   // Limits how deeply-nested a message structure can be, e.g. structs containing other structs or
