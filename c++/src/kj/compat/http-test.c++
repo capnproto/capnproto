@@ -10043,5 +10043,187 @@ KJ_TEST("kj::_::newWebSocketWithIncomingPumpComplete completes WebSocketPipe pum
   }
 }
 
+class ControlledWebSocketStream final: public AsyncIoStream {
+  // Wraps an AsyncIoStream so tests can hold writes behind a gate, trigger whenWriteDisconnected()
+  // on demand, and observe shutdownWrite() / abortRead() / abortWrite() calls directly.
+public:
+  struct Control {
+    kj::Maybe<kj::ForkedPromise<void>> writeGate;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> disconnect;
+    bool shutdownWriteCalled = false;
+    bool abortReadCalled = false;
+    bool abortWriteCalled = false;
+  };
+
+  ControlledWebSocketStream(kj::Own<AsyncIoStream> inner, Control& control)
+      : inner(kj::mv(inner)), control(control) {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    control.disconnect = kj::mv(paf.fulfiller);
+    disconnected = paf.promise.fork();
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner->tryRead(buffer, minBytes, maxBytes);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    KJ_IF_SOME(g, control.writeGate) {
+      return g.addBranch().then([this, buffer]() { return inner->write(buffer); });
+    }
+    return inner->write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    KJ_IF_SOME(g, control.writeGate) {
+      return g.addBranch().then([this, pieces]() { return inner->write(pieces); });
+    }
+    return inner->write(pieces);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return KJ_ASSERT_NONNULL(disconnected).addBranch();
+  }
+  void shutdownWrite() override {
+    control.shutdownWriteCalled = true;
+    inner->shutdownWrite();
+  }
+  void abortRead() override {
+    control.abortReadCalled = true;
+    inner->abortRead();
+  }
+  void abortWrite(kj::Exception&& e) override {
+    control.abortWriteCalled = true;
+    inner->abortWrite(kj::mv(e));
+  }
+
+private:
+  kj::Own<AsyncIoStream> inner;
+  Control& control;
+  kj::Maybe<kj::ForkedPromise<void>> disconnected;
+};
+
+KJ_TEST("WebSocket optimizedPumpTo preserves active reverse raw pump on destination disconnect") {
+  // Part 1: Active reverse raw pump holds a Close frame in flight when the forward destination
+  // reports write-disconnect. The source must abortRead() without shutting down its write half,
+  // deliver Close cleanly once writes unblock, and shut down the write half once the reverse pump
+  // sees EOF.
+  {
+    KJ_HTTP_TEST_SETUP_IO;
+    FakeEntropySource entropy;
+
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    ControlledWebSocketStream::Control front, back;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+
+    auto clientWs = newWebSocket(kj::mv(frontPipe.ends[0]), entropy);
+    auto proxyFront = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(frontPipe.ends[1]), front), kj::none);
+    auto proxyBack = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(backPipe.ends[0]), back), entropy);
+    auto originWs = newWebSocket(kj::mv(backPipe.ends[1]), kj::none);
+
+    kj::Maybe<kj::Exception> upError;
+    auto upPump = proxyFront->pumpTo(*proxyBack)
+        .catch_([&](kj::Exception&& e) { upError = kj::mv(e); }).eagerlyEvaluate(nullptr);
+    auto downPump = proxyBack->pumpTo(*proxyFront).eagerlyEvaluate(nullptr);
+
+    auto clientClose = clientWs->close(1000, "bye"_kj);
+    auto originMsg = originWs->receive().wait(waitScope);
+    KJ_ASSERT(originMsg.is<WebSocket::Close>());
+    clientClose.wait(waitScope);
+
+    // Hold the origin's Close frame on its way back to the client.
+    front.writeGate = gate.promise.fork();
+    auto originClose = originWs->close(1000, "bye"_kj).eagerlyEvaluate(nullptr);
+    waitScope.poll();
+
+    // Forward destination reports write-disconnect while the reverse Close is still in flight.
+    KJ_ASSERT_NONNULL(back.disconnect)->fulfill();
+    upPump.wait(waitScope);
+    KJ_EXPECT(upError != kj::none);
+    KJ_EXPECT(front.abortReadCalled);
+    KJ_EXPECT(!front.shutdownWriteCalled);
+    KJ_EXPECT(!front.abortWriteCalled);
+
+    // Release the held write: the client receives Close(1000, "bye").
+    gate.fulfiller->fulfill();
+    originClose.wait(waitScope);
+    auto clientReply = clientWs->receive().wait(waitScope);
+    KJ_ASSERT(clientReply.is<WebSocket::Close>());
+    KJ_EXPECT(clientReply.get<WebSocket::Close>().code == 1000);
+    KJ_EXPECT(clientReply.get<WebSocket::Close>().reason == "bye");
+
+    // Once the origin closes its write half (EOF), the reverse pump finishes and shuts down the
+    // proxy's write half toward the client.
+    originWs->disconnect();
+    downPump.wait(waitScope);
+    KJ_EXPECT(front.shutdownWriteCalled);
+  }
+
+  // Part 2 (control): An ordinary pending send() on the pump source does NOT suppress abort().
+  {
+    KJ_HTTP_TEST_SETUP_IO;
+    FakeEntropySource entropy;
+
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    ControlledWebSocketStream::Control front, back;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+
+    auto clientWs = newWebSocket(kj::mv(frontPipe.ends[0]), entropy);
+    auto proxyFront = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(frontPipe.ends[1]), front), kj::none);
+    auto proxyBack = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(backPipe.ends[0]), back), entropy);
+    auto originWs = newWebSocket(kj::mv(backPipe.ends[1]), kj::none);
+
+    auto upPump = proxyFront->pumpTo(*proxyBack)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    front.writeGate = gate.promise.fork();
+    auto pendingSend = proxyFront->send("pending"_kj)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    waitScope.poll();
+
+    KJ_ASSERT_NONNULL(back.disconnect)->fulfill();
+    upPump.wait(waitScope);
+    KJ_EXPECT(front.abortReadCalled);
+    KJ_EXPECT(front.shutdownWriteCalled);
+
+    gate.fulfiller->fulfill();
+    pendingSend.wait(waitScope);
+  }
+
+  // Part 3 (control): Once a reverse raw pump has been canceled, destination disconnect still
+  // aborts the source's write half rather than leaving it open.
+  {
+    KJ_HTTP_TEST_SETUP_IO;
+    FakeEntropySource entropy;
+
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    ControlledWebSocketStream::Control front, back;
+
+    auto clientWs = newWebSocket(kj::mv(frontPipe.ends[0]), entropy);
+    auto proxyFront = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(frontPipe.ends[1]), front), kj::none);
+    auto proxyBack = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(backPipe.ends[0]), back), entropy);
+    auto originWs = newWebSocket(kj::mv(backPipe.ends[1]), kj::none);
+
+    auto upPump = proxyFront->pumpTo(*proxyBack)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    kj::Maybe<kj::Promise<void>> downPump = proxyBack->pumpTo(*proxyFront)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    waitScope.poll();
+
+    // Cancel the reverse raw pump before the forward destination disconnects.
+    downPump = kj::none;
+    waitScope.poll();
+
+    KJ_ASSERT_NONNULL(back.disconnect)->fulfill();
+    upPump.wait(waitScope);
+    KJ_EXPECT(front.abortReadCalled);
+    KJ_EXPECT(front.shutdownWriteCalled);
+  }
+}
+
 }  // namespace
 }  // namespace kj

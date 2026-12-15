@@ -3435,7 +3435,10 @@ public:
         // flow through and pongs will flow back.
         hasSentClose = true;
 
-        return optOther.optimizedPumpTo(*this, takeIncomingPumpComplete());
+        incomingRawPumpActive = true;
+        auto clearActive = kj::defer([this]() { incomingRawPumpActive = false; });
+        return optOther.optimizedPumpTo(*this, takeIncomingPumpComplete())
+            .attach(kj::mv(clearActive));
       }
 
       auto limit = _::combineFallbackWebSocketMessageSize(
@@ -3991,6 +3994,7 @@ private:
   bool hasSentClose = false;
   bool disconnected = false;
   bool currentlySending = false;
+  bool incomingRawPumpActive = false;
   Header sendHeader;
 
   struct ControlMessage {
@@ -4265,7 +4269,15 @@ private:
 
     auto cancelPromise = other.stream->whenWriteDisconnected()
         .then([this]() -> kj::Promise<void> {
-      this->abort();
+      if (incomingRawPumpActive) {
+        // A reverse raw pump is actively writing into `this->stream` (for example, forwarding the
+        // peer's Close frame in the reverse direction before EOF). Stop reading from
+        // `this->stream` without shutting down its write half so the reverse pump can finish
+        // draining cleanly.
+        stream->abortRead();
+      } else {
+        this->abort();
+      }
       return KJ_EXCEPTION(DISCONNECTED,
           "destination of WebSocket pump disconnected prematurely");
     });
