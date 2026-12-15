@@ -21,6 +21,7 @@
 
 #include "http-over-capnp.h"
 #include <kj/debug.h>
+#include <kj/sticky-flag.h>
 #include <capnp/schema.h>
 #include <capnp/message.h>
 
@@ -271,6 +272,9 @@ public:
       kj::Own<kj::PromiseFulfiller<kj::Promise<Capability::Client>>> shorteningFulfiller)
       : in(kj::mv(in)), out(kj::mv(out)), shorteningFulfiller(kj::mv(shorteningFulfiller)) {}
   ~KjToCapnpWebSocketAdapter() noexcept(false) {
+    KJ_IF_SOME(flag, disconnected) {
+      flag.signal();
+    }
     if (shorteningFulfiller->isWaiting()) {
       // We want to make sure the fulfiller is not rejected with a bogus "PromiseFulfiller
       // destroyed" error, so fulfill it with never-done.
@@ -304,6 +308,9 @@ public:
 
   void disconnect() override {
     out = kj::none;
+    KJ_IF_SOME(flag, disconnected) {
+      flag.signal();
+    }
   }
 
   void abort() override {
@@ -311,23 +318,43 @@ public:
   }
 
   kj::Promise<void> whenAborted() override {
-    return KJ_ASSERT_NONNULL(out).whenResolved()
-        .then([]() -> kj::Promise<void> {
-      // It would seem this capability resolved to an implementation of the WebSocket RPC interface
-      // that does not support further path-shortening (so, it's not the implementation found in
-      // this file). Since the path-shortening facility is also how we discover disconnects, we
-      // apparently have no way to be alerted on disconnect. We have to assume the other end
-      // never aborts.
-      return kj::NEVER_DONE;
-    }, [](kj::Exception&& e) -> kj::Promise<void> {
-      if (e.getType() == kj::Exception::Type::DISCONNECTED) {
-        // Looks like we were aborted!
-        return kj::READY_NOW;
-      } else {
-        // Some other error... propagate it.
-        return kj::mv(e);
+    KJ_IF_SOME(o, out) {
+      if (disconnected == kj::none) {
+        disconnected.emplace();
       }
-    });
+      auto& flag = KJ_ASSERT_NONNULL(disconnected);
+      auto resolveBranch = o.whenResolved().then([]() -> kj::Promise<bool> {
+        // It would seem this capability resolved to an implementation of the WebSocket RPC
+        // interface that does not support further path-shortening (so, it's not the implementation
+        // found in this file). Since the path-shortening facility is also how we discover
+        // disconnects, we apparently have no way to be alerted on disconnect. We have to assume
+        // the other end never aborts.
+        return false;
+      }, [](kj::Exception&& e) -> kj::Promise<bool> {
+        if (e.getType() == kj::Exception::Type::DISCONNECTED) {
+          // Looks like we were aborted!
+          return true;
+        } else {
+          // Some other error... propagate it.
+          return kj::mv(e);
+        }
+      });
+      auto disconnectBranch = flag.whenSignaled().then([]() -> bool {
+        // Local disconnect() released `out`; cancel `whenResolved()` so it stops pinning the
+        // remote capability, without reporting a peer abort.
+        return false;
+      });
+      return resolveBranch.exclusiveJoin(kj::mv(disconnectBranch))
+          .then([](bool aborted) -> kj::Promise<void> {
+        if (aborted) {
+          return kj::READY_NOW;
+        } else {
+          return kj::NEVER_DONE;
+        }
+      });
+    } else {
+      return kj::NEVER_DONE;
+    }
   }
 
   kj::Promise<Message> receive(size_t maxSize) override {
@@ -362,6 +389,7 @@ public:
 private:
   kj::Maybe<kj::Own<kj::WebSocket>> in;   // One end of a WebSocketPipe, used only for receiving.
   kj::Maybe<capnp::WebSocket::Client> out;  // Used only for sending.
+  kj::Maybe<kj::StickyFlag> disconnected;
   kj::Own<kj::PromiseFulfiller<kj::Promise<Capability::Client>>> shorteningFulfiller;
   uint64_t sentBytes = 0;
 };
