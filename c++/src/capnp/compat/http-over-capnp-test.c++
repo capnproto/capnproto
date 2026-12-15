@@ -2947,5 +2947,220 @@ KJ_TEST("ByteStreamIoStream distinguishes clean shutdownWrite, canceled write, a
   }
 }
 
+KJ_TEST("RawWebSocketFrameTracker parses RFC 6455 frame boundaries across arbitrary chunks") {
+  // Helper feeding the same wire bytes both all-at-once and 1 byte at a time.
+  auto checkBytes = [](kj::ArrayPtr<const byte> bytes, bool expectBoundary, bool expectClose) {
+    for (bool oneByteAtATime: {false, true}) {
+      KJ_CONTEXT(oneByteAtATime);
+      _::RawWebSocketFrameTracker tracker;
+      if (oneByteAtATime) {
+        for (size_t i = 0; i < bytes.size(); ++i) {
+          tracker.consume(bytes.slice(i, i + 1));
+        }
+      } else {
+        tracker.consume(bytes);
+      }
+      KJ_EXPECT(tracker.atFrameBoundary() == expectBoundary);
+      KJ_EXPECT(tracker.hasSeenClose() == expectClose);
+    }
+  };
+
+  // 1) Empty stream starts at a frame boundary with no Close seen.
+  checkBytes(nullptr, /*expectBoundary=*/true, /*expectClose=*/false);
+
+  // 2) Short (7-bit) unmasked text frame "hi": complete vs truncated.
+  {
+    const byte frame[] = {0x81, 0x02, 'h', 'i'};
+    checkBytes(frame, true, false);
+    checkBytes(kj::arrayPtr(frame, 3), false, false);
+  }
+
+  // 3) 16-bit extended length (len7 == 126, length == 130) text frame.
+  {
+    auto frame = kj::heapArray<byte>(4 + 130);
+    frame[0] = 0x82;
+    frame[1] = 126;
+    frame[2] = 0x00;
+    frame[3] = 130;
+    frame.slice(4, frame.size()).fill(byte(0xab));
+    checkBytes(frame, true, false);
+    checkBytes(frame.slice(0, frame.size() - 1), false, false);
+  }
+
+  // 4) 64-bit extended length (len7 == 127, length == 200) binary frame.
+  {
+    auto frame = kj::heapArray<byte>(10 + 200);
+    frame[0] = 0x82;
+    frame[1] = 127;
+    frame.slice(2, 9).fill(byte(0));
+    frame[9] = 200;
+    frame.slice(10, frame.size()).fill(byte(0xcd));
+    checkBytes(frame, true, false);
+    checkBytes(frame.slice(0, frame.size() - 1), false, false);
+  }
+
+  // 5) Masked frame (mask bit set + 4-byte mask key + 3-byte payload).
+  {
+    const byte masked[] = {0x81, 0x83, 0x11, 0x22, 0x33, 0x44, 'a', 'b', 'c'};
+    checkBytes(masked, true, false);
+    checkBytes(kj::arrayPtr(masked, 8), false, false);
+  }
+
+  // 6) 64-bit payload length with MSB set (invalid per RFC 6455 section 5.2).
+  {
+    const byte badMsb[] = {0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 1, 'x'};
+    checkBytes(badMsb, false, false);
+  }
+
+  // 7) Valid Close frame vs non-FIN Close vs RSV-bit Close vs Close followed by truncated frame.
+  {
+    const byte validClose[] = {0x88, 0x02, 0x03, 0xe8};  // FIN=1, RSV=0, Close(1000)
+    checkBytes(validClose, true, true);
+
+    const byte nonFinClose[] = {0x08, 0x02, 0x03, 0xe8};  // FIN=0
+    checkBytes(nonFinClose, true, false);
+
+    const byte rsvClose[] = {0x98, 0x02, 0x03, 0xe8};  // RSV3=1
+    checkBytes(rsvClose, true, false);
+
+    const byte closePlusTruncated[] = {0x88, 0x02, 0x03, 0xe8, 0x81, 0x04, 'a', 'b'};
+    checkBytes(closePlusTruncated, false, true);
+  }
+}
+
+KJ_TEST("RawWebSocketDownStream tracks writes, canceled writes, overload 1013, and DownEndKind") {
+  class BlockingOutputStream final: public kj::AsyncOutputStream {
+  public:
+    explicit BlockingOutputStream(kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& fulfiller)
+        : fulfiller(fulfiller) {}
+    kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      fulfiller = kj::mv(paf.fulfiller);
+      return kj::mv(paf.promise);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+      return write(kj::ArrayPtr<const byte>());
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+
+  private:
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& fulfiller;
+  };
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  // 1) Successful Close frame write -> CLOSED_WITH_FRAME.
+  {
+    auto pipe = kj::newOneWayPipe();
+    kj::Maybe<_::RawWebSocketDownStream&> selfRef;
+    kj::Maybe<_::DownEndKind> endResult;
+    auto endPaf = kj::newPromiseAndFulfiller<_::DownEndKind>();
+    const byte closeFrame[] = {0x88, 0x02, 0x03, 0xe8};
+    {
+      _::RawWebSocketDownStream down(
+          kj::mv(pipe.out), selfRef, endResult, kj::mv(endPaf.fulfiller));
+      auto drain = pipe.in->readAllBytes();
+      down.write(closeFrame).wait(waitScope);
+      KJ_EXPECT(down.prepareForOverloadClose() == _::RawWebSocketDownStream::OverloadCloseStatus::CLOSED);
+      drain.wait(waitScope);
+    }
+    KJ_EXPECT(endResult == _::DownEndKind::CLOSED_WITH_FRAME);
+    KJ_EXPECT(endPaf.promise.wait(waitScope) == _::DownEndKind::CLOSED_WITH_FRAME);
+    KJ_EXPECT(selfRef == kj::none);
+  }
+
+  // 2) Canceled blocked write marks broken -> prepareForOverloadClose() returns WRITE_IN_PROGRESS
+  //    and destruction without prior cancel() cleanly unwinds writeCanceler -> ABORTED.
+  {
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> wf;
+    kj::Maybe<_::RawWebSocketDownStream&> selfRef;
+    kj::Maybe<_::DownEndKind> endResult;
+    auto endPaf = kj::newPromiseAndFulfiller<_::DownEndKind>();
+    const byte textFrame[] = {0x81, 0x02, 'h', 'i'};
+    {
+      _::RawWebSocketDownStream down(
+          kj::heap<BlockingOutputStream>(wf), selfRef, endResult, kj::mv(endPaf.fulfiller));
+      auto writeTask = down.write(textFrame);
+      KJ_EXPECT(!writeTask.poll(waitScope));
+      // Active write in flight -> WRITE_IN_PROGRESS.
+      KJ_EXPECT(down.prepareForOverloadClose() ==
+                _::RawWebSocketDownStream::OverloadCloseStatus::WRITE_IN_PROGRESS);
+      // Drop writeTask before resolving (canceled write).
+      writeTask = kj::READY_NOW;
+      down.markExplicitEnd();
+    }
+    KJ_EXPECT(endResult == _::DownEndKind::ABORTED);
+    KJ_EXPECT(endPaf.promise.wait(waitScope) == _::DownEndKind::ABORTED);
+  }
+
+  // 3) Idle stream: prepareForOverloadClose() == READY and sendOverloadClose() writes a valid
+  //    RFC 6455 1013 Close frame and signals EOF.
+  {
+    auto pipe = kj::newOneWayPipe();
+    kj::Maybe<_::RawWebSocketDownStream&> selfRef;
+    kj::Maybe<_::DownEndKind> endResult;
+    auto endPaf = kj::newPromiseAndFulfiller<_::DownEndKind>();
+    auto drain = pipe.in->readAllBytes();
+    {
+      _::RawWebSocketDownStream down(
+          kj::mv(pipe.out), selfRef, endResult, kj::mv(endPaf.fulfiller));
+      KJ_EXPECT(down.prepareForOverloadClose() ==
+                _::RawWebSocketDownStream::OverloadCloseStatus::READY);
+      down.sendOverloadClose().wait(waitScope);
+    }
+    auto bytes = drain.wait(waitScope);
+    KJ_ASSERT(bytes.size() >= 4);
+    KJ_EXPECT(bytes[0] == 0x88);
+    KJ_EXPECT(((uint16_t(bytes[2]) << 8) | bytes[3]) == 1013);
+    KJ_EXPECT(endResult == _::DownEndKind::CLOSED_WITH_FRAME);
+  }
+
+  // 4) AbortableByteStream: explicit end() -> HALF_CLOSED without rejecting shortenPath;
+  //    abortPromise rejection propagates DISCONNECTED through shortenPath().
+  {
+    auto pipe = kj::newOneWayPipe();
+    kj::Maybe<_::RawWebSocketDownStream&> selfRef;
+    kj::Maybe<_::DownEndKind> endResult;
+    auto endPaf = kj::newPromiseAndFulfiller<_::DownEndKind>();
+    auto abortPaf = kj::newPromiseAndFulfiller<void>();
+    capnp::ByteStream::Client client = kj::heap<_::AbortableByteStream>(
+        kj::heap<_::RawWebSocketDownStream>(
+            kj::mv(pipe.out), selfRef, endResult, kj::mv(endPaf.fulfiller)),
+        kj::mv(abortPaf.promise));
+    auto resolved = client.whenResolved();
+    KJ_EXPECT(!resolved.poll(waitScope));
+    client.endRequest().send().wait(waitScope);
+    KJ_EXPECT(endPaf.promise.wait(waitScope) == _::DownEndKind::HALF_CLOSED);
+    KJ_EXPECT(!resolved.poll(waitScope));
+
+    abortPaf.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "client aborted"));
+    KJ_EXPECT_THROW(DISCONNECTED, resolved.wait(waitScope));
+  }
+
+  // 5) cancel() clears the owner's stream reference immediately (preventing a later call on a
+  //    destroyed stream after the server drops `down`) and records ABORTED.
+  {
+    auto pipe = kj::newOneWayPipe();
+    kj::Maybe<_::RawWebSocketDownStream&> selfRef;
+    kj::Maybe<_::DownEndKind> endResult;
+    auto endPaf = kj::newPromiseAndFulfiller<_::DownEndKind>();
+    auto down = kj::heap<_::RawWebSocketDownStream>(
+        kj::mv(pipe.out), selfRef, endResult, kj::mv(endPaf.fulfiller));
+    KJ_EXPECT(selfRef != kj::none);
+
+    down->cancel();
+    // Both owner references must be updated/cleared immediately on cancel(), before destruction.
+    KJ_EXPECT(selfRef == kj::none);
+    KJ_EXPECT(endResult == _::DownEndKind::ABORTED);
+    KJ_EXPECT(endPaf.promise.wait(waitScope) == _::DownEndKind::ABORTED);
+
+    // Destroying `down` later must not corrupt the owner's state or leave a dangling reference.
+    down = nullptr;
+    KJ_EXPECT(selfRef == kj::none);
+    KJ_EXPECT(endResult == _::DownEndKind::ABORTED);
+  }
+}
+
 }  // namespace
 }  // namespace capnp
