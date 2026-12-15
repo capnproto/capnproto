@@ -117,6 +117,7 @@ cc_library(
     name = "http-over-capnp",
     srcs = [
         "byte-stream.c++",
+        "http-over-capnp-internal.h",
         "http-over-capnp.c++",
     ],
     hdrs = [
@@ -170,9 +171,22 @@ cc_library(
     ],
 ) for f in [
     "byte-stream-test.c++",
-    "http-over-capnp-test.c++",
     "websocket-rpc-test.c++",
 ]]
+
+cc_test(
+    name = "http-over-capnp-test",
+    size = "large",
+    srcs = [
+        "http-over-capnp-internal.h",
+        "http-over-capnp-test.c++",
+    ],
+    deps = [
+        ":http-over-capnp",
+        ":websocket-rpc",
+        "//src/capnp:capnp-test",
+    ],
+)
 
 cc_test(
     name = "http-over-capnp-bench",

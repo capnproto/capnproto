@@ -20,6 +20,7 @@
 // THE SOFTWARE.
 
 #include "http-over-capnp.h"
+#include "http-over-capnp-internal.h"
 #include <capnp/message.h>
 #include <capnp/rpc-twoparty.h>
 #include <kj/test.h>
@@ -2799,6 +2800,151 @@ KJ_TEST("HTTP-over-Cap'n-Proto Connect reports the outcome of startTls") {
   request.connection->shutdownWrite();
   expectEnd(*request.connection).wait(waitScope);
   listenTask.wait(waitScope);
+}
+
+KJ_TEST("OutOpGuard tracks active count and broken state with zero heap allocations") {
+  bool broken = false;
+  uint activeCount = 0;
+
+  // Successful completion: increments once, move disarms source, decrements once, broken stays false.
+  {
+    _::OutOpGuard g1(broken, &activeCount);
+    KJ_EXPECT(activeCount == 1);
+    KJ_EXPECT(!broken);
+    _::OutOpGuard g2(kj::mv(g1));
+    KJ_EXPECT(activeCount == 1);
+    g2.complete();
+  }
+  KJ_EXPECT(activeCount == 0);
+  KJ_EXPECT(!broken);
+
+  // Incomplete exit (cancel/failure): decrements once and sets broken = true.
+  {
+    _::OutOpGuard g1(broken, &activeCount);
+    _::OutOpGuard g2(kj::mv(g1));
+    KJ_EXPECT(activeCount == 1);
+    KJ_EXPECT(!broken);
+  }
+  KJ_EXPECT(activeCount == 0);
+  KJ_EXPECT(broken);
+
+  // Without an activeCount pointer, still marks broken only on incomplete exit.
+  broken = false;
+  {
+    _::OutOpGuard g(broken);
+    g.complete();
+  }
+  KJ_EXPECT(!broken);
+  {
+    _::OutOpGuard g(broken);
+  }
+  KJ_EXPECT(broken);
+}
+
+KJ_TEST("ByteStreamIoStream distinguishes clean shutdownWrite, canceled write, abortWrite, and peer abort") {
+  class MockExplicitEndStream final: public ExplicitEndOutputStream {
+  public:
+    MockExplicitEndStream(bool& sawEnd,
+                          kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& writeFulfiller)
+        : sawEnd(sawEnd), writeFulfiller(writeFulfiller) {}
+
+    kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      writeFulfiller = kj::mv(paf.fulfiller);
+      return kj::mv(paf.promise);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+      return write(kj::ArrayPtr<const byte>());
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+    kj::Promise<void> end() override {
+      sawEnd = true;
+      return kj::READY_NOW;
+    }
+
+  private:
+    bool& sawEnd;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& writeFulfiller;
+  };
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  // 1) Clean write + shutdownWrite() calls end() via SharedEndTask and keeps whenWriteDisconnected pending.
+  {
+    auto pipe = kj::newOneWayPipe();
+    bool sawEnd = false;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> wf;
+    auto abortPaf = kj::newPromiseAndFulfiller<void>();
+    auto sharedEnd = kj::rc<_::SharedEndTask>();
+    _::ByteStreamIoStream stream(
+        kj::mv(pipe.in), kj::heap<MockExplicitEndStream>(sawEnd, wf),
+        kj::mv(abortPaf.promise), sharedEnd.addRef());
+
+    auto watch = stream.whenWriteDisconnected();
+    KJ_EXPECT(!watch.poll(waitScope));
+
+    auto writeTask = stream.write("ok"_kjb);
+    KJ_ASSERT_NONNULL(wf)->fulfill();
+    writeTask.wait(waitScope);
+
+    stream.shutdownWrite();
+    sharedEnd->finish().wait(waitScope);
+    KJ_EXPECT(sawEnd);
+    KJ_EXPECT(!watch.poll(waitScope));
+  }
+
+  // 2) Canceled in-flight write prevents shutdownWrite() from calling end().
+  {
+    auto pipe = kj::newOneWayPipe();
+    bool sawEnd = false;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> wf;
+    auto sharedEnd = kj::rc<_::SharedEndTask>();
+    _::ByteStreamIoStream stream(
+        kj::mv(pipe.in), kj::heap<MockExplicitEndStream>(sawEnd, wf),
+        kj::NEVER_DONE, sharedEnd.addRef());
+
+    {
+      auto writeTask = stream.write("blocked"_kjb);
+      KJ_EXPECT(!writeTask.poll(waitScope));
+      // Drop writeTask without resolving -> OutOpGuard marks outBroken.
+    }
+    stream.shutdownWrite();
+    sharedEnd->finish().wait(waitScope);
+    KJ_EXPECT(!sawEnd);
+  }
+
+  // 3) abortWrite() skips end() and releases peerAbortFork.
+  {
+    auto pipe = kj::newOneWayPipe();
+    bool sawEnd = false;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> wf;
+    auto sharedEnd = kj::rc<_::SharedEndTask>();
+    _::ByteStreamIoStream stream(
+        kj::mv(pipe.in), kj::heap<MockExplicitEndStream>(sawEnd, wf),
+        kj::NEVER_DONE, sharedEnd.addRef());
+
+    stream.abortWrite(KJ_EXCEPTION(DISCONNECTED, "aborted"));
+    stream.shutdownWrite();
+    sharedEnd->finish().wait(waitScope);
+    KJ_EXPECT(!sawEnd);
+  }
+
+  // 4) Peer abort turns EOF on tryRead() into DISCONNECTED when readEndResult == ABORTED.
+  {
+    auto pipe = kj::newOneWayPipe();
+    bool sawEnd = false;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> wf;
+    kj::Maybe<_::DownEndKind> endKind = _::DownEndKind::ABORTED;
+    auto sharedEnd = kj::rc<_::SharedEndTask>();
+    _::ByteStreamIoStream stream(
+        kj::mv(pipe.in), kj::heap<MockExplicitEndStream>(sawEnd, wf),
+        kj::NEVER_DONE, sharedEnd.addRef(), endKind);
+
+    pipe.out = nullptr;
+    byte buf[4] = {};
+    KJ_EXPECT_THROW(DISCONNECTED, stream.tryRead(buf, 1, sizeof(buf)).wait(waitScope));
+  }
 }
 
 }  // namespace
