@@ -9717,5 +9717,631 @@ KJ_TEST("HttpServer WebSocket cancels handler on write disconnect before server 
   KJ_EXPECT(canceled);
 }
 
+class DelegatingWebSocketWrapper final: public WebSocket {
+  // Matches forwarding wrappers (e.g. DelayedCloseWebSocket, metrics/abortable wrappers) whose
+  // `tryPumpFrom()` bounces back to `other.pumpTo(*inner)`.
+public:
+  explicit DelegatingWebSocketWrapper(kj::Own<WebSocket> inner) : inner(kj::mv(inner)) {}
+
+  kj::Promise<void> send(kj::ArrayPtr<const byte> message) override { return inner->send(message); }
+  kj::Promise<void> send(kj::ArrayPtr<const char> message) override { return inner->send(message); }
+  kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
+    return inner->close(code, reason);
+  }
+  void disconnect() override { inner->disconnect(); }
+  void abort() override { inner->abort(); }
+  kj::Promise<void> whenAborted() override { return inner->whenAborted(); }
+  kj::Promise<Message> receive(size_t maxSize) override { return inner->receive(maxSize); }
+  kj::Promise<void> pumpTo(WebSocket& other) override { return inner->pumpTo(other); }
+  kj::Maybe<kj::Promise<void>> tryPumpFrom(WebSocket& other) override {
+    return other.pumpTo(*inner);
+  }
+  uint64_t sentByteCount() override { return inner->sentByteCount(); }
+  uint64_t receivedByteCount() override { return inner->receivedByteCount(); }
+  kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext ctx) override {
+    return inner->getPreferredExtensions(ctx);
+  }
+
+private:
+  kj::Own<WebSocket> inner;
+};
+
+#if KJ_HAS_ZLIB
+KJ_TEST("WebSocketSettings maxFallbackPumpMessageSize applies through delegating wrappers") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  // Mismatched compression forces message-level fallback pumping in both directions; a 2-layer
+  // delegating wrapper chain must still enforce the configured 64 KiB budget instead of 32 MiB.
+  constexpr size_t LIMIT = 64 * 1024;
+  auto okPayload = kj::heapArray<byte>(LIMIT / 2);
+  okPayload.asPtr().fill(byte(0x21));
+  auto bigPayload = kj::heapArray<byte>(LIMIT * 2);
+  bigPayload.asPtr().fill(byte(0x42));
+
+  // Part 1: Budget enforced in both directions through 2-layer delegating wrapper chain.
+  for (bool clientToServer: {true, false}) {
+    KJ_CONTEXT(clientToServer);
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy, CompressionParameters{});
+    auto leftServerRaw = kj::newWebSocket(kj::mv(leftPipe.ends[1]), kj::none, CompressionParameters{});
+    auto leftServer = kj::heap<DelegatingWebSocketWrapper>(
+        kj::heap<DelegatingWebSocketWrapper>(kj::mv(leftServerRaw)));
+
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maskEntropySource = entropy,
+      .maxFallbackPumpMessageSize = LIMIT,
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[1]), kj::none);
+
+    auto up = leftServer->pumpTo(*rightClient).eagerlyEvaluate(nullptr);
+    auto down = rightClient->pumpTo(*leftServer).eagerlyEvaluate(nullptr);
+
+    if (clientToServer) {
+      auto sendOk = leftClient->send(okPayload).eagerlyEvaluate(nullptr);
+      auto recvOk = rightServer->receive(LIMIT * 4).wait(waitScope);
+      sendOk.wait(waitScope);
+      KJ_ASSERT(recvOk.is<kj::Array<byte>>());
+      KJ_EXPECT(recvOk.get<kj::Array<byte>>().size() == okPayload.size());
+
+      auto closeTask = leftClient->receive();
+      auto sendBig = leftClient->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto closeMsg = closeTask.wait(waitScope);
+      KJ_ASSERT(closeMsg.is<WebSocket::Close>());
+      KJ_EXPECT(closeMsg.get<WebSocket::Close>().code == 1009);
+      sendBig.catch_([](kj::Exception&&) {}).wait(waitScope);
+      KJ_EXPECT_THROW(DISCONNECTED, rightServer->receive(LIMIT * 4).wait(waitScope));
+    } else {
+      auto sendOk = rightServer->send(okPayload).eagerlyEvaluate(nullptr);
+      auto recvOk = leftClient->receive(LIMIT * 4).wait(waitScope);
+      sendOk.wait(waitScope);
+      KJ_ASSERT(recvOk.is<kj::Array<byte>>());
+      KJ_EXPECT(recvOk.get<kj::Array<byte>>().size() == okPayload.size());
+
+      auto closeTask = rightServer->receive();
+      auto sendBig = rightServer->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto closeMsg = closeTask.wait(waitScope);
+      KJ_ASSERT(closeMsg.is<WebSocket::Close>());
+      KJ_EXPECT(closeMsg.get<WebSocket::Close>().code == 1009);
+      KJ_EXPECT_THROW(DISCONNECTED, leftClient->receive(LIMIT * 4).wait(waitScope));
+      // rightClient rejected bigPayload on header inspection without draining its 128 KiB body.
+      sendBig = nullptr;
+    }
+
+    leftClient->abort();
+    rightServer->abort();
+    up.catch_([](kj::Exception&&) {}).wait(waitScope);
+    down.catch_([](kj::Exception&&) {}).wait(waitScope);
+  }
+
+  // Part 2: Matched compression still takes raw byte-stream optimization through the wrapper chain
+  // and passes messages larger than `maxFallbackPumpMessageSize`.
+  {
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy, CompressionParameters{});
+    auto leftServerRaw = kj::newWebSocket(kj::mv(leftPipe.ends[1]), kj::none, CompressionParameters{});
+    auto leftServer = kj::heap<DelegatingWebSocketWrapper>(
+        kj::heap<DelegatingWebSocketWrapper>(kj::mv(leftServerRaw)));
+
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maskEntropySource = entropy,
+      .compressionConfig = CompressionParameters{},
+      .maxFallbackPumpMessageSize = LIMIT,
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[1]), kj::none, CompressionParameters{});
+
+    auto up = leftServer->pumpTo(*rightClient).eagerlyEvaluate(nullptr);
+    auto down = rightClient->pumpTo(*leftServer).eagerlyEvaluate(nullptr);
+
+    // Both directions exceed LIMIT (128 KiB > 64 KiB) without triggering Close(1009).
+    {
+      auto sendUp = leftClient->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto recvUp = rightServer->receive(LIMIT * 4).wait(waitScope);
+      sendUp.wait(waitScope);
+      KJ_ASSERT(recvUp.is<kj::Array<byte>>());
+      KJ_EXPECT(recvUp.get<kj::Array<byte>>().size() == bigPayload.size());
+
+      auto sendDown = rightServer->send(bigPayload).eagerlyEvaluate(nullptr);
+      auto recvDown = leftClient->receive(LIMIT * 4).wait(waitScope);
+      sendDown.wait(waitScope);
+      KJ_ASSERT(recvDown.is<kj::Array<byte>>());
+      KJ_EXPECT(recvDown.get<kj::Array<byte>>().size() == bigPayload.size());
+    }
+
+    leftClient->disconnect();
+    rightServer->disconnect();
+    up.wait(waitScope);
+    down.wait(waitScope);
+  }
+}
+#endif  // KJ_HAS_ZLIB
+
+KJ_TEST("combineFallbackWebSocketMessageSize distinguishes explicit limits from unset") {
+  constexpr size_t DEFAULT_CAP = WebSocket::SUGGESTED_MAX_MESSAGE_SIZE;  // 32 MiB
+  constexpr size_t LARGE_CAP = 64 * 1024 * 1024;
+  constexpr size_t SMALL_CAP = 64 * 1024;
+
+  // Explicit 32 MiB vs explicit 64 MiB: smaller explicit cap wins in both argument orders.
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(DEFAULT_CAP, LARGE_CAP) == DEFAULT_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(LARGE_CAP, DEFAULT_CAP) == DEFAULT_CAP);
+
+  // Unset vs explicit 64 MiB: explicit budget wins in both argument orders.
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(kj::none, LARGE_CAP) == LARGE_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(LARGE_CAP, kj::none) == LARGE_CAP);
+
+  // Explicit smaller cap vs explicit larger cap, and both unset.
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(SMALL_CAP, DEFAULT_CAP) == SMALL_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(DEFAULT_CAP, SMALL_CAP) == SMALL_CAP);
+  KJ_EXPECT(_::combineFallbackWebSocketMessageSize(kj::none, kj::none) == kj::none);
+
+  // Integration with small payloads: an explicit smaller budget beats a peer's larger explicit
+  // budget, whereas an ordinary newWebSocket() (unset) yields to the peer's explicit budget.
+  // Two server-side sockets cannot raw-pump (same masking role), exercising fallback without zlib.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  auto payload = kj::heapArray<byte>(32 * 1024);
+  payload.asPtr().fill(byte(0x55));
+
+  // Case 1: explicit 16 KiB on one side vs explicit 64 KiB on the other -> 16 KiB wins.
+  for (bool smallOnSource: {true, false}) {
+    KJ_CONTEXT(smallOnSource);
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy);
+    auto leftServer = kj::newWebSocket(kj::mv(leftPipe.ends[1]), WebSocketSettings {
+      .maxFallbackPumpMessageSize = size_t(smallOnSource ? 16 * 1024 : 64 * 1024),
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maxFallbackPumpMessageSize = size_t(smallOnSource ? 64 * 1024 : 16 * 1024),
+    });
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[1]), entropy);
+
+    auto pump = leftServer->pumpTo(*rightServer).eagerlyEvaluate(nullptr);
+    auto sendTask = leftClient->send(payload).eagerlyEvaluate(nullptr);
+    auto closeMsg = leftClient->receive().wait(waitScope);
+    KJ_ASSERT(closeMsg.is<WebSocket::Close>());
+    KJ_EXPECT(closeMsg.get<WebSocket::Close>().code == 1009);
+    KJ_EXPECT_THROW(FAILED, pump.wait(waitScope));
+    kj::runCatchingExceptions([&]() { sendTask.wait(waitScope); });
+  }
+
+  // Case 2: ordinary newWebSocket() leaves budget unset, so a peer's explicit cap takes effect;
+  // raw fast path (compatible roles & compression) ignores the fallback budget completely.
+  {
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+    auto leftClient = kj::newWebSocket(kj::mv(leftPipe.ends[0]), entropy);
+    auto leftServer = kj::newWebSocket(kj::mv(leftPipe.ends[1]), kj::none);  // unset
+    auto rightClient = kj::newWebSocket(kj::mv(rightPipe.ends[0]), WebSocketSettings {
+      .maskEntropySource = entropy,
+      .maxFallbackPumpMessageSize = size_t(16 * 1024),  // ignored on raw fast path
+    });
+    auto rightServer = kj::newWebSocket(kj::mv(rightPipe.ends[1]), kj::none);
+
+    auto up = leftServer->pumpTo(*rightClient).eagerlyEvaluate(nullptr);
+    auto sendTask = leftClient->send(payload).eagerlyEvaluate(nullptr);
+    auto msg = rightServer->receive(64 * 1024).wait(waitScope);
+    sendTask.wait(waitScope);
+    KJ_ASSERT(msg.is<kj::Array<byte>>());
+    KJ_EXPECT(msg.get<kj::Array<byte>>().size() == payload.size());
+    leftClient->disconnect();
+    up.wait(waitScope);
+  }
+}
+
+KJ_TEST("kj::_::newWebSocketWithIncomingPumpComplete completes WebSocketPipe pump cleanly without EOF") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  // Part 1: Signaling completion resolves both outer (caller -> pipe) and inner (pipe -> dest)
+  // pumps cleanly without client EOF, while delivering prior frames.
+  {
+    auto clientPipe = kj::newTwoWayPipe();
+    auto destPipe = kj::newTwoWayPipe();
+    auto wsPipe = kj::newWebSocketPipe();
+
+    auto clientWs = kj::newWebSocket(kj::mv(clientPipe.ends[0]), entropy);
+    auto outerServerWs = kj::newWebSocket(kj::mv(clientPipe.ends[1]), kj::none);
+
+    bool attached = false;
+    auto completePaf = kj::newPromiseAndFulfiller<void>();
+    auto destClientWs = kj::_::newWebSocketWithIncomingPumpComplete(
+        kj::mv(destPipe.ends[0]),
+        WebSocketSettings { .maskEntropySource = entropy },
+        [&attached, p = kj::mv(completePaf.promise)]() mutable {
+      attached = true;
+      return kj::mv(p);
+    });
+    auto destServerWs = kj::newWebSocket(kj::mv(destPipe.ends[1]), kj::none);
+
+    auto innerUp = wsPipe.ends[1]->pumpTo(*destClientWs).eagerlyEvaluate(nullptr);
+    auto outerUp = outerServerWs->pumpTo(*wsPipe.ends[0]).eagerlyEvaluate(nullptr);
+    KJ_EXPECT(attached);
+
+    auto sendTask = clientWs->send("hello"_kj).eagerlyEvaluate(nullptr);
+    auto msg = destServerWs->receive().wait(waitScope);
+    sendTask.wait(waitScope);
+    KJ_ASSERT(msg.is<kj::String>());
+    KJ_EXPECT(msg.get<kj::String>() == "hello");
+
+    // Client holds its write half open; fulfilling completion resolves both pumps cleanly.
+    completePaf.fulfiller->fulfill();
+    innerUp.wait(waitScope);
+    outerUp.wait(waitScope);
+    KJ_EXPECT_THROW(DISCONNECTED, destServerWs->receive().wait(waitScope));
+  }
+
+  // Part 2: Pending buffered recvData write completes before completion can settle the pump.
+  {
+    auto clientPipe = kj::newTwoWayPipe();
+    auto destPipe = kj::newTwoWayPipe();
+
+    auto outerServerWs = kj::newWebSocket(kj::mv(clientPipe.ends[1]), kj::none);
+
+    // Coalesce two masked client text frames ("ok" and "hi", mask = 0) into a single write so
+    // outerServerWs->receive() reads both into its recvBuffer and leaves "hi" in recvData.
+    static constexpr byte twoFrames[] = {
+      0x81, 0x82, 0x00, 0x00, 0x00, 0x00, 'o', 'k',
+      0x81, 0x82, 0x00, 0x00, 0x00, 0x00, 'h', 'i',
+    };
+    auto writeBoth = clientPipe.ends[0]->write(kj::arrayPtr(twoFrames, sizeof(twoFrames)))
+        .eagerlyEvaluate(nullptr);
+    auto m1 = outerServerWs->receive().wait(waitScope);
+    writeBoth.wait(waitScope);
+    KJ_ASSERT(m1.is<kj::String>());
+    KJ_EXPECT(m1.get<kj::String>() == "ok");
+
+    auto completePaf = kj::newPromiseAndFulfiller<void>();
+    auto destClientWs = kj::_::newWebSocketWithIncomingPumpComplete(
+        kj::mv(destPipe.ends[0]),
+        WebSocketSettings { .maskEntropySource = entropy },
+        [p = kj::mv(completePaf.promise)]() mutable { return kj::mv(p); });
+    auto destServerWs = kj::newWebSocket(kj::mv(destPipe.ends[1]), kj::none);
+
+    auto up = outerServerWs->pumpTo(*destClientWs).eagerlyEvaluate(nullptr);
+    // Signal completion BEFORE destServerWs reads the buffered second frame.
+    completePaf.fulfiller->fulfill();
+    waitScope.poll();
+
+    // The buffered frame must still be delivered to destServerWs before `up` completes.
+    auto m2 = destServerWs->receive().wait(waitScope);
+    KJ_ASSERT(m2.is<kj::String>());
+    KJ_EXPECT(m2.get<kj::String>() == "hi");
+    up.wait(waitScope);
+  }
+
+  // Part 3: A real abort on the destination propagates DISCONNECTED rather than fulfilling.
+  {
+    auto clientPipe = kj::newTwoWayPipe();
+    auto destPipe = kj::newTwoWayPipe();
+    auto wsPipe = kj::newWebSocketPipe();
+
+    auto clientWs = kj::newWebSocket(kj::mv(clientPipe.ends[0]), entropy);
+    auto outerServerWs = kj::newWebSocket(kj::mv(clientPipe.ends[1]), kj::none);
+
+    auto completePaf = kj::newPromiseAndFulfiller<void>();
+    auto destClientWs = kj::_::newWebSocketWithIncomingPumpComplete(
+        kj::mv(destPipe.ends[0]),
+        WebSocketSettings { .maskEntropySource = entropy },
+        [p = kj::mv(completePaf.promise)]() mutable { return kj::mv(p); });
+    auto destServerWs = kj::newWebSocket(kj::mv(destPipe.ends[1]), kj::none);
+
+    auto innerUp = wsPipe.ends[1]->pumpTo(*destClientWs).eagerlyEvaluate(nullptr);
+    auto outerUp = outerServerWs->pumpTo(*wsPipe.ends[0]).eagerlyEvaluate(nullptr);
+
+    destServerWs->abort();
+    KJ_EXPECT_THROW(DISCONNECTED, outerUp.wait(waitScope));
+    KJ_EXPECT_THROW(DISCONNECTED, innerUp.wait(waitScope));
+  }
+}
+
+class ControlledWebSocketStream final: public AsyncIoStream {
+  // Wraps an AsyncIoStream so tests can hold writes behind a gate, trigger whenWriteDisconnected()
+  // on demand, and observe shutdownWrite() / abortRead() / abortWrite() calls directly.
+public:
+  struct Control {
+    kj::Maybe<kj::ForkedPromise<void>> writeGate;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> disconnect;
+    bool shutdownWriteCalled = false;
+    bool abortReadCalled = false;
+    bool abortWriteCalled = false;
+  };
+
+  ControlledWebSocketStream(kj::Own<AsyncIoStream> inner, Control& control)
+      : inner(kj::mv(inner)), control(control) {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    control.disconnect = kj::mv(paf.fulfiller);
+    disconnected = paf.promise.fork();
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner->tryRead(buffer, minBytes, maxBytes);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    KJ_IF_SOME(g, control.writeGate) {
+      return g.addBranch().then([this, buffer]() { return inner->write(buffer); });
+    }
+    return inner->write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    KJ_IF_SOME(g, control.writeGate) {
+      return g.addBranch().then([this, pieces]() { return inner->write(pieces); });
+    }
+    return inner->write(pieces);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return KJ_ASSERT_NONNULL(disconnected).addBranch();
+  }
+  void shutdownWrite() override {
+    control.shutdownWriteCalled = true;
+    inner->shutdownWrite();
+  }
+  void abortRead() override {
+    control.abortReadCalled = true;
+    inner->abortRead();
+  }
+  void abortWrite(kj::Exception&& e) override {
+    control.abortWriteCalled = true;
+    inner->abortWrite(kj::mv(e));
+  }
+
+private:
+  kj::Own<AsyncIoStream> inner;
+  Control& control;
+  kj::Maybe<kj::ForkedPromise<void>> disconnected;
+};
+
+KJ_TEST("WebSocket optimizedPumpTo preserves active reverse raw pump on destination disconnect") {
+  // Part 1: Active reverse raw pump holds a Close frame in flight when the forward destination
+  // reports write-disconnect. The source must abortRead() without shutting down its write half,
+  // deliver Close cleanly once writes unblock, and shut down the write half once the reverse pump
+  // sees EOF.
+  {
+    KJ_HTTP_TEST_SETUP_IO;
+    FakeEntropySource entropy;
+
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    ControlledWebSocketStream::Control front, back;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+
+    auto clientWs = newWebSocket(kj::mv(frontPipe.ends[0]), entropy);
+    auto proxyFront = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(frontPipe.ends[1]), front), kj::none);
+    auto proxyBack = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(backPipe.ends[0]), back), entropy);
+    auto originWs = newWebSocket(kj::mv(backPipe.ends[1]), kj::none);
+
+    kj::Maybe<kj::Exception> upError;
+    auto upPump = proxyFront->pumpTo(*proxyBack)
+        .catch_([&](kj::Exception&& e) { upError = kj::mv(e); }).eagerlyEvaluate(nullptr);
+    auto downPump = proxyBack->pumpTo(*proxyFront).eagerlyEvaluate(nullptr);
+
+    auto clientClose = clientWs->close(1000, "bye"_kj);
+    auto originMsg = originWs->receive().wait(waitScope);
+    KJ_ASSERT(originMsg.is<WebSocket::Close>());
+    clientClose.wait(waitScope);
+
+    // Hold the origin's Close frame on its way back to the client.
+    front.writeGate = gate.promise.fork();
+    auto originClose = originWs->close(1000, "bye"_kj).eagerlyEvaluate(nullptr);
+    waitScope.poll();
+
+    // Forward destination reports write-disconnect while the reverse Close is still in flight.
+    KJ_ASSERT_NONNULL(back.disconnect)->fulfill();
+    upPump.wait(waitScope);
+    KJ_EXPECT(upError != kj::none);
+    KJ_EXPECT(front.abortReadCalled);
+    KJ_EXPECT(!front.shutdownWriteCalled);
+    KJ_EXPECT(!front.abortWriteCalled);
+
+    // Release the held write: the client receives Close(1000, "bye").
+    gate.fulfiller->fulfill();
+    originClose.wait(waitScope);
+    auto clientReply = clientWs->receive().wait(waitScope);
+    KJ_ASSERT(clientReply.is<WebSocket::Close>());
+    KJ_EXPECT(clientReply.get<WebSocket::Close>().code == 1000);
+    KJ_EXPECT(clientReply.get<WebSocket::Close>().reason == "bye");
+
+    // Once the origin closes its write half (EOF), the reverse pump finishes and shuts down the
+    // proxy's write half toward the client.
+    originWs->disconnect();
+    downPump.wait(waitScope);
+    KJ_EXPECT(front.shutdownWriteCalled);
+  }
+
+  // Part 2 (control): An ordinary pending send() on the pump source does NOT suppress abort().
+  {
+    KJ_HTTP_TEST_SETUP_IO;
+    FakeEntropySource entropy;
+
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    ControlledWebSocketStream::Control front, back;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+
+    auto clientWs = newWebSocket(kj::mv(frontPipe.ends[0]), entropy);
+    auto proxyFront = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(frontPipe.ends[1]), front), kj::none);
+    auto proxyBack = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(backPipe.ends[0]), back), entropy);
+    auto originWs = newWebSocket(kj::mv(backPipe.ends[1]), kj::none);
+
+    auto upPump = proxyFront->pumpTo(*proxyBack)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    front.writeGate = gate.promise.fork();
+    auto pendingSend = proxyFront->send("pending"_kj)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    waitScope.poll();
+
+    KJ_ASSERT_NONNULL(back.disconnect)->fulfill();
+    upPump.wait(waitScope);
+    KJ_EXPECT(front.abortReadCalled);
+    KJ_EXPECT(front.shutdownWriteCalled);
+
+    gate.fulfiller->fulfill();
+    pendingSend.wait(waitScope);
+  }
+
+  // Part 3 (control): Once a reverse raw pump has been canceled, destination disconnect still
+  // aborts the source's write half rather than leaving it open.
+  {
+    KJ_HTTP_TEST_SETUP_IO;
+    FakeEntropySource entropy;
+
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    ControlledWebSocketStream::Control front, back;
+
+    auto clientWs = newWebSocket(kj::mv(frontPipe.ends[0]), entropy);
+    auto proxyFront = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(frontPipe.ends[1]), front), kj::none);
+    auto proxyBack = newWebSocket(
+        kj::heap<ControlledWebSocketStream>(kj::mv(backPipe.ends[0]), back), entropy);
+    auto originWs = newWebSocket(kj::mv(backPipe.ends[1]), kj::none);
+
+    auto upPump = proxyFront->pumpTo(*proxyBack)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    kj::Maybe<kj::Promise<void>> downPump = proxyBack->pumpTo(*proxyFront)
+        .catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    waitScope.poll();
+
+    // Cancel the reverse raw pump before the forward destination disconnects.
+    downPump = kj::none;
+    waitScope.poll();
+
+    KJ_ASSERT_NONNULL(back.disconnect)->fulfill();
+    upPump.wait(waitScope);
+    KJ_EXPECT(front.abortReadCalled);
+    KJ_EXPECT(front.shutdownWriteCalled);
+  }
+}
+
+KJ_TEST("WebSocket abort and pump failure signal abortWrite on underlying stream") {
+  class AbortTrackingStream final: public kj::AsyncIoStream {
+  public:
+    AbortTrackingStream(kj::Own<kj::AsyncIoStream> inner, bool& sawAbortWrite, bool failRead = false)
+        : inner(kj::mv(inner)), sawAbortWrite(sawAbortWrite), failRead(failRead) {}
+
+    kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+      if (failRead) {
+        return KJ_EXCEPTION(DISCONNECTED, "injected read failure");
+      }
+      return inner->tryRead(buffer, minBytes, maxBytes);
+    }
+    kj::Promise<uint64_t> pumpTo(kj::AsyncOutputStream& output, uint64_t amount) override {
+      if (failRead) {
+        return KJ_EXCEPTION(DISCONNECTED, "injected pump failure");
+      }
+      return inner->pumpTo(output, amount);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      return inner->write(buffer);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+      return inner->write(pieces);
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return inner->whenWriteDisconnected(); }
+    void shutdownWrite() override { inner->shutdownWrite(); }
+    void abortWrite(kj::Exception&& exception) override {
+      sawAbortWrite = true;
+      inner->abortWrite(kj::mv(exception));
+    }
+    void abortRead() override { inner->abortRead(); }
+
+  private:
+    kj::Own<kj::AsyncIoStream> inner;
+    bool& sawAbortWrite;
+    bool failRead;
+  };
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  // 1) WebSocketImpl::abort() calls stream->abortWrite() before shutdownWrite().
+  {
+    auto pipe = kj::newTwoWayPipe();
+    bool sawAbortWrite = false;
+    auto ws = kj::newWebSocket(
+        kj::heap<AbortTrackingStream>(kj::mv(pipe.ends[0]), sawAbortWrite), entropy);
+    ws->abort();
+    KJ_EXPECT(sawAbortWrite);
+  }
+
+  // 2) optimizedPumpTo() error handler calls other.stream->abortWrite() before shutdownWrite().
+  {
+    auto leftPipe = kj::newTwoWayPipe();
+    auto rightPipe = kj::newTwoWayPipe();
+    bool srcAbort = false;
+    bool dstAbort = false;
+    auto srcWs = kj::newWebSocket(
+        kj::heap<AbortTrackingStream>(kj::mv(leftPipe.ends[1]), srcAbort, /*failRead=*/true),
+        kj::none);
+    auto dstWs = kj::newWebSocket(
+        kj::heap<AbortTrackingStream>(kj::mv(rightPipe.ends[0]), dstAbort), entropy);
+    KJ_EXPECT_THROW(DISCONNECTED, srcWs->pumpTo(*dstWs).wait(waitScope));
+    KJ_EXPECT(dstAbort);
+  }
+
+  // 3) HttpServer's WebSocketStreamWrapper forwards abortWrite() to the underlying stream.
+  {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    kj::HttpHeaderTable table;
+    bool sawAbortWrite = false;
+    auto wsPaf = kj::newPromiseAndFulfiller<kj::Own<kj::WebSocket>>();
+    auto donePaf = kj::newPromiseAndFulfiller<void>();
+
+    class CapturingWsService final: public kj::HttpService {
+    public:
+      CapturingWsService(kj::HttpHeaderTable& table,
+                         kj::Own<kj::PromiseFulfiller<kj::Own<kj::WebSocket>>> wsFulfiller,
+                         kj::Promise<void> donePromise)
+          : table(table), wsFulfiller(kj::mv(wsFulfiller)), donePromise(kj::mv(donePromise)) {}
+      kj::Promise<void> request(
+          kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&, kj::AsyncInputStream&,
+          Response& response) override {
+        wsFulfiller->fulfill(response.acceptWebSocket(kj::HttpHeaders(table)));
+        return kj::mv(donePromise);
+      }
+      kj::HttpHeaderTable& table;
+      kj::Own<kj::PromiseFulfiller<kj::Own<kj::WebSocket>>> wsFulfiller;
+      kj::Promise<void> donePromise;
+    };
+
+    CapturingWsService service(table, kj::mv(wsPaf.fulfiller), kj::mv(donePaf.promise));
+    kj::HttpServer server(timer, table, service);
+    auto pipe = kj::newTwoWayPipe();
+    auto listenTask = server.listenHttp(
+        kj::heap<AbortTrackingStream>(kj::mv(pipe.ends[1]), sawAbortWrite));
+
+    kj::HttpClientSettings settings;
+    settings.entropySource = entropy;
+    auto client = kj::newHttpClient(table, *pipe.ends[0], settings);
+    auto resp = client->openWebSocket("/abort", kj::HttpHeaders(table)).wait(waitScope);
+    KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto ws = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto serverWs = wsPaf.promise.wait(waitScope);
+
+    serverWs->abort();
+    KJ_EXPECT(sawAbortWrite);
+    KJ_EXPECT_THROW(DISCONNECTED, ws->receive().wait(waitScope));
+    serverWs = nullptr;
+    donePaf.fulfiller->fulfill();
+    ws = nullptr;
+    client = nullptr;
+    pipe.ends[0] = nullptr;
+    listenTask.wait(waitScope);
+  }
+}
+
 }  // namespace
 }  // namespace kj

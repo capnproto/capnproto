@@ -3027,6 +3027,10 @@ public:
 
 // =======================================================================================
 
+kj::Promise<void> pumpWebSocketWithMaxSize(
+    WebSocket& from, WebSocket& to, size_t maxMessageSize,
+    kj::Maybe<kj::Promise<void>> completePromise);
+
 class WebSocketImpl final: public WebSocket, private WebSocketErrorHandler {
 public:
   WebSocketImpl(kj::Own<kj::AsyncIoStream> stream,
@@ -3035,10 +3039,14 @@ public:
                 kj::Maybe<WebSocketErrorHandler&> errorHandler = kj::none,
                 kj::Array<byte> buffer = kj::heapArray<byte>(4096),
                 kj::ArrayPtr<byte> leftover = nullptr,
-                kj::Maybe<kj::Promise<void>> waitBeforeSend = kj::none)
+                kj::Maybe<kj::Promise<void>> waitBeforeSend = kj::none,
+                kj::Maybe<size_t> maxFallbackPumpMessageSize = kj::none,
+                kj::Maybe<kj::Function<kj::Promise<void>()>> getIncomingPumpComplete = kj::none)
       : stream(kj::mv(stream)), maskKeyGenerator(maskKeyGenerator),
         compressionConfig(kj::mv(compressionConfigParam)),
         errorHandler(errorHandler.orDefault(*this)),
+        maxFallbackPumpMessageSize(maxFallbackPumpMessageSize),
+        getIncomingPumpComplete(kj::mv(getIncomingPumpComplete)),
         sendingControlMessage(kj::mv(waitBeforeSend)),
         recvBuffer(kj::mv(buffer)), recvData(leftover) {
 #if !KJ_HAS_ZLIB
@@ -3079,6 +3087,7 @@ public:
     sendingControlMessage = kj::none;
     disconnected = true;
     stream->abortRead();
+    stream->abortWrite(KJ_EXCEPTION(DISCONNECTED, "WebSocket aborted"));
     stream->shutdownWrite();
   }
 
@@ -3398,6 +3407,17 @@ public:
     } // for(;;) to handle ping/pong packets without recursion.
   }
 
+  kj::Promise<void> pumpTo(WebSocket& other) override {
+    KJ_IF_SOME(p, other.tryPumpFrom(*this)) {
+      return kj::mv(p);
+    } else {
+      return pumpWebSocketWithMaxSize(
+          *this, other,
+          maxFallbackPumpMessageSize.orDefault(WebSocket::SUGGESTED_MAX_MESSAGE_SIZE),
+          kj::none);
+    }
+  }
+
   kj::Maybe<kj::Promise<void>> tryPumpFrom(WebSocket& other) override {
     KJ_IF_SOME(optOther, kj::dynamicDowncastIfAvailable<WebSocketImpl>(other)) {
       if (canRawPumpFrom(optOther)) {
@@ -3416,12 +3436,28 @@ public:
         // flow through and pongs will flow back.
         hasSentClose = true;
 
-        return optOther.optimizedPumpTo(*this);
+        incomingRawPumpActive = true;
+        auto clearActive = kj::defer([this]() { incomingRawPumpActive = false; });
+        return optOther.optimizedPumpTo(*this, takeIncomingPumpComplete())
+            .attach(kj::mv(clearActive));
       }
 
+      auto limit = _::combineFallbackWebSocketMessageSize(
+          maxFallbackPumpMessageSize, optOther.maxFallbackPumpMessageSize);
+      if (limit != kj::none || getIncomingPumpComplete != kj::none) {
+        return pumpWebSocketWithMaxSize(
+            other, *this, limit.orDefault(WebSocket::SUGGESTED_MAX_MESSAGE_SIZE),
+            takeIncomingPumpComplete());
+      }
       return kj::none;
     }
 
+    if (maxFallbackPumpMessageSize != kj::none || getIncomingPumpComplete != kj::none) {
+      return pumpWebSocketWithMaxSize(
+          other, *this,
+          maxFallbackPumpMessageSize.orDefault(WebSocket::SUGGESTED_MAX_MESSAGE_SIZE),
+          takeIncomingPumpComplete());
+    }
     return kj::none;
   }
 
@@ -3902,6 +3938,8 @@ private:
   kj::Maybe<EntropySource&> maskKeyGenerator;
   kj::Maybe<CompressionParameters> compressionConfig;
   WebSocketErrorHandler& errorHandler;
+  kj::Maybe<size_t> maxFallbackPumpMessageSize;
+  kj::Maybe<kj::Function<kj::Promise<void>()>> getIncomingPumpComplete;
 #if KJ_HAS_ZLIB
   kj::Maybe<ZlibContext> compressionContext;
   kj::Maybe<ZlibContext> decompressionContext;
@@ -3945,9 +3983,19 @@ private:
     return true;
   }
 
+  kj::Maybe<kj::Promise<void>> takeIncomingPumpComplete() {
+    KJ_IF_SOME(cb, getIncomingPumpComplete) {
+      auto fn = kj::mv(cb);
+      getIncomingPumpComplete = kj::none;
+      return fn();
+    }
+    return kj::none;
+  }
+
   bool hasSentClose = false;
   bool disconnected = false;
   bool currentlySending = false;
+  bool incomingRawPumpActive = false;
   Header sendHeader;
 
   struct ControlMessage {
@@ -4198,11 +4246,12 @@ private:
     }
   }
 
-  kj::Promise<void> optimizedPumpTo(WebSocketImpl& other) {
+  kj::Promise<void> optimizedPumpTo(
+      WebSocketImpl& other, kj::Maybe<kj::Promise<void>> completePromise = kj::none) {
     KJ_IF_SOME(p, other.sendingControlMessage) {
       // We recently sent a control message; make sure it's finished before proceeding.
-      auto promise = p.then([this, &other]() {
-        return optimizedPumpTo(other);
+      auto promise = p.then([this, &other, complete = kj::mv(completePromise)]() mutable {
+        return optimizedPumpTo(other, kj::mv(complete));
       });
       other.sendingControlMessage = kj::none;
       return promise;
@@ -4211,22 +4260,31 @@ private:
     if (recvData.size() > 0) {
       // We have some data buffered. Write it first.
       return other.stream->write(recvData)
-          .then([this, &other, size = recvData.size()]() {
+          .then([this, &other, size = recvData.size(),
+                 complete = kj::mv(completePromise)]() mutable {
         recvData = nullptr;
         other.sentBytes += size;
-        return optimizedPumpTo(other);
+        return optimizedPumpTo(other, kj::mv(complete));
       });
     }
 
     auto cancelPromise = other.stream->whenWriteDisconnected()
         .then([this]() -> kj::Promise<void> {
-      this->abort();
+      if (incomingRawPumpActive) {
+        // A reverse raw pump is actively writing into `this->stream` (for example, forwarding the
+        // peer's Close frame in the reverse direction before EOF). Stop reading from
+        // `this->stream` without shutting down its write half so the reverse pump can finish
+        // draining cleanly.
+        stream->abortRead();
+      } else {
+        this->abort();
+      }
       return KJ_EXCEPTION(DISCONNECTED,
           "destination of WebSocket pump disconnected prematurely");
     });
 
     // There's no buffered incoming data, so start pumping stream now.
-    return stream->pumpTo(*other.stream).then([this, &other](size_t s) -> kj::Promise<void> {
+    auto pumpPromise = stream->pumpTo(*other.stream).then([this, &other](size_t s) -> kj::Promise<void> {
       // WebSocket pumps are expected to include end-of-stream.
       other.disconnected = true;
       other.stream->shutdownWrite();
@@ -4237,10 +4295,25 @@ private:
       // We don't know if it was a read or a write that threw. If it was a read that threw, we need
       // to send a disconnect on the destination. If it was the destination that threw, it
       // shouldn't hurt to disconnect() it again, but we'll catch and squelch any exceptions.
+      // Signal `abortWrite()` first so streams that distinguish abort from clean half-close (like
+      // `ByteStreamIoStream`) drop the stream as aborted instead of sending a clean `end()`.
       other.disconnected = true;
-      kj::runCatchingExceptions([&other]() { other.stream->shutdownWrite(); });
+      kj::runCatchingExceptions([&other, &e]() {
+        other.stream->abortWrite(e.clone());
+        other.stream->shutdownWrite();
+      });
       return kj::mv(e);
     }).exclusiveJoin(kj::mv(cancelPromise));
+
+    KJ_IF_SOME(complete, completePromise) {
+      auto completeTask = kj::mv(complete).then([&other]() {
+        other.disconnected = true;
+        other.stream->shutdownWrite();
+      });
+      return kj::mv(pumpPromise).exclusiveJoin(kj::mv(completeTask));
+    } else {
+      return kj::mv(pumpPromise);
+    }
   }
 };
 
@@ -4257,31 +4330,43 @@ kj::Own<WebSocket> upgradeToWebSocket(
                                  releasedBuffer.leftover, httpOutput.flush());
 }
 
-}  // namespace
-
-kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream,
-                                kj::Maybe<EntropySource&> maskKeyGenerator,
-                                kj::Maybe<CompressionParameters> compressionConfig,
-                                kj::Maybe<WebSocketErrorHandler&> errorHandler) {
-  return kj::heap<WebSocketImpl>(kj::mv(stream), maskKeyGenerator, kj::mv(compressionConfig), errorHandler);
-}
-
-static kj::Promise<void> pumpWebSocketLoop(WebSocket& from, WebSocket& to) {
+kj::Promise<void> pumpWebSocketLoop(
+    WebSocket& from, WebSocket& to, size_t maxMessageSize,
+    kj::Maybe<kj::Promise<void>> completePromise) {
+  kj::Maybe<kj::ForkedPromise<void>> completeFork =
+      kj::mv(completePromise).map([](kj::Promise<void>&& p) { return p.fork(); });
   try {
     while (true) {
-      auto message = co_await from.receive();
-      KJ_SWITCH_ONEOF(message) {
-        KJ_CASE_ONEOF(text, kj::String) {
-          co_await to.send(text);
+      kj::Maybe<WebSocket::Message> maybeMessage;
+      KJ_IF_SOME(fork, completeFork) {
+        auto recvBranch = from.receive(maxMessageSize)
+            .then([](WebSocket::Message&& m) -> kj::Maybe<WebSocket::Message> {
+          return kj::mv(m);
+        });
+        auto doneBranch = fork.addBranch()
+            .then([]() -> kj::Maybe<WebSocket::Message> { return kj::none; });
+        maybeMessage = co_await kj::mv(recvBranch).exclusiveJoin(kj::mv(doneBranch));
+      } else {
+        maybeMessage = co_await from.receive(maxMessageSize);
+      }
+
+      KJ_IF_SOME(message, maybeMessage) {
+        KJ_SWITCH_ONEOF(message) {
+          KJ_CASE_ONEOF(text, kj::String) {
+            co_await to.send(text);
+          }
+          KJ_CASE_ONEOF(data, kj::Array<byte>) {
+            co_await to.send(data);
+          }
+          KJ_CASE_ONEOF(close, WebSocket::Close) {
+            // Once a close has passed through, the pump is complete.
+            co_await to.close(close.code, close.reason);
+            co_return;
+          }
         }
-        KJ_CASE_ONEOF(data, kj::Array<byte>) {
-          co_await to.send(data);
-        }
-        KJ_CASE_ONEOF(close, WebSocket::Close) {
-          // Once a close has passed through, the pump is complete.
-          co_await to.close(close.code, close.reason);
-          co_return;
-        }
+      } else {
+        to.disconnect();
+        co_return;
       }
       // continue the loop
     }
@@ -4296,20 +4381,58 @@ static kj::Promise<void> pumpWebSocketLoop(WebSocket& from, WebSocket& to) {
   }
 }
 
+kj::Promise<void> pumpWebSocketWithMaxSize(
+    WebSocket& from, WebSocket& to, size_t maxMessageSize,
+    kj::Maybe<kj::Promise<void>> completePromise) {
+  return kj::evalNow([&from, &to, maxMessageSize,
+                      completePromise = kj::mv(completePromise)]() mutable {
+    auto cancelPromise = to.whenAborted().then([&from]() -> kj::Promise<void> {
+      from.abort();
+      return KJ_EXCEPTION(DISCONNECTED,
+          "destination of WebSocket pump disconnected prematurely");
+    });
+    return pumpWebSocketLoop(from, to, maxMessageSize, kj::mv(completePromise))
+        .exclusiveJoin(kj::mv(cancelPromise));
+  });
+}
+
+}  // namespace
+
+kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream,
+                                kj::Maybe<EntropySource&> maskKeyGenerator,
+                                kj::Maybe<CompressionParameters> compressionConfig,
+                                kj::Maybe<WebSocketErrorHandler&> errorHandler) {
+  return kj::heap<WebSocketImpl>(kj::mv(stream), maskKeyGenerator, kj::mv(compressionConfig), errorHandler);
+}
+
+kj::Own<WebSocket> newWebSocket(kj::Own<kj::AsyncIoStream> stream, WebSocketSettings settings) {
+  return kj::heap<WebSocketImpl>(
+      kj::mv(stream), settings.maskEntropySource, kj::mv(settings.compressionConfig),
+      settings.errorHandler, kj::heapArray<byte>(4096), nullptr, kj::none,
+      settings.maxFallbackPumpMessageSize);
+}
+
+namespace _ {
+
+kj::Own<WebSocket> newWebSocketWithIncomingPumpComplete(
+    kj::Own<kj::AsyncIoStream> stream,
+    WebSocketSettings settings,
+    kj::Function<kj::Promise<void>()> getIncomingPumpComplete) {
+  return kj::heap<WebSocketImpl>(
+      kj::mv(stream), settings.maskEntropySource, kj::mv(settings.compressionConfig),
+      settings.errorHandler, kj::heapArray<byte>(4096), nullptr, kj::none,
+      settings.maxFallbackPumpMessageSize, kj::mv(getIncomingPumpComplete));
+}
+
+}  // namespace _
+
 kj::Promise<void> WebSocket::pumpTo(WebSocket& other) {
   KJ_IF_SOME(p, other.tryPumpFrom(*this)) {
     // Yay, optimized pump!
     return kj::mv(p);
   } else {
     // Fall back to default implementation.
-    return kj::evalNow([&]() {
-      auto cancelPromise = other.whenAborted().then([this]() -> kj::Promise<void> {
-        this->abort();
-        return KJ_EXCEPTION(DISCONNECTED,
-            "destination of WebSocket pump disconnected prematurely");
-      });
-      return pumpWebSocketLoop(*this, other).exclusiveJoin(kj::mv(cancelPromise));
-    });
+    return pumpWebSocketWithMaxSize(*this, other, WebSocket::SUGGESTED_MAX_MESSAGE_SIZE, kj::none);
   }
 }
 
@@ -8058,6 +8181,9 @@ public:
     writeShutDown = true;
     writeDisconnectCanceler.cancel("server shut down write side of upgraded stream");
     inner.shutdownWrite();
+  }
+  void abortWrite(kj::Exception&& exception) override {
+    inner.abortWrite(kj::mv(exception));
   }
   void abortRead() override {
     inner.abortRead();
