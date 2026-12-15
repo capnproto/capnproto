@@ -1919,9 +1919,11 @@ struct TwoPartyHop {
 
   explicit TwoPartyHop(
       HttpOverCapnpFactory::OptimizationLevel clientLevel = TEST_PEER_OPTIMIZATION_LEVEL,
-      HttpOverCapnpFactory::OptimizationLevel serverLevel = TEST_PEER_OPTIMIZATION_LEVEL)
-      : clientFactory(clientStreamFactory, tableBuilder, clientLevel),
-        serverFactory(serverStreamFactory, tableBuilder, serverLevel),
+      HttpOverCapnpFactory::OptimizationLevel serverLevel = TEST_PEER_OPTIMIZATION_LEVEL,
+      HttpOverCapnpFactory::Settings clientSettings = {},
+      HttpOverCapnpFactory::Settings serverSettings = {})
+      : clientFactory(clientStreamFactory, tableBuilder, clientLevel, kj::mv(clientSettings)),
+        serverFactory(serverStreamFactory, tableBuilder, serverLevel, kj::mv(serverSettings)),
         table(tableBuilder.build()) {}
 
   kj::HttpService& wrapDirect(kj::Own<kj::HttpService> backend) {
@@ -3160,6 +3162,152 @@ KJ_TEST("RawWebSocketDownStream tracks writes, canceled writes, overload 1013, a
     KJ_EXPECT(selfRef == kj::none);
     KJ_EXPECT(endResult == _::DownEndKind::ABORTED);
   }
+}
+
+class RawWebSocketSupportInspector final: public capnp::HttpService::Server {
+public:
+  RawWebSocketSupportInspector(
+      kj::Maybe<capnp::RawWebSocketSupport>& observed,
+      bool attemptRawWebSocket = false,
+      kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> startRawErrorFulfiller = kj::none)
+      : observed(observed), attemptRawWebSocket(attemptRawWebSocket),
+        startRawErrorFulfiller(kj::mv(startRawErrorFulfiller)) {}
+
+  kj::Promise<void> request(RequestContext context) override {
+    auto params = context.getParams();
+    observed = params.getRequest().getRawWebSocketSupport();
+
+    if (attemptRawWebSocket) {
+      auto rawReq = params.getContext().startRawWebSocketRequest();
+      auto dummyPipe = kj::newOneWayPipe();
+      ByteStreamFactory sf;
+      rawReq.setUp(sf.kjToCapnp(kj::mv(dummyPipe.out)));
+      return rawReq.send().then([](auto&&) {
+        KJ_FAIL_EXPECT("startRawWebSocket should have failed when disabled");
+      }, [this](kj::Exception&& e) {
+        KJ_IF_SOME(f, startRawErrorFulfiller) {
+          f->reject(kj::mv(e));
+        }
+      });
+    }
+
+    auto respReq = params.getContext().startResponseRequest();
+    auto resp = respReq.initResponse();
+    resp.setStatusCode(200);
+    resp.setStatusText("OK");
+    resp.getBodySize().setFixed(0);
+    return respReq.send().ignoreResult();
+  }
+
+private:
+  kj::Maybe<capnp::RawWebSocketSupport>& observed;
+  bool attemptRawWebSocket;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> startRawErrorFulfiller;
+};
+
+KJ_TEST("HTTP-over-Cap'n-Proto Settings::enableRawWebSocket requires opt-in and entropySource") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  TestEntropySource entropy;
+
+  // Enabling raw WebSockets without entropySource fails fast at factory construction.
+  {
+    ByteStreamFactory streamFactory;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    HttpOverCapnpFactory::HeaderIdBundle ids(tableBuilder);
+    KJ_EXPECT_THROW_MESSAGE("entropySource", HttpOverCapnpFactory(
+        streamFactory, kj::mv(ids), HttpOverCapnpFactory::LEVEL_3,
+        {.enableRawWebSocket = true}));
+  }
+
+  // Supplying entropySource while enableRawWebSocket is false keeps advertisement off and rejects
+  // direct startRawWebSocket() calls.
+  {
+    TwoPartyHop hop(HttpOverCapnpFactory::LEVEL_3, HttpOverCapnpFactory::LEVEL_3,
+                    {.enableRawWebSocket = false, .entropySource = entropy});
+    kj::Maybe<capnp::RawWebSocketSupport> observed;
+    auto errPaf = kj::newPromiseAndFulfiller<void>();
+    auto& ingress = hop.wrapCapnpOverRpc(
+        kj::heap<RawWebSocketSupportInspector>(observed, true, kj::mv(errPaf.fulfiller)));
+    auto client = kj::newHttpClient(ingress);
+
+    auto req = client->request(kj::HttpMethod::GET, "/test", kj::HttpHeaders(*hop.table));
+    KJ_EXPECT_THROW(FAILED, req.response.wait(waitScope));
+    KJ_EXPECT(observed == capnp::RawWebSocketSupport::NONE);
+    KJ_EXPECT_THROW_MESSAGE("enableRawWebSocket", errPaf.promise.wait(waitScope));
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client startRawWebSocket exchanges frames with an explicit raw peer") {
+  // Directly exercises ClientRequestContext::startRawWebSocket() and RawWebSocketSession against
+  // an explicit raw capnp::HttpService::Server before advertisement and server selection are
+  // activated.
+  class ExplicitRawEchoServer final: public capnp::HttpService::Server {
+  public:
+    explicit ExplicitRawEchoServer(ByteStreamFactory& streamFactory)
+        : streamFactory(streamFactory) {}
+
+    kj::Promise<void> request(RequestContext context) override {
+      auto params = context.getParams();
+      KJ_EXPECT(params.getRequest().getRawWebSocketSupport() ==
+                capnp::RawWebSocketSupport::NONE);
+
+      auto upPipe = kj::newOneWayPipe();
+      auto rawReq = params.getContext().startRawWebSocketRequest();
+      rawReq.setUp(streamFactory.kjToCapnp(kj::mv(upPipe.out)));
+      auto downCap = rawReq.send().getDown();
+
+      auto downStream = streamFactory.capnpToKjExplicitEnd(kj::mv(downCap));
+      auto endTask = kj::rc<_::SharedEndTask>();
+      auto ioStream = kj::heap<_::ByteStreamIoStream>(
+          kj::mv(upPipe.in), kj::mv(downStream), kj::NEVER_DONE, endTask.addRef());
+      auto serverWs = kj::newWebSocket(kj::mv(ioStream), kj::none);
+
+      auto msg = co_await serverWs->receive();
+      KJ_ASSERT(msg.is<kj::String>());
+      KJ_EXPECT(msg.get<kj::String>() == "hello raw");
+      co_await serverWs->send("echo raw"_kj);
+
+      auto closeMsg = co_await serverWs->receive();
+      KJ_ASSERT(closeMsg.is<kj::WebSocket::Close>());
+      KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().code == 1000);
+      co_await serverWs->close(1000, "bye"_kj);
+      serverWs->disconnect();
+      serverWs = nullptr;
+      co_await endTask->finish();
+    }
+
+  private:
+    ByteStreamFactory& streamFactory;
+  };
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  TestEntropySource entropy;
+
+  TwoPartyHop hop(HttpOverCapnpFactory::LEVEL_3, HttpOverCapnpFactory::LEVEL_3,
+                  {.enableRawWebSocket = true, .entropySource = entropy});
+  auto& ingress = hop.wrapCapnpOverRpc(
+      kj::heap<ExplicitRawEchoServer>(hop.serverStreamFactory));
+  HttpServerFront front(*hop.table, ingress, entropy);
+
+  auto resp = front.openWebSocket("/raw", kj::HttpHeaders(*hop.table), waitScope);
+  KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+  auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+
+  clientWs->send("hello raw"_kj).wait(waitScope);
+  auto reply = clientWs->receive().wait(waitScope);
+  KJ_ASSERT(reply.is<kj::String>());
+  KJ_EXPECT(reply.get<kj::String>() == "echo raw");
+
+  clientWs->close(1000, "done"_kj).wait(waitScope);
+  auto closeMsg = clientWs->receive().wait(waitScope);
+  KJ_ASSERT(closeMsg.is<kj::WebSocket::Close>());
+  KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().code == 1000);
+  KJ_EXPECT(closeMsg.get<kj::WebSocket::Close>().reason == "bye");
+
+  clientWs = nullptr;
+  front.closeAndWait(waitScope);
 }
 
 }  // namespace

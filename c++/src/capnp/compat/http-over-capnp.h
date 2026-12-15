@@ -91,11 +91,63 @@ public:
     // behind it uses this level.
   };
 
+  struct Settings {
+    bool enableRawWebSocket = false;
+    // Enables raw RFC 6455 ByteStream-backed WebSockets (`ClientRequestContext.startRawWebSocket`)
+    // independently of `OptimizationLevel` (so HTTP response-form optimizations and raw WebSocket
+    // transport can be enabled or rolled back separately).
+    //
+    // When `false` (the default), clients neither advertise `HttpRequest.rawWebSocketSupport` nor
+    // accept `startRawWebSocket()` calls (even if `entropySource` is provided), and servers use
+    // legacy `startWebSocket()`. When `true`, `entropySource` MUST also be provided (checked at
+    // `HttpOverCapnpFactory` construction): clients advertise raw support and accept
+    // `startRawWebSocket()`, and servers select `startRawWebSocket()` whenever the client's
+    // advertised `HttpRequest.rawWebSocketSupport` covers the negotiated compression mode (falling
+    // back to `startWebSocket()` otherwise).
+    //
+    // Behavioral notes vs. legacy `startWebSocket()` message RPC (matching local `kj::HttpServer`
+    // `WebSocketImpl` semantics):
+    // - Control frames (Ping/Pong) are answered while `receive()` is pending. Because
+    //   `WebSocketImpl::tryPumpFrom()` assumes a bidirectional pass-through, a service that reads
+    //   one direction locally while forwarding the other should forward messages in an explicit
+    //   `receive()`/`send()` loop rather than one-way `other->pumpTo(*serverWs)` (which suppresses
+    //   automatic Pong writes on `serverWs`).
+    // - Terminating services finish cleanly once `request()` returns after a Close frame without
+    //   waiting for client EOF (including when another owner is pumping into a
+    //   `kj::newHttpClient(HttpService&)` socket); half-close without a Close frame and
+    //   pass-through proxies using `WebSocket::pumpTo()` match local
+    //   `WebSocketImpl::optimizedPumpTo()` and wait for client EOF or abort.
+    // - Overload Close(1013) is best-effort: a handler that releases its `WebSocket` before
+    //   rejecting `request()` with `OVERLOADED` may cause the client to observe `DISCONNECTED`
+    //   instead of Close(1013) (same as legacy `startWebSocket()`); send Close(1013) before
+    //   releasing the socket if delivery must be attempted.
+
+    kj::Maybe<kj::EntropySource&> entropySource = kj::none;
+    // Cryptographic entropy source for masking client->server WebSocket frames when
+    // `startRawWebSocket()` cannot pump the incoming socket directly (for example, non-WebSocketImpl
+    // callers or mismatched compression). Because those masked frames may be forwarded verbatim to
+    // an external origin server, this must be cryptographically secure whenever untrusted data may
+    // reach external servers. Required when `enableRawWebSocket` is `true`.
+
+    kj::Maybe<kj::WebSocketErrorHandler&> webSocketErrorHandler = kj::none;
+    // Passed to `kj::newWebSocket()` when constructing raw WebSocket endpoints.
+
+    size_t maxFallbackWebSocketMessageSize = kj::WebSocket::SUGGESTED_MAX_MESSAGE_SIZE;
+    // Maximum message size buffered in memory when `startRawWebSocket()` cannot raw-pump a
+    // direction (for example, mismatched `permessage-deflate` settings or a non-WebSocketImpl
+    // caller such as a message-RPC hop) and falls back to message-level forwarding. Defaults to
+    // `kj::WebSocket::SUGGESTED_MAX_MESSAGE_SIZE` (32 MiB) so an untrusted peer cannot force
+    // unbounded buffering or decompression. Has no effect when raw ByteStream pumping is active
+    // (which streams arbitrary message sizes without buffering).
+  };
+
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
   // The largest response body that LEVEL_3 sends inline.
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);
+  HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
+                       OptimizationLevel peerOptimizationLevel, Settings settings);
   // Note: `peerOptimizationLevel` use to be optional, but defaulted to LEVEL_1. However, any
   // client still setting this to LEVEL_1 will be unable to talk to any server who is running new
   // code where LEVEL_1 was removed. So if you hit a compile error because your code is not setting
@@ -127,6 +179,7 @@ private:
   ByteStreamFactory& streamFactory;
   const kj::HttpHeaderTable& headerTable;
   OptimizationLevel peerOptimizationLevel;
+  Settings settings;
   kj::Array<capnp::CommonHeaderName> nameKjToCapnp;
   kj::Array<kj::HttpHeaderId> nameCapnpToKj;
   kj::Array<kj::StringPtr> valueCapnpToKj;
