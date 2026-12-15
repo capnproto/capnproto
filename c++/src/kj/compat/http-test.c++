@@ -9936,5 +9936,112 @@ KJ_TEST("combineFallbackWebSocketMessageSize distinguishes explicit limits from 
   }
 }
 
+KJ_TEST("kj::_::newWebSocketWithIncomingPumpComplete completes WebSocketPipe pump cleanly without EOF") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  FakeEntropySource entropy;
+
+  // Part 1: Signaling completion resolves both outer (caller -> pipe) and inner (pipe -> dest)
+  // pumps cleanly without client EOF, while delivering prior frames.
+  {
+    auto clientPipe = kj::newTwoWayPipe();
+    auto destPipe = kj::newTwoWayPipe();
+    auto wsPipe = kj::newWebSocketPipe();
+
+    auto clientWs = kj::newWebSocket(kj::mv(clientPipe.ends[0]), entropy);
+    auto outerServerWs = kj::newWebSocket(kj::mv(clientPipe.ends[1]), kj::none);
+
+    bool attached = false;
+    auto completePaf = kj::newPromiseAndFulfiller<void>();
+    auto destClientWs = kj::_::newWebSocketWithIncomingPumpComplete(
+        kj::mv(destPipe.ends[0]),
+        WebSocketSettings { .maskEntropySource = entropy },
+        [&attached, p = kj::mv(completePaf.promise)]() mutable {
+      attached = true;
+      return kj::mv(p);
+    });
+    auto destServerWs = kj::newWebSocket(kj::mv(destPipe.ends[1]), kj::none);
+
+    auto innerUp = wsPipe.ends[1]->pumpTo(*destClientWs).eagerlyEvaluate(nullptr);
+    auto outerUp = outerServerWs->pumpTo(*wsPipe.ends[0]).eagerlyEvaluate(nullptr);
+    KJ_EXPECT(attached);
+
+    auto sendTask = clientWs->send("hello"_kj).eagerlyEvaluate(nullptr);
+    auto msg = destServerWs->receive().wait(waitScope);
+    sendTask.wait(waitScope);
+    KJ_ASSERT(msg.is<kj::String>());
+    KJ_EXPECT(msg.get<kj::String>() == "hello");
+
+    // Client holds its write half open; fulfilling completion resolves both pumps cleanly.
+    completePaf.fulfiller->fulfill();
+    innerUp.wait(waitScope);
+    outerUp.wait(waitScope);
+    KJ_EXPECT_THROW(DISCONNECTED, destServerWs->receive().wait(waitScope));
+  }
+
+  // Part 2: Pending buffered recvData write completes before completion can settle the pump.
+  {
+    auto clientPipe = kj::newTwoWayPipe();
+    auto destPipe = kj::newTwoWayPipe();
+
+    auto outerServerWs = kj::newWebSocket(kj::mv(clientPipe.ends[1]), kj::none);
+
+    // Coalesce two masked client text frames ("ok" and "hi", mask = 0) into a single write so
+    // outerServerWs->receive() reads both into its recvBuffer and leaves "hi" in recvData.
+    static constexpr byte twoFrames[] = {
+      0x81, 0x82, 0x00, 0x00, 0x00, 0x00, 'o', 'k',
+      0x81, 0x82, 0x00, 0x00, 0x00, 0x00, 'h', 'i',
+    };
+    auto writeBoth = clientPipe.ends[0]->write(kj::arrayPtr(twoFrames, sizeof(twoFrames)))
+        .eagerlyEvaluate(nullptr);
+    auto m1 = outerServerWs->receive().wait(waitScope);
+    writeBoth.wait(waitScope);
+    KJ_ASSERT(m1.is<kj::String>());
+    KJ_EXPECT(m1.get<kj::String>() == "ok");
+
+    auto completePaf = kj::newPromiseAndFulfiller<void>();
+    auto destClientWs = kj::_::newWebSocketWithIncomingPumpComplete(
+        kj::mv(destPipe.ends[0]),
+        WebSocketSettings { .maskEntropySource = entropy },
+        [p = kj::mv(completePaf.promise)]() mutable { return kj::mv(p); });
+    auto destServerWs = kj::newWebSocket(kj::mv(destPipe.ends[1]), kj::none);
+
+    auto up = outerServerWs->pumpTo(*destClientWs).eagerlyEvaluate(nullptr);
+    // Signal completion BEFORE destServerWs reads the buffered second frame.
+    completePaf.fulfiller->fulfill();
+    waitScope.poll();
+
+    // The buffered frame must still be delivered to destServerWs before `up` completes.
+    auto m2 = destServerWs->receive().wait(waitScope);
+    KJ_ASSERT(m2.is<kj::String>());
+    KJ_EXPECT(m2.get<kj::String>() == "hi");
+    up.wait(waitScope);
+  }
+
+  // Part 3: A real abort on the destination propagates DISCONNECTED rather than fulfilling.
+  {
+    auto clientPipe = kj::newTwoWayPipe();
+    auto destPipe = kj::newTwoWayPipe();
+    auto wsPipe = kj::newWebSocketPipe();
+
+    auto clientWs = kj::newWebSocket(kj::mv(clientPipe.ends[0]), entropy);
+    auto outerServerWs = kj::newWebSocket(kj::mv(clientPipe.ends[1]), kj::none);
+
+    auto completePaf = kj::newPromiseAndFulfiller<void>();
+    auto destClientWs = kj::_::newWebSocketWithIncomingPumpComplete(
+        kj::mv(destPipe.ends[0]),
+        WebSocketSettings { .maskEntropySource = entropy },
+        [p = kj::mv(completePaf.promise)]() mutable { return kj::mv(p); });
+    auto destServerWs = kj::newWebSocket(kj::mv(destPipe.ends[1]), kj::none);
+
+    auto innerUp = wsPipe.ends[1]->pumpTo(*destClientWs).eagerlyEvaluate(nullptr);
+    auto outerUp = outerServerWs->pumpTo(*wsPipe.ends[0]).eagerlyEvaluate(nullptr);
+
+    destServerWs->abort();
+    KJ_EXPECT_THROW(DISCONNECTED, outerUp.wait(waitScope));
+    KJ_EXPECT_THROW(DISCONNECTED, innerUp.wait(waitScope));
+  }
+}
+
 }  // namespace
 }  // namespace kj

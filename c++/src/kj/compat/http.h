@@ -1723,6 +1723,16 @@ inline kj::Maybe<size_t> combineFallbackWebSocketMessageSize(
   }
 }
 
+kj::Own<WebSocket> newWebSocketWithIncomingPumpComplete(
+    kj::Own<kj::AsyncIoStream> stream,
+    WebSocketSettings settings,
+    kj::Function<kj::Promise<void>()> getIncomingPumpComplete);
+// Internal variant of `newWebSocket()` for `http-over-capnp`. Invokes `getIncomingPumpComplete`
+// once when `tryPumpFrom()` starts pumping into this WebSocket; when the returned promise
+// resolves, an idle incoming pump completes cleanly (calling `disconnect()` on this WebSocket)
+// without waiting for source EOF, after draining any pending buffered data or control writes.
+// Ignored if the pump fails or is aborted first.
+
 }; // namespace _ (private)
 
 }  // namespace kj
