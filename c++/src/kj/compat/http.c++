@@ -2696,8 +2696,6 @@ public:
     return inner.whenWriteDisconnected();
   }
 
-  bool isWriteInProgress() { return writeInProgress; }
-
 private:
   AsyncOutputStream& inner;
   kj::Promise<void> writeQueue = kj::READY_NOW;
@@ -6951,16 +6949,8 @@ private:
   };
 
   struct HostnameLess {
-    using is_transparent = void;
-
     bool operator()(const kj::String& left, const kj::String& right) const {
       return left.asPtr() < right.asPtr();
-    }
-    bool operator()(const kj::String& left, kj::StringPtr right) const {
-      return left.asPtr() < right;
-    }
-    bool operator()(kj::StringPtr left, const kj::String& right) const {
-      return left < right.asPtr();
     }
   };
 
@@ -7204,13 +7194,6 @@ private:
     }
     ConnectionCounter(ConnectionCounter&& other) noexcept : parent(other.parent) {
       other.parent = nullptr;
-    }
-    ConnectionCounter& operator=(ConnectionCounter&& other) {
-      if (this != &other) {
-        this->parent = other.parent;
-        other.parent = nullptr;
-      }
-      return *this;
     }
 
     ConcurrencyLimitingHttpClientImpl* parent;

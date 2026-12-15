@@ -271,8 +271,6 @@ KJ_TEST("hash tables when hash is always same") {
 class IntHasher {
   // Dumb integer hasher that just returns the integer itself.
 public:
-  uint keyForRow(uint i) const { return i; }
-
   bool matches(uint a, uint b) const {
     return a == b;
   }

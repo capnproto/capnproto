@@ -102,7 +102,8 @@ struct Immovable {
 struct CopyOrMove {
   // Type that detects the difference between copy and move.
   CopyOrMove(int i): i(i) {}
-  CopyOrMove(CopyOrMove&& other): i(other.i) { other.i = -1; }
+  // No test moves one directly, but without this constructor a move would silently become a copy.
+  [[maybe_unused]] CopyOrMove(CopyOrMove&& other): i(other.i) { other.i = -1; }
   CopyOrMove(const CopyOrMove&) = default;
 
   int i;
@@ -151,11 +152,6 @@ struct MoveOnlyNiche {
 
   explicit MoveOnlyNiche(int v): value(v) {}
   MoveOnlyNiche(MoveOnlyNiche&& other): value(other.value) { other.value = 0; }
-  MoveOnlyNiche& operator=(MoveOnlyNiche&& other) {
-    value = other.value;
-    other.value = 0;
-    return *this;
-  }
   KJ_DISALLOW_COPY(MoveOnlyNiche);
 
   friend struct ::kj::MaybeTraits<MoveOnlyNiche>;
@@ -245,12 +241,6 @@ struct NoneDestructorCounter {
     other.value = -1;  // moved-from state, NOT none (which is 0)
   }
 
-  NoneDestructorCounter& operator=(NoneDestructorCounter&& other) {
-    value = other.value;
-    other.value = -1;  // moved-from state, NOT none
-    return *this;
-  }
-
   ~NoneDestructorCounter() {
     if (value == 0) {
       ++noneDestroyCount;  // This should never happen!
@@ -289,12 +279,6 @@ struct MoveCountNiche {
       ++moveFromValueCount;
     }
     other.value = 0;  // moved-from state IS the none state
-  }
-
-  MoveCountNiche& operator=(MoveCountNiche&& other) {
-    value = other.value;
-    other.value = 0;
-    return *this;
   }
 
   KJ_DISALLOW_COPY(MoveCountNiche);

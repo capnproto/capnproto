@@ -259,7 +259,6 @@ public:
   }
 
   kj::StringTree strNoTypename() const & { return name.flatten(); }
-  kj::StringTree strNoTypename() && { return kj::mv(name); }
   // Stringify but never prefix with `typename`. Use in contexts where `typename` is implicit.
 
 private:
@@ -630,8 +629,6 @@ private:
   class TemplateContext {
   public:
     TemplateContext(): parent(kj::none) {}
-    explicit TemplateContext(schema::Node::Reader node)
-        : parent(kj::none), node(node) {}
     TemplateContext(const TemplateContext& parent, kj::StringPtr name, schema::Node::Reader node)
         : parent(parent), name(name), node(node) {}
 

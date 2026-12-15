@@ -68,7 +68,6 @@ public:
     return time;
   }
 
-  void reset() { time = kj::systemCoarseMonotonicClock().now(); }
   void increment(kj::Duration d) { time += d; }
 private:
   kj::TimePoint time = kj::systemCoarseMonotonicClock().now();

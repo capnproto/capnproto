@@ -150,6 +150,8 @@ static_assert(CanAssignThroughRc<Rc<ArrayPtr<int>>, ArrayPtr<int>>);
 static_assert(isSameType<decltype(*instance<Rc<StringPtr>&>()), const StringPtr&>());
 static_assert(isSameType<decltype(instance<Rc<StringPtr>&>().get()), const StringPtr*>());
 
+namespace {
+
 KJ_TEST("Rc and Arc transfer ownership through noexcept pointer conversions") {
   auto source = kj::rc<int>(123).project([](auto& value) {
     return PointerConversionSource{&value};
@@ -630,13 +632,13 @@ TEST(Refcount, Basic) {
 #endif
 }
 
+#ifdef KJ_DEBUG
 struct InlineRefcounted {
   // Holds a Refcounted object inline as a member, an allocation the destructor should reject.
   InlineRefcounted(bool* ptr): inner(ptr) {}
   SetTrueInDestructor inner;
 };
 
-#ifdef KJ_DEBUG
 KJ_TEST("Refcounted rejects stack/inline allocation") {
   // A Refcounted object is born with refcount == 1 and only reaches its destructor with refcount 0
   // after being adopted by (and disposed through) an Own<T>/Rc<T>. Allocating it any other way
@@ -1757,7 +1759,6 @@ KJ_TEST("RefcountedWrapper") {
     KJ_EXPECT(*ref2 == 123);
   }
 }
-
 
 struct AtomicSetTrueInDestructor: public AtomicRefcounted {
 
@@ -2978,6 +2979,8 @@ KJ_TEST("WeakRc manipulated during destructor stays valid") {
   }
   KJ_EXPECT(destroyed);
 }
+
+}  // namespace
 
 }  // namespace _
 }  // namespace kj

@@ -6860,7 +6860,8 @@ private:
 
 class ConnectionCountingNetwork final: public kj::Network {
 public:
-  ConnectionCountingNetwork(kj::Network& inner, uint& count, uint& addrCount)
+  // Only the tests that use OS pipes (KJ_HTTP_TEST_USE_OS_PIPE) construct one.
+  [[maybe_unused]] ConnectionCountingNetwork(kj::Network& inner, uint& count, uint& addrCount)
       : inner(inner), count(count), addrCount(addrCount) {}
 
   Promise<Own<NetworkAddress>> parseAddress(StringPtr addr, uint portHint = 0) override {

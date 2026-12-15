@@ -156,8 +156,6 @@ struct ChangeInfo {
   ChangeInfo(): kind(NO_CHANGE) {}
   ChangeInfo(ChangeKind kind, kj::StringPtr description)
       : kind(kind), description(kj::str(description)) {}
-  ChangeInfo(ChangeKind kind, kj::String&& description)
-      : kind(kind), description(kj::mv(description)) {}
 };
 
 extern kj::ArrayPtr<kj::ConstFunction<ChangeInfo(Declaration::Builder, uint&, bool)>> STRUCT_MODS;
