@@ -56,7 +56,8 @@ public:
   enum OptimizationLevel {
     // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
     // responses. A LEVEL_3 server may send an inline response or return one, if the request
-    // advertises support for it.
+    // advertises support for it. Raw ByteStream-backed WebSockets are configured independently via
+    // `Settings::enableRawWebSocket`.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.

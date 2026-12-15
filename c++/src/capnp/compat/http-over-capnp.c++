@@ -33,6 +33,37 @@ using kj::byte;
 
 namespace {
 
+// Computes the server-side CompressionParameters matching kj::HttpServer's MANUAL_COMPRESSION
+// negotiation of request and response `Sec-WebSocket-Extensions` headers.
+kj::Maybe<kj::CompressionParameters> negotiateManualCompression(
+    const kj::HttpHeaders& requestHeaders, const kj::HttpHeaders& responseHeaders) {
+#if KJ_HAS_ZLIB
+  KJ_IF_SOME(value, responseHeaders.get(kj::HttpHeaderId::SEC_WEBSOCKET_EXTENSIONS)) {
+    KJ_IF_SOME(manualConfig, kj::_::tryParseExtensionOffers(value)) {
+      KJ_IF_SOME(requestOffers, requestHeaders.get(kj::HttpHeaderId::SEC_WEBSOCKET_EXTENSIONS)) {
+        return kj::_::tryParseAllExtensionOffers(requestOffers, manualConfig);
+      }
+    }
+  }
+#endif  // KJ_HAS_ZLIB
+  return kj::none;
+}
+
+// Encodes server-side `kj::CompressionParameters` onto the wire (server's perspective).
+// Paired with `decodeClientCompression()` below, which swaps inbound/outbound for the client side.
+void encodeServerCompression(
+    const kj::CompressionParameters& c,
+    capnp::WebSocketCompressionParameters::Builder comp) {
+  comp.setServerNoContextTakeover(c.outboundNoContextTakeover);
+  comp.setClientNoContextTakeover(c.inboundNoContextTakeover);
+  KJ_IF_SOME(bits, c.outboundMaxWindowBits) {
+    comp.setServerMaxWindowBits(static_cast<uint8_t>(bits));
+  }
+  KJ_IF_SOME(bits, c.inboundMaxWindowBits) {
+    comp.setClientMaxWindowBits(static_cast<uint8_t>(bits));
+  }
+}
+
 kj::Maybe<kj::CompressionParameters> decodeClientCompression(
     capnp::HttpService::ClientRequestContext::StartRawWebSocketParams::Reader params) {
   if (!params.hasCompression()) {
@@ -1024,6 +1055,13 @@ public:
     metadata.setUrl(url);
     // Reading a response does not depend on the level, so this is the same at every level.
     metadata.setMaxResponseForm(capnp::HttpRequest::RESPONSE_FORM_RETURNED);
+    if (factory.settings.enableRawWebSocket) {
+#if KJ_HAS_ZLIB
+      metadata.setRawWebSocketSupport(capnp::RawWebSocketSupport::PERMESSAGE_DEFLATE);
+#else
+      metadata.setRawWebSocketSupport(capnp::RawWebSocketSupport::UNCOMPRESSED);
+#endif
+    }
     metadata.adoptHeaders(factory.headersToCapnp(
         headers, Orphanage::getForMessageContaining(metadata)));
 
@@ -1604,6 +1642,7 @@ public:
         url(request.getUrl()),
         headers(factory.capnpToKj(request.getHeaders())),
         maxResponseForm(request.getMaxResponseForm()),
+        clientRawWebSocketSupport(request.getRawWebSocketSupport()),
         clientContext(kj::mv(clientContext)) {
     KJ_DASSERT(method != kj::HttpMethod::CONNECT);
   }
@@ -1653,14 +1692,51 @@ public:
     }
   }
 
-  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& responseHeaders) override {
     KJ_REQUIRE(!responseSent, "already called send() or acceptWebSocket()");
     responseSent = true;
+
+    if (factory.settings.enableRawWebSocket &&
+        clientRawWebSocketSupport != capnp::RawWebSocketSupport::NONE) {
+      auto compression = negotiateManualCompression(headers, responseHeaders);
+      if (compression == kj::none ||
+          clientRawWebSocketSupport == capnp::RawWebSocketSupport::PERMESSAGE_DEFLATE) {
+        auto req = clientContext.startRawWebSocketRequest();
+        req.adoptHeaders(factory.headersToCapnp(
+            responseHeaders, Orphanage::getForMessageContaining(
+                capnp::HttpService::ClientRequestContext::StartRawWebSocketParams::Builder(req))));
+        KJ_IF_SOME(c, compression) {
+          encodeServerCompression(c, req.initCompression());
+        }
+
+        auto upPipe = kj::newOneWayPipe();
+        req.setUp(factory.streamFactory.kjToCapnp(kj::mv(upPipe.out)));
+
+        auto pipeline = req.send();
+        auto downClient = pipeline.getDown();
+        auto downStream = factory.streamFactory.capnpToKjExplicitEnd(downClient);
+        dontWaitForRpc(kj::mv(pipeline));
+
+        auto peerAbortPromise = downClient.whenResolved().then(
+            []() -> kj::Promise<void> { return kj::NEVER_DONE; },
+            [](kj::Exception&&) -> kj::Promise<void> { return kj::READY_NOW; })
+            .attach(kj::mv(downClient));
+        auto endHolder = kj::rc<_::SharedEndTask>();
+        rawEndTask = endHolder.addRef();
+        auto ioStream = kj::heap<_::ByteStreamIoStream>(
+            kj::mv(upPipe.in), kj::mv(downStream), kj::mv(peerAbortPromise), kj::mv(endHolder));
+        return kj::newWebSocket(kj::mv(ioStream), kj::WebSocketSettings {
+          .compressionConfig = kj::mv(compression),
+          .errorHandler = factory.settings.webSocketErrorHandler,
+          .maxFallbackPumpMessageSize = factory.settings.maxFallbackWebSocketMessageSize,
+        });
+      }
+    }
 
     auto req = clientContext.startWebSocketRequest();
 
     req.adoptHeaders(factory.headersToCapnp(
-        headers, Orphanage::getForMessageContaining(
+        responseHeaders, Orphanage::getForMessageContaining(
             capnp::HttpService::ClientRequestContext::StartWebSocketParams::Builder(req))));
 
     return connectWebSocket([&](capnp::WebSocket::Client upSocket) {
@@ -1672,14 +1748,23 @@ public:
     });
   }
 
+  kj::Promise<void> finishRawWebSocketEnd() {
+    KJ_IF_SOME(e, rawEndTask) {
+      return e->finish();
+    }
+    return kj::READY_NOW;
+  }
+
   HttpOverCapnpFactory& factory;
   kj::HttpMethod method;
   kj::StringPtr url;
   kj::HttpHeaders headers;
   uint8_t maxResponseForm;  // the request's `HttpRequest.maxResponseForm`
+  capnp::RawWebSocketSupport clientRawWebSocketSupport;
   capnp::HttpService::ClientRequestContext::Client clientContext;
   bool responseSent = false;
   kj::Maybe<kj::Own<ReturnedResponse>> returned;  // set if the response may be returned
+  kj::Maybe<kj::Rc<_::SharedEndTask>> rawEndTask;
 };
 
 class HttpOverCapnpFactory::HttpOverCapnpConnectResponseImpl final :
@@ -1786,7 +1871,25 @@ public:
     // If the handler fails or is canceled while a response is waiting, send the response the
     // ordinary way, as it would have been sent already at a lower level.
     KJ_DEFER(ReturnedResponse::close(impl.returned));
-    co_await inner->request(impl.method, impl.url, impl.headers, *requestBody, impl);
+    kj::Maybe<kj::Exception> requestError;
+    KJ_TRY {
+      co_await inner->request(impl.method, impl.url, impl.headers, *requestBody, impl);
+    } KJ_CATCH(e) {
+      requestError = kj::mv(e);
+    }
+    bool shouldFinishEnd = true;
+    KJ_IF_SOME(e, requestError) {
+      shouldFinishEnd = e.getType() == kj::Exception::Type::DISCONNECTED;
+    }
+    if (shouldFinishEnd) {
+      // Wait for any clean server-side `down.end()` RPC to finish before returning (including on
+      // DISCONNECTED when the reverse pump ended because an origin closed TCP right after sending
+      // Close) so the client sees `CLOSED_WITH_FRAME` before handling the request result.
+      co_await impl.finishRawWebSocketEnd();
+    }
+    KJ_IF_SOME(e, requestError) {
+      kj::throwException(kj::mv(e));
+    }
     KJ_IF_SOME(r, impl.returned) {
       r->finish(context);
     }
