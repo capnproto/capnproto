@@ -564,6 +564,130 @@ KJ_TEST("error return over RPC releases membrane pipeline before Finish") {
   KJ_EXPECT_THROW_MESSAGE("pipeline boom", pipelinedCall.wait(waitScope));
 }
 
+KJ_TEST("membrane cap tables report inner size") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  uint observedParamsCapCount = 999;
+  uint observedResultsCapCountInitial = 999;
+  uint observedResultsCapCountAfterOne = 999;
+  uint observedResultsCapCountAfterTwo = 999;
+
+  class InspectingServer final: public Capability::Server {
+  public:
+    InspectingServer(uint& paramsCount, uint& resInitial, uint& resOne, uint& resTwo)
+        : paramsCount(paramsCount), resInitial(resInitial), resOne(resOne), resTwo(resTwo) {}
+
+    DispatchCallResult dispatchCall(
+        uint64_t interfaceId, uint16_t methodId,
+        CallContext<AnyPointer, AnyPointer> context) override {
+      auto& hook = CallContextHook::from(context);
+
+      // Params are imbued with MembraneCapTableReader.
+      auto paramsPtr = PointerHelpers<AnyPointer>::getInternalReader(hook.getParams());
+      KJ_ASSERT(paramsPtr.getCapTable() != nullptr);
+      paramsCount = paramsPtr.getCapTable()->size();
+
+      // Results are imbued with MembraneCapTableBuilder.
+      auto resultsBuilder = hook.getResults(kj::none);
+      auto resultsPtr = PointerHelpers<AnyPointer>::getInternalBuilder(
+          AnyPointer::Builder(resultsBuilder));
+      KJ_ASSERT(resultsPtr.getCapTable() != nullptr);
+      resInitial = resultsPtr.getCapTable()->size();
+
+      auto list = resultsBuilder.initAs<List<Thing>>(2);
+      list.set(0, kj::heap<ThingImpl>("one"));
+      resOne = resultsPtr.getCapTable()->size();
+      list.set(1, kj::heap<ThingImpl>("two"));
+      resTwo = resultsPtr.getCapTable()->size();
+
+      return { kj::READY_NOW, false, false };
+    }
+
+  private:
+    uint& paramsCount;
+    uint& resInitial;
+    uint& resOne;
+    uint& resTwo;
+  };
+
+  kj::Rc<MembranePolicy> policy = kj::rc<MembranePolicyImpl>();
+  Capability::Client client = membrane(
+      Capability::Client(kj::heap<InspectingServer>(
+          observedParamsCapCount,
+          observedResultsCapCountInitial,
+          observedResultsCapCountAfterOne,
+          observedResultsCapCountAfterTwo)),
+      policy.addRef());
+
+  // Request builder is imbued with MembraneCapTableBuilder.
+  auto req = client.typelessRequest(0, 0, kj::none, {});
+  auto reqPtr = PointerHelpers<AnyPointer>::getInternalBuilder(AnyPointer::Builder(req));
+  KJ_ASSERT(reqPtr.getCapTable() != nullptr);
+  KJ_EXPECT(reqPtr.getCapTable()->size() == 0);
+
+  auto paramCaps = req.initAs<List<Thing>>(2);
+  paramCaps.set(0, kj::heap<ThingImpl>("p0"));
+  KJ_EXPECT(reqPtr.getCapTable()->size() == 1);
+  paramCaps.set(1, kj::heap<ThingImpl>("p1"));
+  KJ_EXPECT(reqPtr.getCapTable()->size() == 2);
+
+  // Response reader is imbued with MembraneCapTableReader.
+  auto response = req.send().wait(waitScope);
+  KJ_EXPECT(observedParamsCapCount == 2);
+  KJ_EXPECT(observedResultsCapCountInitial == 0);
+  KJ_EXPECT(observedResultsCapCountAfterOne == 1);
+  KJ_EXPECT(observedResultsCapCountAfterTwo == 2);
+
+  auto respPtr = PointerHelpers<AnyPointer>::getInternalReader(response);
+  KJ_ASSERT(respPtr.getCapTable() != nullptr);
+  KJ_EXPECT(respPtr.getCapTable()->size() == 2);
+
+  // MembraneCapTableReader wrapping a reader with no inner cap table reports size 0 instead of
+  // dereferencing null.
+  {
+    class NullResponseClientHook final: public ClientHook {
+    public:
+      Request<AnyPointer, AnyPointer> newCall(
+          uint64_t interfaceId, uint16_t methodId,
+          kj::Maybe<MessageSize> sizeHint, CallHints callHints) override {
+        class NullRequestHook final: public RequestHook {
+        public:
+          NullRequestHook(): message(kj::heap<MallocMessageBuilder>()) {}
+          RemotePromise<AnyPointer> send() override {
+            class DummyResponseHook final: public ResponseHook {};
+            return RemotePromise<AnyPointer>(
+                Response<AnyPointer>(AnyPointer::Reader(), kj::heap<DummyResponseHook>()),
+                AnyPointer::Pipeline(nullptr));
+          }
+          kj::Promise<void> sendStreaming() override { return kj::READY_NOW; }
+          AnyPointer::Pipeline sendForPipeline() override { return AnyPointer::Pipeline(nullptr); }
+          kj::Own<MallocMessageBuilder> message;
+        };
+        auto hook = kj::heap<NullRequestHook>();
+        auto root = hook->message->getRoot<AnyPointer>();
+        return Request<AnyPointer, AnyPointer>(root, kj::mv(hook));
+      }
+      VoidPromiseAndPipeline call(
+          uint64_t interfaceId, uint16_t methodId,
+          kj::Rc<CallContextHook> context, CallHints callHints) override {
+        KJ_UNIMPLEMENTED("not used");
+      }
+      kj::Maybe<ClientHook&> getResolved() override { return kj::none; }
+      kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override { return kj::none; }
+      kj::Maybe<int> getFd() override { return kj::none; }
+    };
+
+    Capability::Client nullClient = membrane(
+        Capability::Client(kj::rc<NullResponseClientHook>()), policy.addRef());
+    auto nullResponse = nullClient.typelessRequest(0, 0, kj::none, {}).send().wait(waitScope);
+    auto nullRespPtr = PointerHelpers<AnyPointer>::getInternalReader(nullResponse);
+    KJ_ASSERT(nullRespPtr.getCapTable() != nullptr);
+    KJ_EXPECT(nullRespPtr.getCapTable()->size() == 0);
+    KJ_EXPECT(nullRespPtr.getCapTable()->extractCap(0) == kj::none);
+  }
+}
+
 }  // namespace
 }  // namespace _
 }  // namespace capnp

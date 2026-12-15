@@ -66,9 +66,15 @@ public:
   kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override {
     // The underlying message is inside the membrane, and we're pulling a cap out of it. Therefore,
     // we want to wrap the extracted capability in the membrane.
+    if (inner == nullptr) return kj::none;
     return inner->extractCap(index).map([this](kj::Rc<ClientHook>&& cap) {
       return membrane(kj::mv(cap), policy, reverse);
     });
+  }
+
+  uint size() override {
+    // The membrane wraps capabilities as they are extracted; the table is the inner one's.
+    return inner == nullptr ? 0 : inner->size();
   }
 
 private:
@@ -98,9 +104,15 @@ public:
   kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override {
     // The underlying message is inside the membrane, and we're pulling a cap out of it. Therefore,
     // we want to wrap the extracted capability in the membrane.
+    if (inner == nullptr) return kj::none;
     return inner->extractCap(index).map([this](kj::Rc<ClientHook>&& cap) {
       return membrane(kj::mv(cap), policy, reverse);
     });
+  }
+
+  uint size() override {
+    // The membrane wraps capabilities as they are extracted; the table is the inner one's.
+    return inner == nullptr ? 0 : inner->size();
   }
 
   uint injectCap(kj::Rc<ClientHook> cap) override {
