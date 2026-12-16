@@ -7051,20 +7051,20 @@ kj::Own<HttpClient> newHttpClient(kj::Timer& timer, const HttpHeaderTable& respo
 
 namespace {
 
-class ConcurrencyLimitingHttpClient final: public HttpClient {
+class ConcurrencyLimitingHttpClientImpl final: public ConcurrencyLimitingHttpClient {
 public:
-  KJ_DISALLOW_COPY_AND_MOVE(ConcurrencyLimitingHttpClient);
-  ConcurrencyLimitingHttpClient(
+  KJ_DISALLOW_COPY_AND_MOVE(ConcurrencyLimitingHttpClientImpl);
+  ConcurrencyLimitingHttpClientImpl(
       kj::HttpClient& inner, ConcurrencyLimitingHttpClientSettings settings)
       : inner(inner),
         maxConcurrentRequests(settings.maxConcurrentRequests),
         countChangedCallback(kj::mv(settings.countChangedCallback)),
         releaseSlotOnHeadersReceived(settings.releaseSlotOnHeadersReceived) {}
 
-  ~ConcurrencyLimitingHttpClient() noexcept {
+  ~ConcurrencyLimitingHttpClientImpl() noexcept {
     // Crash in this case because otherwise we'll have UAF later on.
     KJ_ASSERT(concurrentRequests == 0,
-        "ConcurrencyLimitingHttpClient getting destroyed when concurrent requests "
+        "ConcurrencyLimitingHttpClientImpl getting destroyed when concurrent requests "
         "are still active");
   }
 
@@ -7164,6 +7164,20 @@ public:
     };
   }
 
+  kj::Promise<kj::Own<void>> acquireSlot() override {
+    if (concurrentRequests < maxConcurrentRequests) {
+      auto counter = kj::heap<ConnectionCounter>(*this);
+      fireCountChanged();
+      return kj::Own<void>(kj::mv(counter));
+    }
+    auto paf = kj::newPromiseAndFulfiller<ConnectionCounter>();
+    pendingRequests.push(kj::mv(paf.fulfiller));
+    fireCountChanged();
+    return paf.promise.then([](ConnectionCounter&& counter) -> kj::Own<void> {
+      return kj::heap<ConnectionCounter>(kj::mv(counter));
+    });
+  }
+
 private:
   struct ConnectionCounter;
 
@@ -7177,7 +7191,7 @@ private:
   // TODO(someday): want maximum cap on queue size?
 
   struct ConnectionCounter final {
-    ConnectionCounter(ConcurrencyLimitingHttpClient& client) : parent(&client) {
+    ConnectionCounter(ConcurrencyLimitingHttpClientImpl& client) : parent(&client) {
       ++parent->concurrentRequests;
     }
     KJ_DISALLOW_COPY(ConnectionCounter);
@@ -7199,7 +7213,7 @@ private:
       return *this;
     }
 
-    ConcurrencyLimitingHttpClient* parent;
+    ConcurrencyLimitingHttpClientImpl* parent;
   };
 
   void serviceQueue() {
@@ -7307,9 +7321,9 @@ private:
 
 }
 
-kj::Own<HttpClient> newConcurrencyLimitingHttpClient(
+kj::Own<ConcurrencyLimitingHttpClient> newConcurrencyLimitingHttpClient(
     HttpClient& inner, ConcurrencyLimitingHttpClientSettings settings) {
-  return kj::heap<ConcurrencyLimitingHttpClient>(inner, kj::mv(settings));
+  return kj::heap<ConcurrencyLimitingHttpClientImpl>(inner, kj::mv(settings));
 }
 
 kj::Own<HttpClient> newConcurrencyLimitingHttpClient(

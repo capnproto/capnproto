@@ -7623,6 +7623,47 @@ KJ_TEST("HttpClient releaseSlotOnHeadersReceived immediate path") {
   KJ_EXPECT(cumulative == 3);
 }
 
+KJ_TEST("HttpClient concurrency slots share the HTTP queue and metrics") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  HttpHeaderTable table;
+  DummyService service(table);
+  auto inner = newHttpClient(service);
+  uint running = 0;
+  uint pending = 0;
+  auto client = newConcurrencyLimitingHttpClient(*inner, {
+    .maxConcurrentRequests = 1,
+    .countChangedCallback = [&](uint r, uint p) { running = r; pending = p; },
+    .releaseSlotOnHeadersReceived = true,
+  });
+  auto first = client->acquireSlot().wait(waitScope);
+  KJ_EXPECT(running == 1 && pending == 0);
+  auto request = client->request(HttpMethod::GET, "/mixed", HttpHeaders(table), uint64_t(0));
+  KJ_EXPECT(running == 1 && pending == 1);
+  auto second = client->acquireSlot().eagerlyEvaluate(nullptr);
+  KJ_EXPECT(!second.poll(waitScope));
+  KJ_EXPECT(running == 1 && pending == 2);
+  first = nullptr;
+  auto response = request.response.wait(waitScope);
+  // The HTTP body is still unread. Receiving its headers must release the setup slot.
+  auto token = second.wait(waitScope);
+  KJ_EXPECT(running == 1 && pending == 0);
+  KJ_EXPECT(response.body->readAllText().wait(waitScope) == "null:/mixed");
+  token = nullptr;
+  KJ_EXPECT(running == 0 && pending == 0);
+
+  // Canceling a queued slot must not consume capacity when the current holder releases it.
+  first = client->acquireSlot().wait(waitScope);
+  auto canceled = client->acquireSlot();
+  auto next = client->acquireSlot().eagerlyEvaluate(nullptr);
+  canceled = nullptr;
+  first = nullptr;
+  token = next.wait(waitScope);
+  KJ_EXPECT(running == 1 && pending == 0);
+  token = nullptr;
+  KJ_EXPECT(running == 0 && pending == 0);
+}
+
 KJ_TEST("HttpClientImpl connect()") {
   KJ_HTTP_TEST_SETUP_IO;
   auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
