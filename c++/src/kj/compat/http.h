@@ -1259,7 +1259,14 @@ struct ConcurrencyLimitingHttpClientSettings {
   // origin responds with headers).
 };
 
-kj::Own<HttpClient> newConcurrencyLimitingHttpClient(
+class ConcurrencyLimitingHttpClient: public HttpClient {
+public:
+  virtual kj::Promise<kj::Own<void>> acquireSlot() = 0;
+  // Reserves a slot from the same queue as HTTP requests and CONNECT handshakes. Destroying the
+  // returned token releases the slot. The client must outlive the promise and the token.
+};
+
+kj::Own<ConcurrencyLimitingHttpClient> newConcurrencyLimitingHttpClient(
     HttpClient& inner, ConcurrencyLimitingHttpClientSettings settings);
 // Creates an HttpClient that is limited to a maximum number of concurrent requests.
 
