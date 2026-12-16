@@ -851,7 +851,6 @@ public:
 
 class PathProbeBlocker final: public ExplicitEndOutputStream {
 public:
-  PathProbeBlocker(kj::Own<ExplicitEndOutputStream> inner): inner(kj::mv(inner)) {}
   PathProbeBlocker(kj::Own<kj::AsyncOutputStream> inner)
       : inner(inner.downcast<ExplicitEndOutputStream>()) {}
 

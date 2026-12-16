@@ -280,6 +280,8 @@ EncodingResult<Array<To>> coerceTo(EncodingResult<Array<From>>&& result) {
 #pragma GCC diagnostic pop
 #endif
 
+// Only the specialization matching sizeof(wchar_t) is used on a given platform, so the members
+// of the others are marked [[maybe_unused]].
 template <size_t s>
 struct WideConverter;
 
@@ -287,14 +289,15 @@ template <>
 struct WideConverter<sizeof(char)> {
   typedef char Type;
 
-  static EncodingResult<Array<char>> encode(ArrayPtr<const char> text, bool nulTerminate) {
+  [[maybe_unused]] static EncodingResult<Array<char>> encode(
+      ArrayPtr<const char> text, bool nulTerminate) {
     auto result = heapArray<char>(text.size() + nulTerminate);
     memcpy(result.begin(), text.begin(), text.size());
     if (nulTerminate) result.back() = 0;
     return { kj::mv(result), false };
   }
 
-  static EncodingResult<kj::String> decode(ArrayPtr<const char> text) {
+  [[maybe_unused]] static EncodingResult<kj::String> decode(ArrayPtr<const char> text) {
     return { kj::heapString(text), false };
   }
 };
@@ -303,12 +306,12 @@ template <>
 struct WideConverter<sizeof(char16_t)> {
   typedef char16_t Type;
 
-  static inline EncodingResult<Array<char16_t>> encode(
+  [[maybe_unused]] static inline EncodingResult<Array<char16_t>> encode(
       ArrayPtr<const char> text, bool nulTerminate) {
     return encodeUtf16(text, nulTerminate);
   }
 
-  static inline EncodingResult<kj::String> decode(ArrayPtr<const char16_t> text) {
+  [[maybe_unused]] static inline EncodingResult<kj::String> decode(ArrayPtr<const char16_t> text) {
     return decodeUtf16(text);
   }
 };
@@ -317,12 +320,12 @@ template <>
 struct WideConverter<sizeof(char32_t)> {
   typedef char32_t Type;
 
-  static inline EncodingResult<Array<char32_t>> encode(
+  [[maybe_unused]] static inline EncodingResult<Array<char32_t>> encode(
       ArrayPtr<const char> text, bool nulTerminate) {
     return encodeUtf32(text, nulTerminate);
   }
 
-  static inline EncodingResult<kj::String> decode(ArrayPtr<const char32_t> text) {
+  [[maybe_unused]] static inline EncodingResult<kj::String> decode(ArrayPtr<const char32_t> text) {
     return decodeUtf32(text);
   }
 };

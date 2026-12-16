@@ -129,5 +129,7 @@ SetupSeccompForFilesystemTest setupSeccompForFilesystemTest;
 //   test here.
 // TODO(cleanup): Make Ekam cross-compiling better.
 #include <kj/test.h>
+namespace {
 KJ_TEST("old kernel test -- not supported on this architecture") {}
+}  // namespace
 #endif

@@ -57,7 +57,6 @@ bool hasDiscriminantValue(const schema::Field::Reader& reader) {
 
 struct Indent {
   uint amount;
-  Indent() = default;
   inline Indent(int amount): amount(amount) {}
 
   Indent next() {
@@ -66,10 +65,8 @@ struct Indent {
 
   struct Iterator {
     uint i;
-    Iterator() = default;
     inline Iterator(uint i): i(i) {}
     inline char operator*() const { return ' '; }
-    inline Iterator& operator++() { ++i; return *this; }
     inline Iterator operator++(int) { Iterator result = *this; ++i; return result; }
     inline bool operator==(const Iterator& other) const { return i == other.i; }
   };

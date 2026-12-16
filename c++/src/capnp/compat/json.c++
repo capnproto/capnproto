@@ -560,12 +560,6 @@ public:
     wrapped = kj::arrayPtr(wrapped.begin() + numBytes, wrapped.end());
   }
 
-  void advanceTo(const char *newPos) {
-    KJ_REQUIRE(wrapped.begin() <= newPos && newPos < wrapped.end(),
-        "JSON message ends prematurely.");
-    wrapped = kj::arrayPtr(newPos, wrapped.end());
-  }
-
   kj::ArrayPtr<const char> consume(size_t numBytes = 1) {
     auto originalPos = wrapped.begin();
     advance(numBytes);

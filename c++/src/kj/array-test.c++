@@ -53,7 +53,6 @@ struct NonConstCloneableElement {
 struct NonCloneableElement {};
 
 struct NonCloneableNonCopyableElement {
-  NonCloneableNonCopyableElement() = default;
   NonCloneableNonCopyableElement(const NonCloneableNonCopyableElement&) = delete;
 };
 

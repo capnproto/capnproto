@@ -2804,7 +2804,6 @@ KJ_TEST("three-party handoff with embargos") {
 class TestClock final: public kj::MonotonicClock {
 public:
   kj::TimePoint now() const override { return time; }
-  void advance(kj::Duration d) { time += d; }
   void setTime(kj::TimePoint t) { time = t; }
 private:
   kj::TimePoint time = kj::origin<kj::TimePoint>();

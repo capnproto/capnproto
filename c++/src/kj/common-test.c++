@@ -39,10 +39,9 @@ struct ClonesToInt { int clone() const { return 123; } };
 struct ClonesToStringPtr { StringPtr clone() const { return "foo"; } };
 struct NoClone {};
 struct NonConstClone { int clone() { return 123; } };
-struct HasCopy { HasCopy() = default; HasCopy(const HasCopy&) = default; };
-struct NoCopy { NoCopy() = default; NoCopy(const NoCopy&) = delete; };
+struct HasCopy { HasCopy(const HasCopy&) = default; };
+struct NoCopy { NoCopy(const NoCopy&) = delete; };
 struct NonConstCopy {
-  NonConstCopy() = default;
   NonConstCopy(NonConstCopy&) {}
 };
 
@@ -442,7 +441,6 @@ KJ_TEST("ImplicitlyConstructibleFrom excludes explicit conversions") {
     operator int() &&;
   };
   struct MoveOnly {
-    MoveOnly() = default;
     KJ_DISALLOW_COPY(MoveOnly);
     MoveOnly(MoveOnly&&) = default;
   };
@@ -495,13 +493,11 @@ KJ_TEST("isNoThrowMoveConstructible") {
   static_assert(isNoThrowMoveConstructible<ImplicitMove>());
 
   struct ExplicitNoThrowMove {
-    ExplicitNoThrowMove() = default;
     ExplicitNoThrowMove(ExplicitNoThrowMove&&) noexcept = default;
   };
   static_assert(isNoThrowMoveConstructible<ExplicitNoThrowMove>());
 
   struct ExplicitThrowingMove {
-    ExplicitThrowingMove() = default;
     ExplicitThrowingMove(ExplicitThrowingMove&&) noexcept(false) {}
   };
   static_assert(!isNoThrowMoveConstructible<ExplicitThrowingMove>());
@@ -509,19 +505,16 @@ KJ_TEST("isNoThrowMoveConstructible") {
   static_assert(isNoThrowMoveConstructible<ExplicitThrowingMove*>());
 
   struct CopyOnlyNoThrow {
-    CopyOnlyNoThrow() = default;
     CopyOnlyNoThrow(const CopyOnlyNoThrow&) noexcept {}
   };
   static_assert(isNoThrowMoveConstructible<CopyOnlyNoThrow>());
 
   struct CopyOnlyThrowing {
-    CopyOnlyThrowing() = default;
     CopyOnlyThrowing(const CopyOnlyThrowing&) noexcept(false) {}
   };
   static_assert(!isNoThrowMoveConstructible<CopyOnlyThrowing>());
 
   struct ThrowingDestructor {
-    ThrowingDestructor() = default;
     ThrowingDestructor(ThrowingDestructor&&) noexcept = default;
     ~ThrowingDestructor() noexcept(false) {}
   };

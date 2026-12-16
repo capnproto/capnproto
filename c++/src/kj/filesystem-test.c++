@@ -272,10 +272,6 @@ KJ_TEST("WriteMode operators") {
 
 class TestClock final: public Clock {
 public:
-  void tick() {
-    time += 1 * SECONDS;
-  }
-
   Date now() const override { return time; }
 
   void expectChanged(const FsNode& file) {
