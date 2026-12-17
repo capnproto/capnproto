@@ -1183,6 +1183,17 @@ StringPtr KJ_STRINGIFY(Exception::Type type) {
   return TYPE_STRINGS[i];
 }
 
+// Only log type IDs: detail payloads are opaque and may contain sensitive data.
+static String stringifyDetailIds(const Exception& e) {
+  auto details = e.getDetails();
+  if (details.size() == 0) return nullptr;
+
+  return str("\ndetails: ", strArray(KJ_MAP(detail, details) {
+    auto digits = hex(detail.id);
+    return str("0x", "0000000000000000"_kj.slice(digits.size()), digits);
+  }, " "));
+}
+
 String KJ_STRINGIFY(const Exception& e) {
   uint contextDepth = 0;
 
@@ -1215,6 +1226,7 @@ String KJ_STRINGIFY(const Exception& e) {
   return str(strArray(contextText, ""),
              e.getFile(), ":", e.getLine(), ": ", e.getType(),
              e.getDescription() == nullptr ? "" : ": ", e.getDescription(),
+             stringifyDetailIds(e),
              e.getRemoteTrace().size() > 0 ? "\nremote: " : "",
              e.getRemoteTrace(),
              e.getStackTrace().size() > 0 ? "\nstack: " : "",
@@ -1553,6 +1565,7 @@ static void logException(LogSeverity severity, Exception&& e) {
   // anyway.
   getExceptionCallback().logMessage(severity, e.getFile(), e.getLine(), 0, str(
       e.getType(), e.getDescription() == nullptr ? "" : ": ", e.getDescription(),
+      stringifyDetailIds(e),
       e.getRemoteTrace().size() > 0 ? "\nremote: " : "",
       e.getRemoteTrace(),
       e.getStackTrace().size() > 0 ? "\nstack: " : "",
