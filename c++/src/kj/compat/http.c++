@@ -29,6 +29,9 @@
 #include <unordered_map>
 #include <stdlib.h>
 #include <kj/encoding.h>
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <deque>
 #include <queue>
 #include <map>
@@ -3530,8 +3533,24 @@ private:
     byte maskBytes[4];
 
     void apply(byte* __restrict__ bytes, size_t size) const {
-      for (size_t i = 0; i < size; i++) {
-        bytes[i] ^= maskBytes[i % 4];
+      // XOR 4-byte chunks via std::copy_n + std::bit_cast (endian-neutral, no alignment
+      // assumptions, no aliasing UB, and lowers to __builtin_memmove so _FORTIFY_SOURCE
+      // doesn't defeat auto-vectorization). Looping over `size / 4` gives a non-wrapping
+      // trip count that Clang auto-vectorizes to AVX2/NEON.
+      const uint32_t mask32 = std::bit_cast<uint32_t>(maskBytes);
+      const size_t chunks = size / 4;
+      for (size_t c = 0; c < chunks; c++) {
+        std::array<byte, 4> buf;
+        std::copy_n(bytes + c * 4, 4, buf.data());
+        buf = std::bit_cast<std::array<byte, 4>>(std::bit_cast<uint32_t>(buf) ^ mask32);
+        std::copy_n(buf.data(), 4, bytes + c * 4);
+      }
+      // Bounding the tail explicitly with `size & 3` tells the optimizer not to emit a dead
+      // vectorized tail loop.
+      const size_t tail = size & 3;
+      byte* __restrict__ tailBytes = bytes + chunks * 4;
+      for (size_t i = 0; i < tail; i++) {
+        tailBytes[i] ^= maskBytes[i];
       }
     }
   };
