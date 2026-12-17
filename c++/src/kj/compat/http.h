@@ -127,9 +127,8 @@ public:
   // bounds the size of every HttpMethod. Every method in IANA's HTTP Method Registry is shorter.
 
   static kj::Maybe<HttpMethod> tryParse(kj::ArrayPtr<const char> name);
-  // Parses any method name that is a valid token per RFC 9110 and is at most MAX_NAME_SIZE
-  // characters. Method names are case-sensitive, so "get" is an OTHER method, not
-  // HttpMethod::GET.
+  // Parses any method name that is a valid token per RFC 9110, has no lowercase letters and is at
+  // most MAX_NAME_SIZE characters.
 
   static HttpMethod parse(kj::ArrayPtr<const char> name);
   // Like tryParse(), but throws if the name is not accepted.

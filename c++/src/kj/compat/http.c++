@@ -344,8 +344,10 @@ KJ_HTTP_FOR_EACH_METHOD(METHOD_NAME)
 KJ_HTTP_FOR_EACH_METHOD(CHECK_NAME_SIZE)
 #undef CHECK_NAME_SIZE
 
-constexpr auto HTTP_METHOD_CHARS = kj::parse::alphaNumeric.orAny("!#$%&'*+-.^_`|~");
-// The characters allowed in a method name: RFC 9110 section 5.6.2 `tchar`.
+constexpr auto HTTP_METHOD_CHARS =
+    kj::parse::charRange('A', 'Z').orGroup(kj::parse::digit).orAny("!#$%&'*+-.^_`|~");
+// The characters allowed in a method name: RFC 9110 section 5.6.2 `tchar`, without the lowercase
+// letters.
 
 kj::ArrayPtr<const char> HttpMethod::name() const {
   if (id == Known::OTHER) {

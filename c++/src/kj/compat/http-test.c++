@@ -114,19 +114,19 @@ KJ_TEST("HttpMethod::tryParse") {
   }
   KJ_EXPECT(KJ_ASSERT_NONNULL(copy).name() == "GEOLOCATION"_kj);
 
-  // Method names are case-sensitive...
-  auto lowerBlock = KJ_ASSERT_NONNULL(HttpMethod::tryParse("block"_kj));
-  KJ_EXPECT(lowerBlock.name() == "block"_kj);
-  KJ_EXPECT(lowerBlock != block);
+  // A name with a lowercase letter is not accepted.
+  KJ_EXPECT(HttpMethod::tryParse("block"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("Block"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("BLOCk"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("get"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("GETx"_kj) == kj::none);
+  KJ_EXPECT(HttpMethod::tryParse("connect"_kj) == kj::none);
 
-  // ...even for a name that differs from a known method only in case.
-  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("get"_kj)).name() == "get"_kj);
-  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("connect"_kj)).name() == "connect"_kj);
-
-  // Any RFC 9110 token is accepted, including names with characters a C++ identifier can't have.
+  // Any other RFC 9110 token is accepted, including names with characters a C++ identifier can't
+  // have.
   KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("M-SEARCH"_kj)).name() == "M-SEARCH"_kj);
-  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("!#$%&'*+-.^_`|~09azAZ"_kj)).name() ==
-      "!#$%&'*+-.^_`|~09azAZ"_kj);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("!#$%&'*+-.^_`|~09AZ"_kj)).name() ==
+      "!#$%&'*+-.^_`|~09AZ"_kj);
 
   // The name need not be NUL-terminated.
   KJ_EXPECT(KJ_ASSERT_NONNULL(HttpMethod::tryParse("GETX"_kj.first(3))) == HttpMethod::GET);
@@ -415,6 +415,16 @@ KJ_TEST("HttpHeaders parse requests with other methods") {
     auto request = headers.tryParseRequest(input, true).get<HttpHeaders::Request>();
     KJ_EXPECT(request.method.known() == HttpMethod::Known::OTHER);
     KJ_EXPECT(request.method.name() == "GETX"_kj);
+  }
+
+  // A name with a lowercase letter is rejected even when OTHER methods are allowed.
+  for (auto name: {"block"_kj, "Block"_kj, "BLOCk"_kj, "get"_kj, "GETx"_kj}) {
+    HttpHeaders headers(*table);
+    auto input = kj::str(name, " /foo HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    auto protocolError = headers.tryParseRequest(input, true).get<HttpHeaders::ProtocolError>();
+    KJ_EXPECT(protocolError.statusCode == 501, name);
+    KJ_EXPECT(protocolError.description == "Unrecognized request method.", name,
+        protocolError.description);
   }
 
   // Known methods, including CONNECT, parse the same as when OTHER methods aren't allowed.
@@ -1796,17 +1806,17 @@ KJ_TEST("HttpClient and HttpServer handle other methods") {
 }
 
 KJ_TEST("HttpServer gives a response body to every method but exactly HEAD") {
-  // Method names are case-sensitive, so "head" is a different method than HEAD, and the response to
+  // A method whose name only begins with HEAD is a different method than HEAD, and the response to
   // it has a body like any other.
-  auto head = KJ_ASSERT_NONNULL(HttpMethod::tryParse("head"_kj));
+  auto heads = KJ_ASSERT_NONNULL(HttpMethod::tryParse("HEADS"_kj));
 
   const HttpTestCase testCases[] = {
     {
       {
-        "head /foo HTTP/1.1\r\n"
+        "HEADS /foo HTTP/1.1\r\n"
         "\r\n",
 
-        head, "/foo", {}, uint64_t(0), {},
+        heads, "/foo", {}, uint64_t(0), {},
       },
       {
         "HTTP/1.1 200 OK\r\n"
