@@ -8,6 +8,7 @@ capnp_configure()
 
 exports_files([
     "c++.capnp",
+    "exception.capnp",
     "rpc.capnp",
 ])
 
@@ -19,6 +20,8 @@ cc_library(
         "blob.c++",
         "c++.capnp.c++",
         "dynamic.c++",
+        "exception.c++",
+        "exception.capnp.c++",
         "layout.c++",
         "list.c++",
         "message.c++",
@@ -39,6 +42,8 @@ cc_library(
         "common.h",
         "dynamic.h",
         "endian.h",
+        "exception.capnp.h",
+        "exception.h",
         "generated-header-support.h",
         "layout.h",
         "list.h",
@@ -185,6 +190,7 @@ filegroup(
     name = "capnp_system_library",
     srcs = [
         "c++.capnp",
+        "exception.capnp",
         "schema.capnp",
         "stream.capnp",
         "//src/capnp/compat:json.capnp",
@@ -236,6 +242,15 @@ cc_library(
         ":capnp_test",
         ":capnpc",
         "//src/kj:kj-async-os",
+        "//src/kj:kj-test",
+    ],
+)
+
+cc_test(
+    name = "exception-test",
+    srcs = ["exception-test.c++"],
+    deps = [
+        ":capnp",
         "//src/kj:kj-test",
     ],
 )

@@ -88,6 +88,7 @@ maintainer-clean-local:
 public_capnpc_inputs =                                         \
   src/capnp/c++.capnp                                          \
   src/capnp/schema.capnp                                       \
+  src/capnp/exception.capnp                                    \
   src/capnp/stream.capnp                                       \
   src/capnp/rpc.capnp                                          \
   src/capnp/rpc-twoparty.capnp                                 \
@@ -104,6 +105,8 @@ capnpc_outputs =                                               \
   src/capnp/c++.capnp.h                                        \
   src/capnp/schema.capnp.c++                                   \
   src/capnp/schema.capnp.h                                     \
+  src/capnp/exception.capnp.c++                                \
+  src/capnp/exception.capnp.h                                  \
   src/capnp/stream.capnp.c++                                   \
   src/capnp/stream.capnp.h                                     \
   src/capnp/rpc.capnp.c++                                      \
@@ -213,6 +216,7 @@ includecapnp_HEADERS =                                         \
   src/capnp/capability.h                                       \
   src/capnp/membrane.h                                         \
   src/capnp/schema.capnp.h                                     \
+  src/capnp/exception.capnp.h                                  \
   src/capnp/stream.capnp.h                                     \
   src/capnp/schema-lite.h                                      \
   src/capnp/schema.h                                           \
@@ -220,6 +224,7 @@ includecapnp_HEADERS =                                         \
   src/capnp/schema-parser.h                                    \
   src/capnp/dynamic.h                                          \
   src/capnp/pretty-print.h                                     \
+  src/capnp/exception.h                                        \
   src/capnp/serialize.h                                        \
   src/capnp/serialize-async.h                                  \
   src/capnp/serialize-packed.h                                 \
@@ -360,7 +365,9 @@ libcapnp_la_SOURCES=                                           \
   src/capnp/any.c++                                            \
   src/capnp/message.c++                                        \
   src/capnp/schema.capnp.c++                                   \
+  src/capnp/exception.capnp.c++                                \
   src/capnp/stream.capnp.c++                                   \
+  src/capnp/exception.c++                                      \
   src/capnp/serialize.c++                                      \
   src/capnp/serialize-packed.c++                               \
   $(heavy_sources)
@@ -606,6 +613,7 @@ capnp_test_SOURCES =                                           \
   src/capnp/message-test.c++                                   \
   src/capnp/encoding-test.c++                                  \
   src/capnp/orphan-test.c++                                    \
+  src/capnp/exception-test.c++                                 \
   src/capnp/serialize-test.c++                                 \
   src/capnp/serialize-packed-test.c++                          \
   src/capnp/fuzz-test.c++                                      \
