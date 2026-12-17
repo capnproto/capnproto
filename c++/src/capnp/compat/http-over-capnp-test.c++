@@ -107,6 +107,8 @@ KJ_TEST("HTTP method conversion") {
   KJ_EXPECT_THROW_MESSAGE("invalid HTTP method",
       httpMethodFromCapnp(capnp::HttpMethod::OTHER, "BL OCK"));
   KJ_EXPECT_THROW_MESSAGE("invalid HTTP method",
+      httpMethodFromCapnp(capnp::HttpMethod::OTHER, "block"));
+  KJ_EXPECT_THROW_MESSAGE("invalid HTTP method",
       httpMethodFromCapnp(capnp::HttpMethod::OTHER, nullptr));
 
   // A long invalid name from the peer isn't copied into the exception wholesale.
