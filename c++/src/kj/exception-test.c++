@@ -531,6 +531,27 @@ KJ_TEST("computeRelativeTrace") {
       {8, 7, 6, 5, 6, 7, 8, 7, 8});
 }
 
+KJ_TEST("exception text lists only detail IDs before remote and local traces") {
+  kj::Exception e(kj::Exception::Type::FAILED, "foo.c++", 123, kj::str("oops"));
+  e.setRemoteTrace(kj::str("somewhere"));
+  e.setDetail(0x9105d6f8d669cc61ull, kj::heapArray("private payload"_kjb));
+  e.setDetail(0xabcdef, kj::heapArray<kj::byte>(0));
+
+  KJ_EXPECT(kj::str(e) == "foo.c++:123: failed: oops\n"
+                          "details: 0x9105d6f8d669cc61 0x0000000000abcdef\nremote: somewhere");
+  e.addTrace(reinterpret_cast<void*>(uintptr_t(1)));
+  KJ_EXPECT(kj::str(e).startsWith("foo.c++:123: failed: oops\n"
+                                  "details: 0x9105d6f8d669cc61 0x0000000000abcdef\n"
+                                  "remote: somewhere\nstack: "));
+}
+
+KJ_TEST("exception text without details has no extra line") {
+  kj::Exception e(kj::Exception::Type::FAILED, "foo.c++", 123, kj::str("oops"));
+  KJ_EXPECT(kj::str(e) == "foo.c++:123: failed: oops");
+  e.setRemoteTrace(kj::str("somewhere"));
+  KJ_EXPECT(kj::str(e) == "foo.c++:123: failed: oops\nremote: somewhere");
+}
+
 KJ_TEST("exception details") {
   kj::Exception e = KJ_EXCEPTION(FAILED, "foo");
 
