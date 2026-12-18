@@ -2537,6 +2537,167 @@ KJ_TEST("WebSocket masked") {
   serverTask.wait(waitScope);
 }
 
+KJ_TEST("WebSocket masked lengths, fragment alignments, and zero-byte masks") {
+  KJ_HTTP_TEST_SETUP_IO;
+
+  static constexpr byte MASKS[][4] = {
+    {0x00, 0xaa, 0x00, 0x55},
+    {0xde, 0xad, 0x00, 0xef},
+    {0x00, 0x00, 0x00, 0x01},
+    {0x80, 0x00, 0x00, 0x00},
+    {0x12, 0x34, 0x56, 0x78},
+  };
+
+  auto buildMaskedFrame = [](bool fin, byte opcode, const byte mask[4],
+                             kj::ArrayPtr<const byte> payload) {
+    kj::Vector<byte> frame;
+    frame.add((fin ? 0x80 : 0x00) | opcode);
+    if (payload.size() < 126) {
+      frame.add(0x80 | static_cast<byte>(payload.size()));
+    } else if (payload.size() < 65536) {
+      frame.add(0x80 | 126);
+      frame.add(static_cast<byte>(payload.size() >> 8));
+      frame.add(static_cast<byte>(payload.size() & 0xff));
+    } else {
+      frame.add(0x80 | 127);
+      uint64_t len64 = payload.size();
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        frame.add(static_cast<byte>((len64 >> shift) & 0xff));
+      }
+    }
+    for (size_t i = 0; i < 4; i++) frame.add(mask[i]);
+    for (size_t i = 0; i < payload.size(); i++) {
+      frame.add(payload[i] ^ mask[i % 4]);
+    }
+    return frame.releaseAsArray();
+  };
+
+  // Exhaustively verify every length 0..136 crossed with every start offset 0..15 (using a
+  // preceding fragment of length `offset` so the final fragment's `payloadTarget` lands at
+  // `message.begin() + offset` with every alignment mod 16).
+  {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = kj::mv(pipe.ends[0]);
+    auto server = newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+
+    size_t maskIdx = 0;
+    auto checkReceive = [&](size_t offset, size_t len, bool splitRead) {
+      const byte* mask1 = MASKS[maskIdx % kj::size(MASKS)];
+      const byte* mask2 = MASKS[(maskIdx + 1) % kj::size(MASKS)];
+      maskIdx++;
+
+      auto expected = kj::heapArray<byte>(offset + len);
+      for (size_t i = 0; i < expected.size(); i++) {
+        expected[i] = static_cast<byte>((i * 37 + offset * 13 + len * 7) & 0xff);
+      }
+
+      kj::Promise<void> writeTask = kj::READY_NOW;
+      if (offset == 0) {
+        auto frame = buildMaskedFrame(true, 0x02, mask2, expected);
+        if (splitRead) {
+          // Split header and payload across separate writes so receive() takes the deferred-read
+          // unmask path (payloadLen > recvData.size()).
+          size_t headerLen = (len < 126 ? 2 : (len < 65536 ? 4 : 10)) + 4;
+          kj::ArrayPtr<const byte> headerPart = frame.slice(0, headerLen);
+          kj::ArrayPtr<const byte> payloadPart = frame.slice(headerLen, frame.size());
+          writeTask = client->write(headerPart)
+              .then([&client, payloadPart]() {
+                return kj::evalLater([&client, payloadPart]() {
+                  return client->write(payloadPart);
+                });
+              })
+              .attach(kj::mv(frame));
+        } else {
+          writeTask = client->write(frame).attach(kj::mv(frame));
+        }
+      } else {
+        auto frame1 = buildMaskedFrame(false, 0x02, mask1, expected.slice(0, offset));
+        auto frame2 = buildMaskedFrame(true, 0x00, mask2, expected.slice(offset, expected.size()));
+        if (splitRead) {
+          size_t header2Len = (len < 126 ? 2 : (len < 65536 ? 4 : 10)) + 4;
+          kj::ArrayPtr<const byte> header2Part = frame2.slice(0, header2Len);
+          kj::ArrayPtr<const byte> payload2Part = frame2.slice(header2Len, frame2.size());
+          writeTask = client->write(frame1)
+              .then([&client, header2Part]() {
+                return kj::evalLater([&client, header2Part]() {
+                  return client->write(header2Part);
+                });
+              })
+              .then([&client, payload2Part]() {
+                return kj::evalLater([&client, payload2Part]() {
+                  return client->write(payload2Part);
+                });
+              })
+              .attach(kj::mv(frame1), kj::mv(frame2));
+        } else {
+          auto parts = kj::heapArray<kj::ArrayPtr<const byte>>({frame1, frame2});
+          auto partsPtr = parts.asPtr();
+          writeTask = client->write(partsPtr).attach(kj::mv(frame1), kj::mv(frame2), kj::mv(parts));
+        }
+      }
+
+      auto message = server->receive().wait(waitScope);
+      writeTask.wait(waitScope);
+      KJ_ASSERT(message.is<kj::Array<byte>>());
+      KJ_EXPECT(message.get<kj::Array<byte>>() == expected, offset, len, splitRead);
+    };
+
+    for (size_t offset = 0; offset < 16; offset++) {
+      for (size_t len = 0; len <= 136; len++) {
+        checkReceive(offset, len, false);
+      }
+    }
+
+    // Exercise multiple iterations of the 128-byte vector loop plus remainders, both buffered
+    // and across split header/payload reads (hitting the separately inlined unmask path).
+    static constexpr size_t LONG_LENS[] = {255, 256, 257, 1000, 4097, 65543};
+    static constexpr size_t OFFSETS[] = {0, 1, 7, 15};
+    for (size_t offset: OFFSETS) {
+      for (size_t len: LONG_LENS) {
+        checkReceive(offset, len, false);
+        checkReceive(offset, len, true);
+      }
+    }
+  }
+
+  // Also verify masked send (client role) wire bytes directly against the reference byte-loop
+  // encoder across all lengths 0..136 plus a large 4097-byte payload with zero-byte masks.
+  {
+    class SequenceEntropySource final: public EntropySource {
+    public:
+      void generate(ArrayPtr<byte> buffer) override {
+        KJ_ASSERT(buffer.size() == 4);
+        memcpy(buffer.begin(), MASKS[idx++ % kj::size(MASKS)], 4);
+      }
+    private:
+      size_t idx = 0;
+    };
+
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    SequenceEntropySource maskGenerator;
+    auto clientWs = newWebSocket(kj::mv(pipe.ends[0]), maskGenerator);
+    auto rawServer = kj::mv(pipe.ends[1]);
+
+    size_t maskIdx = 0;
+    auto testSend = [&](size_t len) {
+      const byte* mask = MASKS[maskIdx++ % kj::size(MASKS)];
+      auto payload = kj::heapArray<byte>(len);
+      for (size_t i = 0; i < len; i++) {
+        payload[i] = static_cast<byte>((i * 53 + len) & 0xff);
+      }
+      auto expectedFrame = buildMaskedFrame(true, 0x02, mask, payload);
+      auto sendTask = clientWs->send(payload);
+      expectRead(*rawServer, expectedFrame).wait(waitScope);
+      sendTask.wait(waitScope);
+    };
+
+    for (size_t len = 0; len <= 136; len++) {
+      testSend(len);
+    }
+    testSend(4097);
+  }
+}
+
 class WebSocketErrorCatcher : public WebSocketErrorHandler {
 public:
   kj::Vector<kj::WebSocket::ProtocolError> errors;

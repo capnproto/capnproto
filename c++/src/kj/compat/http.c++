@@ -3532,8 +3532,50 @@ private:
     byte maskBytes[4];
 
     void apply(byte* __restrict__ bytes, size_t size) const {
-      for (size_t i = 0; i < size; i++) {
-        bytes[i] ^= maskBytes[i % 4];
+      // Use __builtin_memcpy when available so _FORTIFY_SOURCE memcpy wrappers don't insert
+      // __memcpy_chk calls inside the loop and defeat auto-vectorization.
+      auto copyBytes = [](void* dst, const void* src, size_t n) {
+#if defined(__clang__) || defined(__GNUC__)
+        __builtin_memcpy(dst, src, n);
+#else
+        memcpy(dst, src, n);
+#endif
+      };
+      // Repeat the 4-byte mask into an 8-byte word in memory order (endian-neutral) and
+      // process 8-byte chunks via memcpy so there are no alignment assumptions or aliasing UB.
+      // Looping over `size / 8` gives the optimizer a non-wrapping trip count to auto-vectorize.
+      const byte mask8[8] = {
+        maskBytes[0], maskBytes[1], maskBytes[2], maskBytes[3],
+        maskBytes[0], maskBytes[1], maskBytes[2], maskBytes[3]
+      };
+      uint64_t mask64;
+      copyBytes(&mask64, mask8, 8);
+
+      const size_t words = size / 8;
+      // Require Clang to keep vectorizing this loop on SIMD-capable optimized builds so a subtle
+      // refactor cannot silently regress back to scalar code (trips -Wpass-failed under -Werror).
+#if defined(__clang__) && defined(__OPTIMIZE__) && (defined(__SSE2__) || defined(__ARM_NEON)) && \
+    !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) && \
+    !KJ_HAS_COMPILER_FEATURE(address_sanitizer) && \
+    !KJ_HAS_COMPILER_FEATURE(hwaddress_sanitizer) && \
+    !KJ_HAS_COMPILER_FEATURE(memory_sanitizer) && \
+    !KJ_HAS_COMPILER_FEATURE(thread_sanitizer) && \
+    !KJ_HAS_COMPILER_FEATURE(undefined_behavior_sanitizer)
+#pragma clang loop vectorize(enable)
+#endif
+      for (size_t w = 0; w < words; w++) {
+        uint64_t word;
+        copyBytes(&word, bytes + w * 8, 8);
+        word ^= mask64;
+        copyBytes(bytes + w * 8, &word, 8);
+      }
+      // `words * 8` is a multiple of 4, so the mask phase restarts at 0 for the remaining < 8 bytes.
+      // Bounding the tail explicitly with `size & 7` tells the optimizer not to emit a dead
+      // vectorized tail loop.
+      const size_t tail = size & 7;
+      byte* __restrict__ tailBytes = bytes + words * 8;
+      for (size_t i = 0; i < tail; i++) {
+        tailBytes[i] ^= mask8[i & 3];
       }
     }
   };
