@@ -729,6 +729,8 @@ LoggingErrorHandler LoggingErrorHandler::instance = LoggingErrorHandler();
 struct Executor::Impl {
   Impl(EventLoop& loop): state(loop) {}
 
+  using WakeableList = List<_::CrossThreadWakeable, &_::CrossThreadWakeable::link>;
+
   struct State {
     // Queues of notifications from other threads that need this thread's attention.
 
@@ -736,6 +738,9 @@ struct Executor::Impl {
 
     kj::Maybe<EventLoop&> loop;
     // Becomes null when the loop is destroyed.
+
+    kj::Maybe<ThreadId> loopThread = ThreadId::current();
+    // Remains set between WaitScopes and through cancellation, until disconnect() finishes.
 
     List<_::XThreadEvent, &_::XThreadEvent::targetLink> start;
     List<_::XThreadEvent, &_::XThreadEvent::targetLink> cancel;
@@ -749,13 +754,16 @@ struct Executor::Impl {
     List<_::XThreadPaf, &_::XThreadPaf::link> fulfilled;
     // Set of XThreadPafs that have been fulfilled by another thread.
 
+    WakeableList wakeables;
+
     bool waitingForCancel = false;
     // True if this thread is currently blocked waiting for some other thread to pump its
     // cancellation queue. If that other thread tries to block on *this* thread, then it could
     // deadlock -- it must take precautions against this.
 
     bool isDispatchNeeded() const {
-      return !start.empty() || !cancel.empty() || !replies.empty() || !fulfilled.empty();
+      return !start.empty() || !cancel.empty() || !replies.empty() || !fulfilled.empty() ||
+          !wakeables.empty();
     }
 
     void dispatchAll(Vector<_::XThreadEvent*>& eventsToCancelOutsideLock) {
@@ -798,11 +806,74 @@ struct Executor::Impl {
   };
 
   kj::MutexGuarded<State> state;
-  // After adding to `start`, `cancel`, `replies`, or `fulfilled`, the adder must call the loop's
-  // wake(), unless `isDispatchNeeded()` was already true before the add. In that case, whoever
-  // made it true is responsible for a wake that the loop has not yet consumed. EventPort::wake()
-  // latches until the port's wait() or poll() returns true, and the loop then calls
-  // dispatchAll(), which drains all four lists at once. Removing entries never consumes a wake.
+  // Adding work must wake the loop unless isDispatchNeeded() was already true. All five queues
+  // share one wake: EventPort::wake() latches until wait() or poll() returns true, then dispatch()
+  // drains them under the same lock before running wakeable callbacks. Removing entries never
+  // consumes a wake.
+
+  mutable WakeableList readyWakeables;
+  // Only accessed on the loop thread. A callback may dequeue and destroy another node in this
+  // batch, so don't keep an iterator across callbacks.
+
+  void runReadyWakeables(const UnwindDetector& unwind) {
+    kj::Maybe<Exception> firstException;
+    while (!readyWakeables.empty()) {
+      auto& wakeable = readyWakeables.front();
+      readyWakeables.remove(wakeable);
+      KJ_TRY {
+        wakeable.runOnEventLoop();
+      } KJ_CATCH(exception) {
+        if (firstException == kj::none && !unwind.isUnwinding()) {
+          firstException = kj::mv(exception);
+        } else {
+          KJ_LOG(ERROR, "Secondary exception in cross-thread wakeable.", exception);
+        }
+      }
+    }
+
+    KJ_IF_SOME(exception, firstException) {
+      kj::throwException(kj::mv(exception));
+    }
+  }
+
+  bool dispatch(bool wait) {
+    kj::Maybe<UnwindDetector> wakeableUnwind;
+    auto drainWakeables = kj::defer([&]() {
+      KJ_IF_SOME(unwind, wakeableUnwind) {
+        runReadyWakeables(unwind);
+      }
+    });
+    Vector<_::XThreadEvent*> eventsToCancelOutsideLock;
+    KJ_DEFER({
+      if (eventsToCancelOutsideLock.size() > 0) {
+        processAsyncCancellations(eventsToCancelOutsideLock);
+      }
+    });
+
+    auto lock = state.lockExclusive();
+    if (wait) {
+      lock.wait([](const State& state) { return state.isDispatchNeeded(); });
+    } else if (!lock->isDispatchNeeded()) {
+      return false;
+    }
+
+    // The port wake has already been consumed. Take the batch before dispatchAll() can throw.
+    if (!lock->wakeables.empty()) {
+      wakeableUnwind.emplace();
+      for (auto& wakeable: lock->wakeables) {
+        lock->wakeables.remove(wakeable);
+        readyWakeables.add(wakeable);
+      }
+    }
+    // If dispatch leaves work queued, later enqueues will assume a wake is still pending.
+    KJ_DEFER({
+      if (lock->isDispatchNeeded()) {
+        KJ_DTOR_CALL(KJ_ASSERT_NONNULL(lock->loop).wake());
+      }
+    });
+    lock->dispatchAll(eventsToCancelOutsideLock);
+    return true;
+  }
 
   void processAsyncCancellations(Vector<_::XThreadEvent*>& eventsToCancelOutsideLock) {
     // After calling dispatchAll() or dispatchCancels() with the lock held, it may be that some
@@ -835,7 +906,13 @@ struct Executor::Impl {
 
     // We do, however, take and release the lock on the way out, to make sure anyone performing
     // a conditional wait for state changes gets a chance to have their wait condition re-checked.
-    KJ_DEFER(state.lockExclusive());
+    KJ_DEFER(state.lockExclusive()->loopThread = kj::none);
+
+    while (!s.wakeables.empty()) {
+      auto& wakeable = s.wakeables.front();
+      s.wakeables.remove(wakeable);
+      wakeable.cancelOnLoopExit();
+    }
 
     for (auto& event: s.start) {
       KJ_DTOR_ASSERT(event.state == _::XThreadEvent::QUEUED, event.state);
@@ -882,6 +959,40 @@ struct Executor::Impl {
   }};
 
 namespace _ {  // (private)
+
+bool CrossThreadWakeable::tryEnqueue(const Executor& executor) {
+  auto lock = executor.impl->state.lockExclusive();
+  KJ_IF_SOME(loop, lock->loop) {
+    bool wakePending = lock->isDispatchNeeded();
+    lock->wakeables.add(*this);
+    if (!wakePending) {
+      KJ_ON_SCOPE_FAILURE(lock->wakeables.remove(*this));
+      loop.wake();
+    }
+    return true;
+  } else {
+    return false;
+  }
+}
+
+bool CrossThreadWakeable::tryDequeue(const Executor& executor) {
+  auto lock = executor.impl->state.lockExclusive();
+  KJ_IF_SOME(thread, lock->loopThread) {
+    KJ_REQUIRE((thread == ThreadId::current()), "must dequeue on the target event loop thread");
+  } else {
+    return false;
+  }
+
+  for (auto* queue: {&lock->wakeables, &executor.impl->readyWakeables}) {
+    for (auto& wakeable: *queue) {
+      if (&wakeable == this) {
+        queue->remove(wakeable);
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 XThreadEvent::XThreadEvent(
     ExceptionOrValue& result, const Executor& targetExecutor, EventLoop& loop,
@@ -1324,29 +1435,11 @@ void Executor::send(_::XThreadEvent& event, bool sync) const {
 }
 
 void Executor::wait() {
-  Vector<_::XThreadEvent*> eventsToCancelOutsideLock;
-  KJ_DEFER(impl->processAsyncCancellations(eventsToCancelOutsideLock));
-
-  auto lock = impl->state.lockExclusive();
-
-  lock.wait([](const Impl::State& state) {
-    return state.isDispatchNeeded();
-  });
-
-  lock->dispatchAll(eventsToCancelOutsideLock);
+  impl->dispatch(true);
 }
 
 bool Executor::poll() {
-  Vector<_::XThreadEvent*> eventsToCancelOutsideLock;
-  KJ_DEFER(impl->processAsyncCancellations(eventsToCancelOutsideLock));
-
-  auto lock = impl->state.lockExclusive();
-  if (lock->isDispatchNeeded()) {
-    lock->dispatchAll(eventsToCancelOutsideLock);
-    return true;
-  } else {
-    return false;
-  }
+  return impl->dispatch(false);
 }
 
 EventLoop& Executor::getLoop() const {
@@ -1896,6 +1989,9 @@ void EventLoop::setRunnable(bool runnable) {
 
 void EventLoop::enterScope() {
   KJ_REQUIRE(threadLocalEventLoop == nullptr, "This thread already has an EventLoop.");
+  KJ_IF_SOME(e, executor) {
+    e->impl->state.lockExclusive()->loopThread = ThreadId::current();
+  }
   threadLocalEventLoop = this;
 }
 
