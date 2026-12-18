@@ -313,6 +313,9 @@ class CapTableReader {
 public:
   virtual kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) = 0;
   // Extract the capability at the given index.  If the index is invalid, returns null.
+
+  virtual uint size() = 0;
+  // The number of capabilities in the table: every valid index is less than this.
 };
 
 class CapTableBuilder: public CapTableReader {
@@ -460,6 +463,46 @@ public:
 
   PointerReader imbue(CapTableReader* capTable) const;
   // Return a copy of this reader except using the given capability context.
+
+  // For handing this pointer to another reader of the same message in this process, such as
+  // capnp-rust, which then reads the message where it is. When getSegmentId() returns a segment
+  // id, the other reader must bounds-check every pointer it follows against the message's
+  // segments, charge what it reads with chargeRead(), and stop at the nesting limit, as this
+  // reader would. When getSegmentId() returns none:
+  // - If getLocation() is nullptr, this is a null pointer belonging to no message.
+  // - If getLocation() is non-null, this points into trusted memory (an unchecked root or a
+  //   compiled-in schema default value) and must be read unchecked without segment bounds checks
+  //   or read-limit charging, while still respecting getNestingLimit().
+
+  kj::Maybe<uint> getSegmentId() const;
+  // The id of the segment holding this pointer, or none if this pointer has no segment (a default
+  // null reader, an unchecked reader, or a pointer inside a schema default value).
+
+  inline const word* getLocation() const { return reinterpret_cast<const word*>(pointer); }
+  // The address of the wire pointer word itself, or nullptr for a default (null) reader. When
+  // getSegmentId() returns a segment id `segId`, this pointer lies within
+  // getMessageSegment(segId). The pointer remains valid for as long as the underlying message (or
+  // unchecked buffer / static schema default) backing this PointerReader remains alive and
+  // unmodified.
+
+  inline int getNestingLimit() const { return nestingLimit; }
+  // How many more levels of nesting may be followed from this pointer.
+
+  kj::ArrayPtr<const word> getMessageSegment(uint id) const;
+  // Segment `id` of this pointer's message, or an empty array if no such segment exists (or when
+  // getSegmentId() is none). The returned ArrayPtr borrows the message's segment memory and
+  // remains valid for as long as the underlying MessageReader/MessageBuilder and its backing
+  // segment storage remain alive and unmodified. For a message being built (BuilderArena), the
+  // returned array covers the segment's allocated capacity and may extend past the words in use
+  // into zeroed space. Looking up segments other than 0 and this pointer's own segment may
+  // acquire a mutex in ReaderArena, so callers should probe and cache segments per message rather
+  // than calling this on every far pointer.
+
+  bool chargeRead(uint64_t words) const;
+  // Charges `words` to the message's ReadLimiter, as this reader charges what it reads. Returns
+  // false if the limit is exceeded, after invoking Arena::reportReadLimitReached() (which throws
+  // for ReaderArena). No-op returning true when getSegmentId() is none or the limiter is unlimited
+  // (such as for BuilderArena or ReaderOptions with traversalLimitInWords == kj::maxValue).
 
   bool isCanonical(const word **readHead);
   // Validate this pointer's canonicity, subject to the conditions:

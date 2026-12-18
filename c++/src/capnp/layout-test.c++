@@ -409,6 +409,318 @@ TEST(WireFormat, NanPatching) {
   EXPECT_EQ(0x7ff8000000000000ull, mask(unmask<double>(0x7ff8000000000000ull, 0), 0));
 }
 
+TEST(WireFormat, PointerReaderAccessors_DefaultAndUnchecked) {
+  // Default (null) PointerReader has no segment, null location, and unlimited reads.
+  PointerReader nullReader;
+  EXPECT_TRUE(nullReader.getSegmentId() == kj::none);
+  EXPECT_EQ(nullptr, nullReader.getLocation());
+  EXPECT_EQ(0x7fffffff, nullReader.getNestingLimit());
+  EXPECT_EQ(0u, nullReader.getMessageSegment(0).size());
+  EXPECT_EQ(0u, nullReader.getMessageSegment(1).size());
+  EXPECT_TRUE(nullReader.chargeRead(0));
+  EXPECT_TRUE(nullReader.chargeRead(100));
+  EXPECT_TRUE(nullReader.chargeRead(kj::maxValue));
+
+  // Unchecked PointerReader has a non-null location, but still no segment.
+  AlignedData<2> data = {{
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef
+  }};
+  PointerReader unchecked = PointerReader::getRootUnchecked(data.words);
+  EXPECT_TRUE(unchecked.getSegmentId() == kj::none);
+  EXPECT_EQ(data.words, unchecked.getLocation());
+  EXPECT_EQ(0x7fffffff, unchecked.getNestingLimit());
+  EXPECT_EQ(0u, unchecked.getMessageSegment(0).size());
+  EXPECT_TRUE(unchecked.chargeRead(0));
+  EXPECT_TRUE(unchecked.chargeRead(100));
+  EXPECT_TRUE(unchecked.chargeRead(kj::maxValue));
+
+  // Accessing a pointer field past a struct's pointerCount yields a default (null) PointerReader.
+  StructReader structReader = unchecked.getStruct(nullptr);
+  PointerReader missingField = structReader.getPointerField(0 * POINTERS);
+  EXPECT_TRUE(missingField.getSegmentId() == kj::none);
+  EXPECT_EQ(nullptr, missingField.getLocation());
+  EXPECT_EQ(0u, missingField.getMessageSegment(0).size());
+  EXPECT_TRUE(missingField.chargeRead(100));
+
+  // Reading a null pointer via a schema default value yields a StructReader with no segment
+  // (trusted memory) and a decremented finite nesting limit; its pointer fields inherit both.
+  {
+    AlignedData<2> defaultStruct = {{
+      // Struct ref, offset = 0, dataSize = 0, pointerCount = 1
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+      // Pointer slot 0 (null pointer)
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    }};
+    MallocMessageBuilder emptyMsg;
+    emptyMsg.initRoot<AnyPointer>();
+    ReaderOptions options;
+    options.nestingLimit = 12;
+    SegmentArrayMessageReader reader(emptyMsg.getSegmentsForOutput(), options);
+    PointerReader root = PointerHelpers<AnyPointer>::getInternalReader(
+        reader.getRoot<AnyPointer>());
+
+    PointerReader defaultField = root.getStruct(defaultStruct.words).getPointerField(0 * POINTERS);
+    EXPECT_TRUE(defaultField.getSegmentId() == kj::none);
+    EXPECT_EQ(defaultStruct.words + 1, defaultField.getLocation());
+    EXPECT_EQ(11, defaultField.getNestingLimit());
+    EXPECT_EQ(0u, defaultField.getMessageSegment(0).size());
+    EXPECT_TRUE(defaultField.chargeRead(kj::maxValue));
+  }
+}
+
+TEST(WireFormat, PointerReaderAccessors_SingleAndMultiSegment) {
+  // Force each allocation into its own segment:
+  //   seg 0: root pointer
+  //   seg 1: root struct (1 word data, 1 pointer)
+  //   seg 2: child struct (1 word data, 1 pointer)
+  //   seg 3: grandchild struct (1 word data, 0 pointers)
+  MallocMessageBuilder message(0, AllocationStrategy::FIXED_SIZE);
+  PointerBuilder rootBuilder = PointerHelpers<AnyPointer>::getInternalBuilder(
+      message.getRoot<AnyPointer>());
+  StructBuilder rootStruct = rootBuilder.initStruct(StructSize(1 * WORDS, 1 * POINTERS));
+  StructBuilder childStruct = rootStruct.getPointerField(0 * POINTERS)
+      .initStruct(StructSize(1 * WORDS, 1 * POINTERS));
+  childStruct.getPointerField(0 * POINTERS).initStruct(StructSize(1 * WORDS, 0 * POINTERS));
+
+  auto outputSegments = message.getSegmentsForOutput();
+  ASSERT_EQ(4u, outputSegments.size());
+
+  // Check accessors on a PointerReader backed by a BuilderArena.
+  {
+    PointerReader root = rootBuilder.asReader();
+    EXPECT_EQ(0u, KJ_ASSERT_NONNULL(root.getSegmentId()));
+    EXPECT_EQ(outputSegments[0].begin(), root.getLocation());
+    EXPECT_EQ(kj::maxValue, root.getNestingLimit());
+    ASSERT_TRUE(root.getCapTable() != nullptr);
+    EXPECT_EQ(0u, root.getCapTable()->size());
+
+    for (uint i = 0; i < outputSegments.size(); ++i) {
+      auto seg = root.getMessageSegment(i);
+      EXPECT_EQ(outputSegments[i].begin(), seg.begin());
+      EXPECT_GE(seg.size(), outputSegments[i].size());
+    }
+    EXPECT_EQ(0u, root.getMessageSegment(outputSegments.size()).size());
+    EXPECT_EQ(0u, root.getMessageSegment(kj::maxValue).size());
+
+    PointerReader childPtr = root.getStruct(nullptr).getPointerField(0 * POINTERS);
+    EXPECT_EQ(1u, KJ_ASSERT_NONNULL(childPtr.getSegmentId()));
+    auto seg1 = childPtr.getMessageSegment(1);
+    EXPECT_GE(childPtr.getLocation(), seg1.begin());
+    EXPECT_LT(childPtr.getLocation(), seg1.end());
+    EXPECT_EQ(outputSegments[0].begin(), childPtr.getMessageSegment(0).begin());
+    EXPECT_EQ(outputSegments[2].begin(), childPtr.getMessageSegment(2).begin());
+    EXPECT_EQ(0u, childPtr.getMessageSegment(4).size());
+  }
+
+  // Check accessors on a PointerReader backed by a ReaderArena with custom ReaderOptions.
+  {
+    ReaderOptions options;
+    options.nestingLimit = 10;
+    options.traversalLimitInWords = 1000;
+    SegmentArrayMessageReader reader(outputSegments, options);
+
+    PointerReader root = PointerHelpers<AnyPointer>::getInternalReader(
+        reader.getRoot<AnyPointer>());
+    EXPECT_EQ(0u, KJ_ASSERT_NONNULL(root.getSegmentId()));
+    EXPECT_EQ(outputSegments[0].begin(), root.getLocation());
+    EXPECT_EQ(10, root.getNestingLimit());
+    ASSERT_TRUE(root.getCapTable() != nullptr);
+    EXPECT_EQ(0u, root.getCapTable()->size());
+
+    for (uint i = 0; i < outputSegments.size(); ++i) {
+      auto seg = root.getMessageSegment(i);
+      EXPECT_EQ(outputSegments[i].begin(), seg.begin());
+      EXPECT_EQ(outputSegments[i].size(), seg.size());
+    }
+    EXPECT_EQ(0u, root.getMessageSegment(outputSegments.size()).size());
+    EXPECT_EQ(0u, root.getMessageSegment(kj::maxValue).size());
+
+    // Entering each struct decrements the nesting limit and locates the child pointer in its
+    // own segment.
+    PointerReader childPtr = root.getStruct(nullptr).getPointerField(0 * POINTERS);
+    EXPECT_EQ(1u, KJ_ASSERT_NONNULL(childPtr.getSegmentId()));
+    EXPECT_EQ(9, childPtr.getNestingLimit());
+    EXPECT_GE(childPtr.getLocation(), outputSegments[1].begin());
+    EXPECT_LT(childPtr.getLocation(), outputSegments[1].end());
+    EXPECT_EQ(outputSegments[0].begin(), childPtr.getMessageSegment(0).begin());
+    EXPECT_EQ(outputSegments[1].begin(), childPtr.getMessageSegment(1).begin());
+    EXPECT_EQ(outputSegments[2].begin(), childPtr.getMessageSegment(2).begin());
+    EXPECT_EQ(0u, childPtr.getMessageSegment(4).size());
+
+    PointerReader grandchildPtr = childPtr.getStruct(nullptr).getPointerField(0 * POINTERS);
+    EXPECT_EQ(2u, KJ_ASSERT_NONNULL(grandchildPtr.getSegmentId()));
+    EXPECT_EQ(8, grandchildPtr.getNestingLimit());
+    EXPECT_GE(grandchildPtr.getLocation(), outputSegments[2].begin());
+    EXPECT_LT(grandchildPtr.getLocation(), outputSegments[2].end());
+
+    // Out-of-bounds pointer field on the grandchild struct yields a null PointerReader.
+    PointerReader missing = grandchildPtr.getStruct(nullptr).getPointerField(0 * POINTERS);
+    EXPECT_TRUE(missing.getSegmentId() == kj::none);
+    EXPECT_EQ(nullptr, missing.getLocation());
+  }
+}
+
+TEST(WireFormat, PointerReaderAccessors_ChargeRead) {
+  MallocMessageBuilder message;
+  PointerBuilder rootBuilder = PointerHelpers<AnyPointer>::getInternalBuilder(
+      message.getRoot<AnyPointer>());
+  rootBuilder.initStruct(StructSize(2 * WORDS, 0 * POINTERS));
+  auto segments = message.getSegmentsForOutput();
+
+  // Throwing ReaderArena: exact boundary, zero read, and failure on exceed.
+  {
+    ReaderOptions options;
+    options.traversalLimitInWords = 10;
+    SegmentArrayMessageReader reader(segments, options);
+    // MessageReader::getRoot() charges 2 words (once in getRootInternal() and once in
+    // PointerReader::getRoot()), leaving 8 words.
+    PointerReader root = PointerHelpers<AnyPointer>::getInternalReader(
+        reader.getRoot<AnyPointer>());
+
+    EXPECT_TRUE(root.chargeRead(0));
+    EXPECT_TRUE(root.chargeRead(3));
+    EXPECT_TRUE(root.chargeRead(5));
+    EXPECT_TRUE(root.chargeRead(0));
+    EXPECT_ANY_THROW(root.chargeRead(1));
+  }
+
+  // Large reads (> 2^29 words and max uint64_t) must execute in O(1) and not partially consume
+  // the ReadLimiter when rejected.
+  {
+    constexpr uint64_t LARGE_LIMIT = (1ull << 30) + 10;
+    ReaderOptions options;
+    options.traversalLimitInWords = LARGE_LIMIT;
+    SegmentArrayMessageReader reader(segments, options);
+    PointerReader root = PointerHelpers<AnyPointer>::getInternalReader(
+        reader.getRoot<AnyPointer>());
+
+    // Exceeds remaining limit (LARGE_LIMIT - 2); must throw without decrementing the limiter.
+    EXPECT_ANY_THROW(root.chargeRead(LARGE_LIMIT - 1));
+    EXPECT_ANY_THROW(root.chargeRead(kj::maxValue));
+    // Full remaining limit is still available.
+    EXPECT_TRUE(root.chargeRead(LARGE_LIMIT - 2));
+    EXPECT_TRUE(root.chargeRead(0));
+    EXPECT_ANY_THROW(root.chargeRead(1));
+  }
+
+  // chargeRead() shares the same ReadLimiter with normal C++ PointerReader reads.
+  {
+    ReaderOptions options;
+    // 2 words for getRoot() + 2 words for root struct = 4 words.
+    options.traversalLimitInWords = 4;
+    SegmentArrayMessageReader reader(segments, options);
+    PointerReader root = PointerHelpers<AnyPointer>::getInternalReader(
+        reader.getRoot<AnyPointer>());
+
+    EXPECT_TRUE(root.chargeRead(1));
+    // Only 1 word remains, so reading the 2-word struct now exceeds the limit.
+    EXPECT_ANY_THROW(root.getStruct(nullptr));
+  }
+
+  // BuilderArena and unlimited ReaderArena (traversalLimitInWords == kj::maxValue) stay
+  // unlimited even across repeated kj::maxValue charges and remain readable afterward.
+  {
+    PointerReader builderRoot = rootBuilder.asReader();
+    EXPECT_TRUE(builderRoot.chargeRead(0));
+    EXPECT_TRUE(builderRoot.chargeRead(1000));
+    EXPECT_TRUE(builderRoot.chargeRead(1ull << 40));
+    EXPECT_TRUE(builderRoot.chargeRead(kj::maxValue));
+    EXPECT_TRUE(builderRoot.chargeRead(kj::maxValue));
+    EXPECT_EQ(2 * WORDS, builderRoot.getStruct(nullptr).getDataSectionSize() / BITS_PER_WORD);
+  }
+  {
+    ReaderOptions options;
+    options.traversalLimitInWords = kj::maxValue;
+    SegmentArrayMessageReader reader(segments, options);
+    PointerReader root = PointerHelpers<AnyPointer>::getInternalReader(
+        reader.getRoot<AnyPointer>());
+    EXPECT_TRUE(root.chargeRead(kj::maxValue));
+    EXPECT_TRUE(root.chargeRead(kj::maxValue));
+    EXPECT_EQ(2 * WORDS, root.getStruct(nullptr).getDataSectionSize() / BITS_PER_WORD);
+  }
+
+  // Non-throwing custom Arena: chargeRead() invokes reportReadLimitReached() and returns false
+  // without decrementing the limiter.
+  {
+    class NonThrowingArena final: public Arena {
+    public:
+      explicit NonThrowingArena(kj::ArrayPtr<const word> seg, uint64_t limit)
+          : readLimiter(bounded(limit) * WORDS),
+            segment(this, SegmentId(0), seg.begin(),
+                    assumeBits<SEGMENT_WORD_COUNT_BITS>(seg.size()) * WORDS,
+                    &readLimiter) {}
+
+      SegmentReader* tryGetSegment(SegmentId id) override {
+        return id == SegmentId(0) ? &segment : nullptr;
+      }
+
+      void reportReadLimitReached() override {
+        ++limitReachedCount;
+      }
+
+      SegmentReader* getSegment0() { return &segment; }
+      uint limitReachedCount = 0;
+
+    private:
+      ReadLimiter readLimiter;
+      SegmentReader segment;
+    };
+
+    NonThrowingArena arena(segments[0], 10);
+    // PointerReader::getRoot() charges 1 word, leaving 9 words.
+    PointerReader root = PointerReader::getRoot(
+        arena.getSegment0(), nullptr, segments[0].begin(), 64);
+
+    EXPECT_TRUE(root.chargeRead(4));
+    EXPECT_EQ(0u, arena.limitReachedCount);
+
+    EXPECT_FALSE(root.chargeRead(6));
+    EXPECT_EQ(1u, arena.limitReachedCount);
+
+    EXPECT_FALSE(root.chargeRead(1ull << 40));
+    EXPECT_EQ(2u, arena.limitReachedCount);
+
+    // Failed charges must not have consumed the remaining 5 words.
+    EXPECT_TRUE(root.chargeRead(5));
+    EXPECT_EQ(2u, arena.limitReachedCount);
+
+    EXPECT_TRUE(root.chargeRead(0));
+    EXPECT_EQ(2u, arena.limitReachedCount);
+
+    EXPECT_FALSE(root.chargeRead(1));
+    EXPECT_EQ(3u, arena.limitReachedCount);
+
+    // Unreading on a finite ReadLimiter must clamp below kj::maxValue so it can never promote a
+    // finite limiter to the "unlimited" sentinel.
+    constexpr uint64_t MAX_FINITE = static_cast<uint64_t>(kj::maxValue) - 1;
+    NonThrowingArena nearMaxArena(segments[0], MAX_FINITE);
+    PointerReader nearMaxRoot = PointerReader::getRoot(
+        nearMaxArena.getSegment0(), nullptr, segments[0].begin(), 64);
+    // Remaining limit is MAX_FINITE - 1. Unreading 1 reaches MAX_FINITE; unreading more (including
+    // amounts that would hit kj::maxValue or overflow) clamps at MAX_FINITE.
+    nearMaxArena.getSegment0()->unread(bounded(1ull) * WORDS);
+    nearMaxArena.getSegment0()->unread(bounded(1ull) * WORDS);
+    nearMaxArena.getSegment0()->unread(bounded(static_cast<uint64_t>(kj::maxValue)) * WORDS);
+
+    EXPECT_FALSE(nearMaxRoot.chargeRead(kj::maxValue));
+    EXPECT_EQ(1u, nearMaxArena.limitReachedCount);
+    EXPECT_TRUE(nearMaxRoot.chargeRead(MAX_FINITE));
+    EXPECT_EQ(1u, nearMaxArena.limitReachedCount);
+    EXPECT_FALSE(nearMaxRoot.chargeRead(1));
+    EXPECT_EQ(2u, nearMaxArena.limitReachedCount);
+
+    // Unreading on an unlimited ReadLimiter leaves it unlimited.
+    NonThrowingArena unlimitedArena(segments[0], kj::maxValue);
+    PointerReader unlimitedRoot = PointerReader::getRoot(
+        unlimitedArena.getSegment0(), nullptr, segments[0].begin(), 64);
+    unlimitedArena.getSegment0()->unread(bounded(100ull) * WORDS);
+    EXPECT_TRUE(unlimitedRoot.chargeRead(kj::maxValue));
+    EXPECT_TRUE(unlimitedRoot.chargeRead(kj::maxValue));
+    EXPECT_EQ(0u, unlimitedArena.limitReachedCount);
+  }
+}
+
 }  // namespace
 }  // namespace _ (private)
 }  // namespace capnp

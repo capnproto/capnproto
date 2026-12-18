@@ -2306,6 +2306,105 @@ KJ_TEST("servers can be refcounted") {
   }
 }
 
+KJ_TEST("CapTableReader::size() across cap table implementations") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  int callCount = 0;
+  auto makeClient = [&]() -> test::TestInterface::Client {
+    return kj::heap<TestInterfaceImpl>(callCount);
+  };
+
+  // DummyCapTableReader (default cap table on an unimbued MessageReader).
+  {
+    MallocMessageBuilder emptyMsg;
+    emptyMsg.initRoot<AnyPointer>();
+    SegmentArrayMessageReader reader(emptyMsg.getSegmentsForOutput());
+    auto ptr = PointerHelpers<AnyPointer>::getInternalReader(reader.getRoot<AnyPointer>());
+    KJ_ASSERT(ptr.getCapTable() != nullptr);
+    KJ_EXPECT(ptr.getCapTable()->size() == 0);
+  }
+
+  // BuilderArena::LocalCapTable (default cap table on an unimbued MessageBuilder).
+  {
+    MallocMessageBuilder builder;
+    auto root = builder.initRoot<AnyPointer>();
+    auto ptrBuilder = PointerHelpers<AnyPointer>::getInternalBuilder(kj::mv(root));
+    auto* capTable = ptrBuilder.getCapTable();
+    KJ_ASSERT(capTable != nullptr);
+    KJ_EXPECT(capTable->size() == 0);
+
+    auto capList = builder.getRoot<AnyPointer>().initAs<List<test::TestInterface>>(2);
+    capList.set(0, makeClient());
+    KJ_EXPECT(capTable->size() == 1);
+    capList.set(1, makeClient());
+    KJ_EXPECT(capTable->size() == 2);
+
+    // Dropping a cap clears the slot without shrinking the table.
+    capList.set(0, nullptr);
+    KJ_EXPECT(capTable->size() == 2);
+    KJ_EXPECT(capTable->extractCap(0) == kj::none);
+    KJ_EXPECT(capTable->extractCap(1) != kj::none);
+    KJ_EXPECT(capTable->extractCap(2) == kj::none);
+
+    // PointerReader from the same builder sees the same LocalCapTable.
+    auto ptrReader = PointerHelpers<AnyPointer>::getInternalReader(
+        builder.getRoot<AnyPointer>().asReader());
+    KJ_ASSERT(ptrReader.getCapTable() != nullptr);
+    KJ_EXPECT(ptrReader.getCapTable()->size() == 2);
+  }
+
+  // BuilderCapabilityTable.
+  {
+    MallocMessageBuilder builder;
+    BuilderCapabilityTable capTable;
+    auto root = capTable.imbue(builder.initRoot<AnyPointer>());
+    auto* tablePtr = PointerHelpers<AnyPointer>::getInternalBuilder(
+        AnyPointer::Builder(root)).getCapTable();
+    KJ_ASSERT(tablePtr != nullptr);
+    KJ_EXPECT(tablePtr->size() == 0);
+
+    auto capList = root.initAs<List<test::TestInterface>>(2);
+    capList.set(0, makeClient());
+    KJ_EXPECT(tablePtr->size() == 1);
+    capList.set(1, makeClient());
+    KJ_EXPECT(tablePtr->size() == 2);
+
+    capList.set(0, nullptr);
+    KJ_EXPECT(tablePtr->size() == 2);
+    KJ_EXPECT(tablePtr->extractCap(0) == kj::none);
+    KJ_EXPECT(tablePtr->extractCap(1) != kj::none);
+    KJ_EXPECT(tablePtr->extractCap(2) == kj::none);
+  }
+
+  // ReaderCapabilityTable (empty and non-empty with gaps).
+  {
+    MallocMessageBuilder msg;
+    msg.initRoot<AnyPointer>();
+    SegmentArrayMessageReader reader(msg.getSegmentsForOutput());
+
+    ReaderCapabilityTable emptyTable(nullptr);
+    auto emptyRoot = emptyTable.imbue(reader.getRoot<AnyPointer>());
+    auto emptyPtr = PointerHelpers<AnyPointer>::getInternalReader(emptyRoot);
+    KJ_ASSERT(emptyPtr.getCapTable() != nullptr);
+    KJ_EXPECT(emptyPtr.getCapTable()->size() == 0);
+
+    auto caps = kj::heapArray<kj::Maybe<kj::Rc<ClientHook>>>(3);
+    caps[0] = ClientHook::from(makeClient());
+    caps[1] = kj::none;
+    caps[2] = ClientHook::from(makeClient());
+    ReaderCapabilityTable populatedTable(kj::mv(caps));
+    auto populatedRoot = populatedTable.imbue(reader.getRoot<AnyPointer>());
+    auto populatedPtr = PointerHelpers<AnyPointer>::getInternalReader(populatedRoot);
+    KJ_ASSERT(populatedPtr.getCapTable() != nullptr);
+    KJ_EXPECT(populatedPtr.getCapTable()->size() == 3);
+    KJ_EXPECT(populatedPtr.getCapTable()->extractCap(0) != kj::none);
+    KJ_EXPECT(populatedPtr.getCapTable()->extractCap(1) == kj::none);
+    KJ_EXPECT(populatedPtr.getCapTable()->extractCap(2) != kj::none);
+    KJ_EXPECT(populatedPtr.getCapTable()->extractCap(3) == kj::none);
+  }
+}
+
 }  // namespace
 }  // namespace _
 }  // namespace capnp

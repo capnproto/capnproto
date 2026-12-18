@@ -687,6 +687,7 @@ private:
   kj::Array<kj::Maybe<kj::Rc<ClientHook>>> table;
 
   kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override;
+  uint size() override { return table.size(); }
 };
 
 class BuilderCapabilityTable: private _::CapTableBuilder {
@@ -710,6 +711,7 @@ private:
   kj::Vector<kj::Maybe<kj::Rc<ClientHook>>> table;
 
   kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override;
+  uint size() override { return table.size(); }
   uint injectCap(kj::Rc<ClientHook> cap) override;
   void dropCap(uint index) override;
 };
