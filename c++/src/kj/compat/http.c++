@@ -812,7 +812,7 @@ HttpHeaders::HttpHeaders(HttpHeaders&& other) noexcept
   takeIndexed(other);
 }
 
-HttpHeaders& HttpHeaders::operator=(HttpHeaders&& other) noexcept {
+HttpHeaders& HttpHeaders::operator=(HttpHeaders&& other) {
   if (this != &other) {
     table = other.table;
     ownedStrings = kj::mv(other.ownedStrings);
