@@ -22,7 +22,6 @@ cc_library(
         "json.capnp.h",
         "json.h",
     ],
-    include_prefix = "capnp/compat",
     visibility = ["//visibility:public"],
     deps = [
         "//src/capnp",
@@ -37,7 +36,6 @@ cc_library(
     hdrs = [
         "json-rpc.h",
     ],
-    include_prefix = "capnp/compat",
     visibility = ["//visibility:public"],
     deps = [
         ":json-rpc_capnp",
@@ -50,7 +48,6 @@ cc_capnp_library(
     srcs = [
         "json-rpc.capnp",
     ],
-    include_prefix = "capnp/compat",
     src_prefix = "src",
     visibility = ["//visibility:public"],
 )
@@ -70,7 +67,6 @@ rust_capnp_library(
 cc_capnp_library(
     name = "byte-stream_capnp",
     srcs = ["byte-stream.capnp"],
-    include_prefix = "capnp/compat",
     src_prefix = "src",
     visibility = ["//visibility:public"],
 )
@@ -92,7 +88,6 @@ cc_capnp_library(
     srcs = [
         "json-test.capnp",
     ],
-    include_prefix = "capnp/compat",
     src_prefix = "src",
     visibility = ["//visibility:public"],
 )
@@ -100,14 +95,12 @@ cc_capnp_library(
 cc_capnp_library(
     name = "json-bench_capnp",
     srcs = ["json-bench.capnp"],
-    include_prefix = "capnp/compat",
     src_prefix = "src",
 )
 
 cc_capnp_library(
     name = "http-over-capnp_capnp",
     srcs = ["http-over-capnp.capnp"],
-    include_prefix = "capnp/compat",
     src_prefix = "src",
     visibility = ["//visibility:public"],
     deps = [":byte-stream_capnp"],
@@ -123,7 +116,6 @@ cc_library(
         "byte-stream.h",
         "http-over-capnp.h",
     ],
-    include_prefix = "capnp/compat",
     visibility = ["//visibility:public"],
     deps = [
         ":http-over-capnp_capnp",
@@ -152,7 +144,6 @@ cc_library(
     hdrs = [
         "websocket-rpc.h",
     ],
-    include_prefix = "capnp/compat",
     visibility = ["//visibility:public"],
     deps = [
         "//src/capnp",
