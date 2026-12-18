@@ -360,7 +360,7 @@ public:
 
   KJ_DISALLOW_COPY(HttpHeaders);
   HttpHeaders(HttpHeaders&& other) noexcept;
-  HttpHeaders& operator=(HttpHeaders&& other) noexcept;
+  HttpHeaders& operator=(HttpHeaders&& other);
   // The moved-from object is left empty.
 
   size_t size() const;
