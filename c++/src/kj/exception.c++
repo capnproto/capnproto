@@ -1255,7 +1255,8 @@ Exception::Exception(Type type, String file, int line, String description) noexc
 Exception Exception::clone() const noexcept {
   Exception copy(storage->type, storage->file, storage->line, heapString(storage->description));
 
-  if (storage->ownFile != nullptr) {
+  // An allocated empty filename still needs a copy; String compares equal to nullptr if empty.
+  if (storage->ownFile.begin() != nullptr) {
     copy.storage->ownFile = heapString(storage->ownFile);
     copy.storage->file = trimSourceFilename(copy.storage->ownFile).cStr();
   }
@@ -1284,6 +1285,10 @@ Exception::~Exception() noexcept {}
 
 Exception::Context::Context(const Context& other) noexcept
     : file(other.file), line(other.line), description(str(other.description)) {
+  if (other.ownFile.begin() != nullptr) {
+    ownFile = heapString(other.ownFile);
+    file = ownFile.cStr();
+  }
   KJ_IF_SOME(n, other.next) {
     next = heap(*n);
   }
@@ -1291,6 +1296,10 @@ Exception::Context::Context(const Context& other) noexcept
 
 void Exception::wrapContext(const char* file, int line, String&& description) {
   storage->context = heap<Context>(file, line, mv(description), mv(storage->context));
+}
+
+void Exception::wrapContext(String&& file, int line, String&& description) {
+  storage->context = heap<Context>(mv(file), line, mv(description), mv(storage->context));
 }
 
 void Exception::extendTrace(uint ignoreCount, uint limit) {

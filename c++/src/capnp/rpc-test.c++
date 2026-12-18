@@ -1957,6 +1957,10 @@ KJ_TEST("abort with invalid exception type") {
   // Verify the abort response has a valid (clamped) exception type.
   auto responseException = reply->getBody().getAs<rpc::Message>().getAbort();
   KJ_EXPECT(responseException.getType() == rpc::Exception::Type::FAILED);
+  auto details = responseException.getDetails();
+  KJ_ASSERT(details.size() == 1);
+  KJ_EXPECT(details[0].getDetailId() == rpc::Exception::REMOTE_DETAIL_ID);
+  KJ_EXPECT(details[0].hasData() && details[0].getData().size() == 0);
 
   // Connection should then close.
   KJ_EXPECT(conn->receiveIncomingMessage().wait(context.waitScope) == kj::none);
@@ -2033,11 +2037,12 @@ KJ_TEST("method throws exception") {
   }).wait(context.waitScope);
 
   auto& exception = KJ_ASSERT_NONNULL(maybeException);
-  KJ_EXPECT(exception.getDescription() == "remote exception: test exception");
+  KJ_EXPECT(exception.getDescription() == "test exception");
   KJ_EXPECT(exception.getRemoteTrace() == nullptr);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(exception.getDetail(rpc::Exception::REMOTE_DETAIL_ID)).size() == 0);
 }
 
-KJ_TEST("method throws exception won't redundantly add remote exception prefix") {
+KJ_TEST("RPC preserves the description and a single remote marker when forwarding") {
   TestContext context;
 
   auto client = context.connect().getTestMoreStuffRequest().send().getCap();
@@ -2050,6 +2055,8 @@ KJ_TEST("method throws exception won't redundantly add remote exception prefix")
 
   auto& exception = KJ_ASSERT_NONNULL(maybeException);
   KJ_EXPECT(exception.getDescription() == "remote exception: test exception");
+  KJ_EXPECT(exception.getDetails().size() == 1);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(exception.getDetail(rpc::Exception::REMOTE_DETAIL_ID)).size() == 0);
   KJ_EXPECT(exception.getRemoteTrace() == nullptr);
 }
 
@@ -2069,11 +2076,11 @@ KJ_TEST("method throws exception with trace encoder") {
   }).wait(context.waitScope);
 
   auto& exception = KJ_ASSERT_NONNULL(maybeException);
-  KJ_EXPECT(exception.getDescription() == "remote exception: test exception");
+  KJ_EXPECT(exception.getDescription() == "test exception");
   KJ_EXPECT(exception.getRemoteTrace() == "trace for test exception");
 }
 
-KJ_TEST("method throws exception with detail") {
+KJ_TEST("RPC preserves structured context and details without forwarding a private trace") {
   TestContext context;
 
   auto client = context.connect().getTestMoreStuffRequest().send().getCap();
@@ -2085,8 +2092,11 @@ KJ_TEST("method throws exception with detail") {
   }).wait(context.waitScope);
 
   auto& exception = KJ_ASSERT_NONNULL(maybeException);
-  KJ_EXPECT(exception.getDescription() == "remote exception: test exception");
+  KJ_EXPECT(exception.getDescription() == "test exception");
   KJ_EXPECT(exception.getRemoteTrace() == nullptr);
+  auto& frame = KJ_ASSERT_NONNULL(exception.getContext());
+  KJ_EXPECT(kj::StringPtr(frame.file) == "caller.cc");
+  KJ_EXPECT(frame.line == 7 && frame.description == "writing");
   auto detail = KJ_ASSERT_NONNULL(exception.getDetail(1));
   KJ_EXPECT(kj::str(detail.asChars()) == "foo");
 }
