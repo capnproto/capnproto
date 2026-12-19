@@ -28,7 +28,7 @@ namespace capnp {
 
 TwoPartyVatNetwork::TwoPartyVatNetwork(
     kj::OneOf<MessageStream*, kj::Own<MessageStream>>&& stream,
-    uint maxFdsPerMessage,
+    kj::Maybe<uint> maxFdsPerMessage,
     rpc::twoparty::Side side,
     ReaderOptions receiveOptions,
     const kj::MonotonicClock& clock)
@@ -53,7 +53,7 @@ TwoPartyVatNetwork::TwoPartyVatNetwork(
 TwoPartyVatNetwork::TwoPartyVatNetwork(capnp::MessageStream& stream,
                    rpc::twoparty::Side side, ReaderOptions receiveOptions,
                    const kj::MonotonicClock& clock)
-  : TwoPartyVatNetwork(stream, 0, side, receiveOptions, clock) {}
+  : TwoPartyVatNetwork(&stream, kj::none, side, receiveOptions, clock) {}
 
 TwoPartyVatNetwork::TwoPartyVatNetwork(
     capnp::MessageStream& stream,
@@ -69,7 +69,7 @@ TwoPartyVatNetwork::TwoPartyVatNetwork(kj::AsyncIoStream& stream, rpc::twoparty:
     : TwoPartyVatNetwork(
           kj::Own<MessageStream>(kj::heap<BufferedMessageStream>(
               stream, IncomingRpcMessage::getShortLivedCallback())),
-          0, side, receiveOptions, clock) {}
+          kj::none, side, receiveOptions, clock) {}
 
 TwoPartyVatNetwork::TwoPartyVatNetwork(kj::AsyncCapabilityStream& stream, uint maxFdsPerMessage,
                                        rpc::twoparty::Side side, ReaderOptions receiveOptions,
@@ -143,7 +143,7 @@ public:
   }
 
   void setFds(kj::Array<int> fds) override {
-    if (network.maxFdsPerMessage > 0) {
+    if (network.maxFdsPerMessage != kj::none) {
       this->fds = kj::mv(fds);
     }
   }
@@ -317,8 +317,10 @@ kj::Promise<kj::Maybe<kj::Own<IncomingRpcMessage>>> TwoPartyVatNetwork::receiveI
     }
 
     kj::Array<kj::OwnFd> fdSpace = nullptr;
-    if(maxFdsPerMessage > 0) {
-      fdSpace = kj::heapArray<kj::OwnFd>(maxFdsPerMessage);
+    KJ_IF_SOME(limit, maxFdsPerMessage) {
+      if (limit > 0) {
+        fdSpace = kj::heapArray<kj::OwnFd>(limit);
+      }
     }
     auto promise = readCanceler.wrap(getStream().tryReadMessage(fdSpace, receiveOptions));
     return promise.then([fdSpace = kj::mv(fdSpace)]

@@ -645,6 +645,43 @@ KJ_TEST("FD per message limit") {
             == "foo");
 }
 
+KJ_TEST("FD per message limit of zero applies only to incoming messages") {
+  auto io = kj::setupAsyncIo();
+
+  int callCount = 0;
+  int handleCount = 0;
+  TwoPartyServer server(kj::heap<TestMoreStuffImpl>(callCount, handleCount));
+  auto pipe = io.provider->newCapabilityPipe();
+  server.accept(kj::mv(pipe.ends[0]), 2);
+  TwoPartyClient client(*pipe.ends[1], 0);
+
+  auto cap = client.bootstrap().castAs<test::TestMoreStuff>();
+
+  int pipeFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in1(pipeFds[0]);
+  kj::OwnFd out1(pipeFds[1]);
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in2(pipeFds[0]);
+  kj::OwnFd out2(pipeFds[1]);
+
+  {
+    auto req = cap.writeToFdRequest();
+    req.setFdCap1(kj::heap<TestFdCap>(kj::mv(out1)));
+    req.setFdCap2(kj::heap<TestFdCap>(kj::mv(out2)));
+
+    // The server receives both of the client's FDs, but the client doesn't receive the server's.
+    auto response = req.send().wait(io.waitScope);
+    KJ_EXPECT(response.getSecondFdPresent());
+    KJ_EXPECT(response.getFdCap3().getFd().wait(io.waitScope) == kj::none);
+  }
+
+  KJ_EXPECT(io.lowLevelProvider->wrapInputFd(kj::mv(in1))->readAllText().wait(io.waitScope)
+            == "foo");
+  KJ_EXPECT(io.lowLevelProvider->wrapInputFd(kj::mv(in2))->readAllText().wait(io.waitScope)
+            == "bar");
+}
+
 class FdWriteGate final: public MessageStream {
   // A MessageStream which holds back the first message that has FDs attached until the test
   // releases it, then reports what that FD referred to at the moment it was finally written. This
