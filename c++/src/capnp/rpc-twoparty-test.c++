@@ -45,6 +45,7 @@
 #include <mswsock.h>
 #include <kj/windows-sanity.h>
 #else
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #endif
@@ -791,6 +792,156 @@ KJ_TEST("attached FD outlives a capability dropped before the message is written
   wroteFd.promise.wait(io.waitScope);
   KJ_EXPECT(gate.statSucceeded);
   KJ_EXPECT((gate.mode & S_IFMT) == S_IFSOCK, gate.mode);
+}
+
+class BorrowedFdCap final: public test::TestInterface::Server {
+  // Capability whose file descriptor is owned by the test. If constructed with a promise, the
+  // capability is itself a promise, which resolves to that promise's result.
+
+public:
+  explicit BorrowedFdCap(int fd): fd(fd) {}
+  BorrowedFdCap(int fd, kj::Promise<Capability::Client> resolution)
+      : fd(fd), resolution(kj::mv(resolution)) {}
+
+  kj::Maybe<int> getFd() override { return fd; }
+
+  kj::Maybe<kj::Promise<Capability::Client>> shortenPath() override {
+    return kj::mv(resolution);
+  }
+
+private:
+  int fd;
+  kj::Maybe<kj::Promise<Capability::Client>> resolution;
+};
+
+class FdReceiver final: public test::TestPipeline::Server {
+  // getCap() returns a capability with the given FD attached. testPointers() records, for each
+  // capability in `list`, whether it has an FD.
+
+public:
+  FdReceiver(int fd, kj::Vector<bool>& hasFd): fd(fd), hasFd(hasFd) {}
+
+  kj::Promise<void> getCap(GetCapContext context) override {
+    context.getResults().initOutBox().setCap(kj::heap<BorrowedFdCap>(fd));
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> testPointers(TestPointersContext context) override {
+    for (auto cap: context.getParams().getList()) {
+      auto capFd = co_await cap.getFd();
+      hasFd.add(capFd != kj::none);
+    }
+  }
+
+private:
+  int fd;
+  kj::Vector<bool>& hasFd;
+};
+
+KJ_TEST("capabilities beyond the maximum number of FDs in a message are sent without FDs") {
+  // The receiving end gets a new FD for each capability, which could exceed the default limit on
+  // open files on some systems.
+  struct rlimit limit;
+  KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &limit));
+  if (limit.rlim_cur < 1024) {
+    limit.rlim_cur = kj::min(limit.rlim_max, rlim_t(1024));
+    KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limit));
+  }
+
+  auto io = kj::setupAsyncIo();
+
+  int pipeFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in(pipeFds[0]);
+  kj::OwnFd out(pipeFds[1]);
+
+  static constexpr uint CAP_COUNT = 300;
+  static constexpr uint MAX_FDS = 253;
+
+  kj::Vector<bool> hasFd;
+  auto pipe = io.provider->newCapabilityPipe();
+  TwoPartyServer server(kj::heap<FdReceiver>(out, hasFd));
+  server.accept(kj::mv(pipe.ends[0]), CAP_COUNT);
+  TwoPartyClient client(*pipe.ends[1], 1);
+  auto cap = client.bootstrap().castAs<test::TestPipeline>();
+
+  auto req = cap.testPointersRequest();
+  auto list = req.initList(CAP_COUNT);
+  for (auto i: kj::zeroTo(CAP_COUNT)) {
+    list.set(i, kj::heap<BorrowedFdCap>(out));
+  }
+  req.send().wait(io.waitScope);
+
+  KJ_ASSERT(hasFd.size() == CAP_COUNT);
+  for (auto i: kj::zeroTo(CAP_COUNT)) {
+    KJ_EXPECT(hasFd[i] == (i < MAX_FDS), i);
+  }
+}
+
+KJ_TEST("FDs aren't attached to capabilities hosted by the receiver") {
+  auto io = kj::setupAsyncIo();
+
+  int pipeFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in(pipeFds[0]);
+  kj::OwnFd out(pipeFds[1]);
+
+  kj::Vector<bool> hasFd;
+  auto pipe = io.provider->newCapabilityPipe();
+  TwoPartyServer server(kj::heap<FdReceiver>(out, hasFd));
+  server.accept(kj::mv(pipe.ends[0]), 1);
+  TwoPartyClient client(*pipe.ends[1], 1);
+  auto cap = client.bootstrap().castAs<test::TestPipeline>();
+
+  auto serverCap = cap.getCapRequest().send().wait(io.waitScope).getOutBox().getCap();
+  KJ_EXPECT(serverCap.getFd().wait(io.waitScope) != kj::none);
+
+  // The server accepts only one FD per message, so it gets the second capability's FD only if none
+  // was sent along with its own capability.
+  auto req = cap.testPointersRequest();
+  auto list = req.initList(2);
+  list.set(0, serverCap);
+  list.set(1, kj::heap<BorrowedFdCap>(out));
+  req.send().wait(io.waitScope);
+
+  KJ_ASSERT(hasFd.size() == 2);
+  KJ_EXPECT(hasFd[0]);
+  KJ_EXPECT(hasFd[1]);
+}
+
+KJ_TEST("promise's FD is attached when it resolves") {
+  auto io = kj::setupAsyncIo();
+
+  int pipeFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in(pipeFds[0]);
+  kj::OwnFd out(pipeFds[1]);
+
+  kj::Vector<bool> hasFd;
+  auto pipe = io.provider->newCapabilityPipe();
+  TwoPartyServer server(kj::heap<FdReceiver>(out, hasFd));
+  server.accept(kj::mv(pipe.ends[0]), 1);
+  TwoPartyClient client(*pipe.ends[1], 1);
+  auto cap = client.bootstrap().castAs<test::TestPipeline>();
+
+  auto paf = kj::newPromiseAndFulfiller<Capability::Client>();
+
+  // The server accepts only one FD per message, so it gets the second capability's FD only if none
+  // was sent along with the unresolved promise.
+  auto req = cap.testPointersRequest();
+  auto list = req.initList(2);
+  list.set(0, kj::heap<BorrowedFdCap>(out, kj::mv(paf.promise)));
+  list.set(1, kj::heap<BorrowedFdCap>(out));
+  auto promise = req.send();
+  KJ_EXPECT(!promise.poll(io.waitScope));
+
+  // The `Resolve` message carries the FD of the promise's resolution.
+  paf.fulfiller->fulfill(kj::heap<BorrowedFdCap>(out));
+  promise.wait(io.waitScope);
+
+  KJ_ASSERT(hasFd.size() == 2);
+  KJ_EXPECT(hasFd[0]);
+  KJ_EXPECT(hasFd[1]);
 }
 #endif  // !_WIN32 && !__CYGWIN__
 
