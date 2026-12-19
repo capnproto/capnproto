@@ -758,6 +758,100 @@ KJ_TEST("FDs aren't sent when no limit was given") {
   KJ_EXPECT(io.lowLevelProvider->wrapInputFd(kj::mv(in))->readAllText().wait(io.waitScope) == "");
 }
 
+class FdExchanger final: public test::TestMoreStuff::Server {
+  // writeToFd() checks that `fdCap1` arrived without an FD, and returns `fdCap3` with one.
+
+public:
+  kj::Promise<void> writeToFd(WriteToFdContext context) override {
+    KJ_EXPECT(co_await context.getParams().getFdCap1().getFd() == kj::none);
+
+    int pipeFds[2]{};
+    KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+    kj::OwnFd in(pipeFds[0]);
+    context.getResults().setFdCap3(kj::heap<TestFdCap>(kj::OwnFd(pipeFds[1])));
+  }
+};
+
+void expectNoFdsExchanged(kj::AsyncIoContext& io, test::TestMoreStuff::Client cap) {
+  // Calls FdExchanger::writeToFd(), and checks that neither side received the other's FD.
+
+  int pipeFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in(pipeFds[0]);
+
+  auto req = cap.writeToFdRequest();
+  req.setFdCap1(kj::heap<TestFdCap>(kj::OwnFd(pipeFds[1])));
+  auto response = req.send().wait(io.waitScope);
+  KJ_EXPECT(response.getFdCap3().getFd().wait(io.waitScope) == kj::none);
+}
+
+class SingleConnectionReceiver final: public kj::ConnectionReceiver {
+  // Accepts `connection`, then never accepts another.
+
+public:
+  explicit SingleConnectionReceiver(kj::Own<kj::AsyncIoStream> connection)
+      : connection(kj::mv(connection)) {}
+
+  kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
+    KJ_IF_SOME(c, connection) {
+      auto result = kj::mv(c);
+      connection = kj::none;
+      return kj::mv(result);
+    }
+    return kj::NEVER_DONE;
+  }
+
+  uint getPort() override { return 0; }
+
+private:
+  kj::Maybe<kj::Own<kj::AsyncIoStream>> connection;
+};
+
+KJ_TEST("FdTransferPolicy::disabled() neither sends nor accepts FDs") {
+  auto io = kj::setupAsyncIo();
+
+  auto test = [&](FdTransferPolicy clientPolicy, FdTransferPolicy serverPolicy) {
+    {
+      TwoPartyServer server(kj::heap<FdExchanger>());
+      auto pipe = io.provider->newCapabilityPipe();
+      server.accept(kj::mv(pipe.ends[0]), serverPolicy);
+      TwoPartyClient client(*pipe.ends[1], clientPolicy);
+      expectNoFdsExchanged(io, client.bootstrap().castAs<test::TestMoreStuff>());
+    }
+
+    {
+      // The same, with a listener, and a client that exports a bootstrap capability.
+      TwoPartyServer server(kj::heap<FdExchanger>());
+      auto pipe = io.provider->newCapabilityPipe();
+      SingleConnectionReceiver listener(kj::mv(pipe.ends[0]));
+      auto listenTask = server.listenCapStreamReceiver(listener, serverPolicy);
+      TwoPartyClient client(*pipe.ends[1], clientPolicy, nullptr);
+      expectNoFdsExchanged(io, client.bootstrap().castAs<test::TestMoreStuff>());
+    }
+
+    {
+      // The same, with message streams that can carry FDs.
+      auto pipe = io.provider->newCapabilityPipe();
+      AsyncCapabilityMessageStream serverStream(*pipe.ends[0]);
+      AsyncCapabilityMessageStream clientStream(*pipe.ends[1]);
+      TwoPartyVatNetwork serverNetwork(serverStream, serverPolicy, rpc::twoparty::Side::SERVER);
+      TwoPartyVatNetwork clientNetwork(clientStream, clientPolicy, rpc::twoparty::Side::CLIENT);
+      auto rpcServer = makeRpcServer(serverNetwork, kj::heap<FdExchanger>());
+      auto rpcClient = makeRpcClient(clientNetwork);
+
+      MallocMessageBuilder vatIdMessage(8);
+      auto vatId = vatIdMessage.initRoot<rpc::twoparty::VatId>();
+      vatId.setSide(rpc::twoparty::Side::SERVER);
+      expectNoFdsExchanged(io, rpcClient.bootstrap(vatId).castAs<test::TestMoreStuff>());
+    }
+  };
+
+  // It's enough for one side to disable FD passing.
+  test(FdTransferPolicy::disabled(), 1);
+  test(1, FdTransferPolicy::disabled());
+  test(FdTransferPolicy::disabled(), FdTransferPolicy::disabled());
+}
+
 KJ_TEST("FDs stay with their message when a message without FDs follows it") {
   auto io = kj::setupAsyncIo();
   auto pipe = io.provider->newCapabilityPipe();

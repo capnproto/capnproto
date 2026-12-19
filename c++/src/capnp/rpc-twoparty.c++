@@ -28,13 +28,13 @@ namespace capnp {
 
 TwoPartyVatNetwork::TwoPartyVatNetwork(
     kj::OneOf<MessageStream*, kj::Own<MessageStream>>&& stream,
-    kj::Maybe<uint> maxFdsPerMessage,
+    FdTransferPolicy fdPolicy,
     rpc::twoparty::Side side,
     ReaderOptions receiveOptions,
     const kj::MonotonicClock& clock)
 
     : stream(kj::mv(stream)),
-      maxFdsPerMessage(maxFdsPerMessage),
+      fdPolicy(fdPolicy),
       side(side),
       peerVatId(4),
       receiveOptions(receiveOptions),
@@ -53,15 +53,15 @@ TwoPartyVatNetwork::TwoPartyVatNetwork(
 TwoPartyVatNetwork::TwoPartyVatNetwork(capnp::MessageStream& stream,
                    rpc::twoparty::Side side, ReaderOptions receiveOptions,
                    const kj::MonotonicClock& clock)
-  : TwoPartyVatNetwork(&stream, kj::none, side, receiveOptions, clock) {}
+  : TwoPartyVatNetwork(&stream, FdTransferPolicy::disabled(), side, receiveOptions, clock) {}
 
 TwoPartyVatNetwork::TwoPartyVatNetwork(
     capnp::MessageStream& stream,
-    uint maxFdsPerMessage,
+    FdTransferPolicy fdPolicy,
     rpc::twoparty::Side side,
     ReaderOptions receiveOptions,
     const kj::MonotonicClock& clock)
-    : TwoPartyVatNetwork(&stream, maxFdsPerMessage, side, receiveOptions, clock) {}
+    : TwoPartyVatNetwork(&stream, fdPolicy, side, receiveOptions, clock) {}
 
 TwoPartyVatNetwork::TwoPartyVatNetwork(kj::AsyncIoStream& stream, rpc::twoparty::Side side,
                                        ReaderOptions receiveOptions,
@@ -69,15 +69,15 @@ TwoPartyVatNetwork::TwoPartyVatNetwork(kj::AsyncIoStream& stream, rpc::twoparty:
     : TwoPartyVatNetwork(
           kj::Own<MessageStream>(kj::heap<BufferedMessageStream>(
               stream, IncomingRpcMessage::getShortLivedCallback())),
-          kj::none, side, receiveOptions, clock) {}
+          FdTransferPolicy::disabled(), side, receiveOptions, clock) {}
 
-TwoPartyVatNetwork::TwoPartyVatNetwork(kj::AsyncCapabilityStream& stream, uint maxFdsPerMessage,
+TwoPartyVatNetwork::TwoPartyVatNetwork(kj::AsyncCapabilityStream& stream, FdTransferPolicy fdPolicy,
                                        rpc::twoparty::Side side, ReaderOptions receiveOptions,
                                        const kj::MonotonicClock& clock)
     : TwoPartyVatNetwork(
           kj::Own<MessageStream>(kj::heap<BufferedMessageStream>(
               stream, IncomingRpcMessage::getShortLivedCallback())),
-          maxFdsPerMessage, side, receiveOptions, clock) {}
+          fdPolicy, side, receiveOptions, clock) {}
 
 TwoPartyVatNetwork::~TwoPartyVatNetwork() noexcept(false) {};
 
@@ -143,7 +143,7 @@ public:
   }
 
   void setFds(kj::Array<int> fds) override {
-    if (network.maxFdsPerMessage != kj::none) {
+    if (network.fdPolicy.sendsFds) {
       this->fds = kj::mv(fds);
     }
   }
@@ -317,10 +317,8 @@ kj::Promise<kj::Maybe<kj::Own<IncomingRpcMessage>>> TwoPartyVatNetwork::receiveI
     }
 
     kj::Array<kj::OwnFd> fdSpace = nullptr;
-    KJ_IF_SOME(limit, maxFdsPerMessage) {
-      if (limit > 0) {
-        fdSpace = kj::heapArray<kj::OwnFd>(limit);
-      }
+    if (fdPolicy.maxIncomingFdsPerMessage > 0) {
+      fdSpace = kj::heapArray<kj::OwnFd>(fdPolicy.maxIncomingFdsPerMessage);
     }
     auto promise = readCanceler.wrap(getStream().tryReadMessage(fdSpace, receiveOptions));
     return promise.then([fdSpace = kj::mv(fdSpace)]
@@ -378,10 +376,10 @@ struct TwoPartyServer::AcceptedConnection {
 
   explicit AcceptedConnection(TwoPartyServer& parent,
                               kj::Own<kj::AsyncCapabilityStream>&& connectionParam,
-                              uint maxFdsPerMessage)
+                              FdTransferPolicy fdPolicy)
       : connection(kj::mv(connectionParam)),
         network(kj::downcast<kj::AsyncCapabilityStream>(*connection),
-                maxFdsPerMessage, rpc::twoparty::Side::SERVER),
+                fdPolicy, rpc::twoparty::Side::SERVER),
         rpcSystem(makeRpcServer(network, kj::cp(parent.bootstrapInterface))) {
     init(parent);
   }
@@ -404,9 +402,9 @@ void TwoPartyServer::accept(kj::Own<kj::AsyncIoStream>&& connection) {
 }
 
 void TwoPartyServer::accept(
-    kj::Own<kj::AsyncCapabilityStream>&& connection, uint maxFdsPerMessage) {
+    kj::Own<kj::AsyncCapabilityStream>&& connection, FdTransferPolicy fdPolicy) {
   auto connectionState = kj::heap<AcceptedConnection>(
-      *this, kj::mv(connection), maxFdsPerMessage);
+      *this, kj::mv(connection), fdPolicy);
 
   // Run the connection until disconnect.
   auto promise = connectionState->network.onDisconnect();
@@ -423,10 +421,10 @@ kj::Promise<void> TwoPartyServer::accept(kj::AsyncIoStream& connection) {
 }
 
 kj::Promise<void> TwoPartyServer::accept(
-    kj::AsyncCapabilityStream& connection, uint maxFdsPerMessage) {
+    kj::AsyncCapabilityStream& connection, FdTransferPolicy fdPolicy) {
   auto connectionState = kj::heap<AcceptedConnection>(*this,
       kj::Own<kj::AsyncCapabilityStream>(&connection, kj::NullDisposer::instance),
-      maxFdsPerMessage);
+      fdPolicy);
 
   // Run the connection until disconnect.
   auto promise = connectionState->network.onDisconnect();
@@ -442,11 +440,11 @@ kj::Promise<void> TwoPartyServer::listen(kj::ConnectionReceiver& listener) {
 }
 
 kj::Promise<void> TwoPartyServer::listenCapStreamReceiver(
-      kj::ConnectionReceiver& listener, uint maxFdsPerMessage) {
+      kj::ConnectionReceiver& listener, FdTransferPolicy fdPolicy) {
   return listener.accept()
-      .then([this,&listener,maxFdsPerMessage](kj::Own<kj::AsyncIoStream>&& connection) mutable {
-    accept(connection.downcast<kj::AsyncCapabilityStream>(), maxFdsPerMessage);
-    return listenCapStreamReceiver(listener, maxFdsPerMessage);
+      .then([this,&listener,fdPolicy](kj::Own<kj::AsyncIoStream>&& connection) mutable {
+    accept(connection.downcast<kj::AsyncCapabilityStream>(), fdPolicy);
+    return listenCapStreamReceiver(listener, fdPolicy);
   });
 }
 
@@ -459,8 +457,8 @@ TwoPartyClient::TwoPartyClient(kj::AsyncIoStream& connection)
       rpcSystem(makeRpcClient(network)) {}
 
 
-TwoPartyClient::TwoPartyClient(kj::AsyncCapabilityStream& connection, uint maxFdsPerMessage)
-    : network(connection, maxFdsPerMessage, rpc::twoparty::Side::CLIENT),
+TwoPartyClient::TwoPartyClient(kj::AsyncCapabilityStream& connection, FdTransferPolicy fdPolicy)
+    : network(connection, fdPolicy, rpc::twoparty::Side::CLIENT),
       rpcSystem(makeRpcClient(network)) {}
 
 TwoPartyClient::TwoPartyClient(kj::AsyncIoStream& connection,
@@ -469,10 +467,10 @@ TwoPartyClient::TwoPartyClient(kj::AsyncIoStream& connection,
     : network(connection, side),
       rpcSystem(network, bootstrapInterface) {}
 
-TwoPartyClient::TwoPartyClient(kj::AsyncCapabilityStream& connection, uint maxFdsPerMessage,
+TwoPartyClient::TwoPartyClient(kj::AsyncCapabilityStream& connection, FdTransferPolicy fdPolicy,
                                Capability::Client bootstrapInterface,
                                rpc::twoparty::Side side)
-    : network(connection, maxFdsPerMessage, side),
+    : network(connection, fdPolicy, side),
       rpcSystem(network, bootstrapInterface) {}
 
 Capability::Client TwoPartyClient::bootstrap() {

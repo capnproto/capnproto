@@ -42,6 +42,37 @@ typedef VatNetwork<rpc::twoparty::VatId, rpc::twoparty::ThirdPartyCompletion,
     rpc::twoparty::ThirdPartyToAwait, rpc::twoparty::ThirdPartyToContact, rpc::twoparty::JoinResult>
     TwoPartyVatNetworkBase;
 
+class FdTransferPolicy {
+  // Specifies whether a two-party connection passes file descriptors attached to RPC messages, and
+  // how many it accepts.
+
+public:
+  FdTransferPolicy(uint maxIncomingFdsPerMessage)
+      : sendsFds(true), maxIncomingFdsPerMessage(maxIncomingFdsPerMessage) {}
+  // Send FDs, and accept at most `maxIncomingFdsPerMessage` from the peer in any one RPC message.
+  // It is important to keep this low in order to stop DoS attacks that fill up your FD table. This
+  // is implicit so that a plain number can be passed as the policy.
+  //
+  // Note that this limit applies only to incoming messages; outgoing messages are allowed to have
+  // more FDs. Sometimes it makes sense to enforce a limit of zero in one direction while having
+  // a non-zero limit in the other. For example, in a supervisor/sandbox scenario, typically there
+  // are many use cases for passing FDs from supervisor to sandbox but no use case for vice versa.
+  // The supervisor may be configured not to accept any FDs from the sandbox in order to reduce
+  // risk of DoS attacks.
+
+  static FdTransferPolicy disabled() { return FdTransferPolicy(false, 0); }
+  // Neither send nor accept FDs.
+
+private:
+  bool sendsFds;
+  uint maxIncomingFdsPerMessage;
+
+  FdTransferPolicy(bool sendsFds, uint maxIncomingFdsPerMessage)
+      : sendsFds(sendsFds), maxIncomingFdsPerMessage(maxIncomingFdsPerMessage) {}
+
+  friend class TwoPartyVatNetwork;
+};
+
 class TwoPartyVatNetwork: public TwoPartyVatNetworkBase,
                           private TwoPartyVatNetworkBase::Connection,
                           private RpcFlowController::WindowGetter {
@@ -52,26 +83,19 @@ public:
   TwoPartyVatNetwork(MessageStream& msgStream,
                      rpc::twoparty::Side side, ReaderOptions receiveOptions = ReaderOptions(),
                      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock());
-  TwoPartyVatNetwork(MessageStream& msgStream, uint maxFdsPerMessage,
+  TwoPartyVatNetwork(MessageStream& msgStream, FdTransferPolicy fdPolicy,
                      rpc::twoparty::Side side, ReaderOptions receiveOptions = ReaderOptions(),
                      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock());
   TwoPartyVatNetwork(kj::AsyncIoStream& stream, rpc::twoparty::Side side,
                      ReaderOptions receiveOptions = ReaderOptions(),
                      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock());
-  TwoPartyVatNetwork(kj::AsyncCapabilityStream& stream, uint maxFdsPerMessage,
+  TwoPartyVatNetwork(kj::AsyncCapabilityStream& stream, FdTransferPolicy fdPolicy,
                      rpc::twoparty::Side side, ReaderOptions receiveOptions = ReaderOptions(),
                      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock());
   // To support FD passing, pass an AsyncCapabilityStream or a MessageStream which supports
-  // fd passing, and `maxFdsPerMessage`, which specifies the maximum number of file descriptors
-  // to accept from the peer in any one RPC message. It is important to keep maxFdsPerMessage
-  // low in order to stop DoS attacks that fill up your FD table.
-  //
-  // Note that this limit applies only to incoming messages; outgoing messages are allowed to have
-  // more FDs. Sometimes it makes sense to enforce a limit of zero in one direction while having
-  // a non-zero limit in the other. For example, in a supervisor/sandbox scenario, typically there
-  // are many use cases for passing FDs from supervisor to sandbox but no use case for vice versa.
-  // The supervisor may be configured not to accept any FDs from the sandbox in order to reduce
-  // risk of DoS attacks.
+  // fd passing, and `fdPolicy`, which is usually the maximum number of file descriptors to accept
+  // from the peer in any one RPC message. See FdTransferPolicy. The constructors that don't take
+  // `fdPolicy` use FdTransferPolicy::disabled().
   //
   // clock is used for calculating the oldest queued message age, which is a useful metric for
   // detecting queue overload
@@ -115,10 +139,7 @@ private:
   // The underlying stream, which we may or may not own. Get a reference to
   // this with getStream, rather than reading it directly.
 
-  kj::Maybe<uint> maxFdsPerMessage;
-  // The limit on incoming FDs, or kj::none if constructed without one, meaning that the stream
-  // doesn't support FD passing, so outgoing FDs are dropped.
-
+  FdTransferPolicy fdPolicy;
   rpc::twoparty::Side side;
   MallocMessageBuilder peerVatId;
   ReaderOptions receiveOptions;
@@ -168,7 +189,7 @@ private:
 
   TwoPartyVatNetwork(
       kj::OneOf<MessageStream*, kj::Own<MessageStream>>&& stream,
-      kj::Maybe<uint> maxFdsPerMessage,
+      FdTransferPolicy fdPolicy,
       rpc::twoparty::Side side,
       ReaderOptions receiveOptions,
       const kj::MonotonicClock& clock);
@@ -202,11 +223,11 @@ public:
   // `traceEncoder`, if provided, will be passed on to `rpcSystem.setTraceEncoder()`.
 
   void accept(kj::Own<kj::AsyncIoStream>&& connection);
-  void accept(kj::Own<kj::AsyncCapabilityStream>&& connection, uint maxFdsPerMessage);
+  void accept(kj::Own<kj::AsyncCapabilityStream>&& connection, FdTransferPolicy fdPolicy);
   // Accepts the connection for servicing.
 
   kj::Promise<void> accept(kj::AsyncIoStream& connection) KJ_WARN_UNUSED_RESULT;
-  kj::Promise<void> accept(kj::AsyncCapabilityStream& connection, uint maxFdsPerMessage)
+  kj::Promise<void> accept(kj::AsyncCapabilityStream& connection, FdTransferPolicy fdPolicy)
       KJ_WARN_UNUSED_RESULT;
   // Accept connection without taking ownership. The returned promise resolves when the client
   // disconnects. Dropping the promise forcefully cancels the RPC protocol.
@@ -222,7 +243,7 @@ public:
   // listening.
 
   kj::Promise<void> listenCapStreamReceiver(
-      kj::ConnectionReceiver& listener, uint maxFdsPerMessage);
+      kj::ConnectionReceiver& listener, FdTransferPolicy fdPolicy);
   // Listen with support for FD transfers. `listener.accept()` must return instances of
   // AsyncCapabilityStream, otherwise this will crash.
 
@@ -246,10 +267,10 @@ class TwoPartyClient {
 
 public:
   explicit TwoPartyClient(kj::AsyncIoStream& connection);
-  explicit TwoPartyClient(kj::AsyncCapabilityStream& connection, uint maxFdsPerMessage);
+  explicit TwoPartyClient(kj::AsyncCapabilityStream& connection, FdTransferPolicy fdPolicy);
   TwoPartyClient(kj::AsyncIoStream& connection, Capability::Client bootstrapInterface,
                  rpc::twoparty::Side side = rpc::twoparty::Side::CLIENT);
-  TwoPartyClient(kj::AsyncCapabilityStream& connection, uint maxFdsPerMessage,
+  TwoPartyClient(kj::AsyncCapabilityStream& connection, FdTransferPolicy fdPolicy,
                  Capability::Client bootstrapInterface,
                  rpc::twoparty::Side side = rpc::twoparty::Side::CLIENT);
 
