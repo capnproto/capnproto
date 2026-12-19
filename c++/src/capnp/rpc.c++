@@ -413,13 +413,21 @@ class OutgoingFds {
   // references to the message so that the capabilities outlive the write.
 
 public:
-  size_t size() {
-    return fds.size();
-  }
+  void attach(rpc::CapDescriptor::Builder descriptor, ClientHook& cap) {
+    // If `cap` has a file descriptor, attach it to `descriptor`, which describes `cap`. Once the
+    // message is carrying `MAX_FDS`, does nothing, so the remaining capabilities are sent without
+    // their descriptors.
+    //
+    // Call this only once the kind of `descriptor` is final, and only for `senderHosted` and
+    // `thirdPartyHosted`: `CapDescriptor.attachedFd` has no meaning for the other kinds.
 
-  void add(int fd, ClientHook& owner) {
-    fds.add(fd);
-    owners.add(owner.addRef());
+    if (fds.size() == MAX_FDS) return;
+
+    KJ_IF_SOME(fd, cap.getFd()) {
+      descriptor.setAttachedFd(fds.size());
+      fds.add(fd);
+      owners.add(cap.addRef());
+    }
   }
 
   kj::Array<int> release() {
@@ -433,6 +441,10 @@ public:
   }
 
 private:
+  static constexpr size_t MAX_FDS = 253;
+  // The most FDs that Linux accepts in one SCM_RIGHTS message. Sending more would fail the write.
+  // This also keeps every index below 0xff, which `CapDescriptor.attachedFd` uses to mean "none".
+
   kj::Vector<int> fds;
   kj::Vector<kj::Rc<ClientHook>> owners;
 };
@@ -1794,11 +1806,6 @@ private:
       }
     }
 
-    KJ_IF_SOME(fd, inner->getFd()) {
-      descriptor.setAttachedFd(fds.size());
-      fds.add(fd, *inner);
-    }
-
     KJ_IF_SOME(rpcInner, unwrapIfSameNetwork(*inner)) {
       if (rpcInner.isOnConnection(*this)) {
         return rpcInner.writeDescriptor(descriptor, fds);
@@ -1832,6 +1839,7 @@ private:
                 exp.vineInfo = kj::mv(vine.vineInfo);
 
                 tph.setVineId(exportId);
+                fds.attach(descriptor, *inner);
                 return {
                   .exportId = exportId,
 
@@ -1866,6 +1874,7 @@ private:
       ++exp.refcount;
       if (exp.resolveOp == kj::none) {
         descriptor.setSenderHosted(exportId);
+        fds.attach(descriptor, *inner);
       } else {
         descriptor.setSenderPromise(exportId);
       }
@@ -1888,6 +1897,7 @@ private:
         descriptor.setSenderPromise(exportId);
       } else {
         descriptor.setSenderHosted(exportId);
+        fds.attach(descriptor, *inner);
       }
 
       return {
