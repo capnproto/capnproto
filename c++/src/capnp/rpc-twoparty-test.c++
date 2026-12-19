@@ -758,6 +758,40 @@ KJ_TEST("FDs aren't sent when no limit was given") {
   KJ_EXPECT(io.lowLevelProvider->wrapInputFd(kj::mv(in))->readAllText().wait(io.waitScope) == "");
 }
 
+KJ_TEST("FDs stay with their message when a message without FDs follows it") {
+  auto io = kj::setupAsyncIo();
+  auto pipe = io.provider->newCapabilityPipe();
+
+  int pipeFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in(pipeFds[0]);
+  kj::OwnFd out(pipeFds[1]);
+  int fd = out;
+
+  MallocMessageBuilder first;
+  first.initRoot<test::TestAllTypes>().setInt32Field(1);
+  MallocMessageBuilder second;
+  second.initRoot<test::TestAllTypes>().setInt32Field(2);
+
+  // Write both messages before reading either, so that one read could return both.
+  AsyncCapabilityMessageStream sender(*pipe.ends[0]);
+  sender.writeMessage(kj::arrayPtr(fd), first).wait(io.waitScope);
+  sender.writeMessage(second).wait(io.waitScope);
+
+  BufferedMessageStream receiver(*pipe.ends[1], [](MessageReader&) { return false; });
+  kj::OwnFd fdSpace[1];
+  {
+    auto message = receiver.readMessage(fdSpace).wait(io.waitScope);
+    KJ_EXPECT(message.reader->getRoot<test::TestAllTypes>().getInt32Field() == 1);
+    KJ_EXPECT(message.fds.size() == 1);
+  }
+  {
+    auto message = receiver.readMessage(fdSpace).wait(io.waitScope);
+    KJ_EXPECT(message.reader->getRoot<test::TestAllTypes>().getInt32Field() == 2);
+    KJ_EXPECT(message.fds.size() == 0);
+  }
+}
+
 class FdWriteGate final: public MessageStream {
   // A MessageStream which holds back the first message that has FDs attached until the test
   // releases it, then reports what that FD referred to at the moment it was finally written. This
