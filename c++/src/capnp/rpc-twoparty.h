@@ -115,7 +115,10 @@ private:
   // The underlying stream, which we may or may not own. Get a reference to
   // this with getStream, rather than reading it directly.
 
-  uint maxFdsPerMessage;
+  kj::Maybe<uint> maxFdsPerMessage;
+  // The limit on incoming FDs, or kj::none if constructed without one, meaning that the stream
+  // doesn't support FD passing, so outgoing FDs are dropped.
+
   rpc::twoparty::Side side;
   MallocMessageBuilder peerVatId;
   ReaderOptions receiveOptions;
@@ -165,7 +168,7 @@ private:
 
   TwoPartyVatNetwork(
       kj::OneOf<MessageStream*, kj::Own<MessageStream>>&& stream,
-      uint maxFdsPerMessage,
+      kj::Maybe<uint> maxFdsPerMessage,
       rpc::twoparty::Side side,
       ReaderOptions receiveOptions,
       const kj::MonotonicClock& clock);
