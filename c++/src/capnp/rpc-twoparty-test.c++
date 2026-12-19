@@ -682,6 +682,81 @@ KJ_TEST("FD per message limit of zero applies only to incoming messages") {
             == "bar");
 }
 
+class FdListWriter final: public test::TestPipeline::Server {
+  // testPointers() writes the index of each capability in `list` to its FD, if it has one.
+
+public:
+  kj::Promise<void> testPointers(TestPointersContext context) override {
+    auto list = context.getParams().getList();
+    for (auto i: kj::indices(list)) {
+      KJ_IF_SOME(fd, co_await list[i].getFd()) {
+        kj::FdOutputStream(fd).write(kj::str(i).asBytes());
+      }
+    }
+  }
+};
+
+KJ_TEST("send several FDs in one message with a limit of zero") {
+  auto io = kj::setupAsyncIo();
+
+  static constexpr uint FD_COUNT = 8;
+
+  TwoPartyServer server(kj::heap<FdListWriter>());
+  auto pipe = io.provider->newCapabilityPipe();
+  server.accept(kj::mv(pipe.ends[0]), FD_COUNT);
+  TwoPartyClient client(*pipe.ends[1], 0);
+  auto cap = client.bootstrap().castAs<test::TestPipeline>();
+
+  kj::Vector<kj::OwnFd> readEnds(FD_COUNT);
+  {
+    auto req = cap.testPointersRequest();
+    auto list = req.initList(FD_COUNT);
+    for (auto i: kj::zeroTo(FD_COUNT)) {
+      int pipeFds[2]{};
+      KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+      readEnds.add(kj::OwnFd(pipeFds[0]));
+      list.set(i, kj::heap<TestFdCap>(kj::OwnFd(pipeFds[1])));
+    }
+    req.send().wait(io.waitScope);
+  }
+
+  for (auto i: kj::indices(readEnds)) {
+    KJ_EXPECT(io.lowLevelProvider->wrapInputFd(kj::mv(readEnds[i]))->readAllText()
+        .wait(io.waitScope) == kj::str(i));
+  }
+}
+
+KJ_TEST("FDs aren't sent when no limit was given") {
+  auto io = kj::setupAsyncIo();
+
+  TwoPartyServer server(kj::heap<FdListWriter>());
+  auto pipe = io.provider->newCapabilityPipe();
+  server.accept(kj::mv(pipe.ends[0]), 1);
+
+  // This stream can send FDs, so it's up to TwoPartyVatNetwork to drop them.
+  AsyncCapabilityMessageStream clientStream(*pipe.ends[1]);
+  TwoPartyVatNetwork network(clientStream, rpc::twoparty::Side::CLIENT);
+  auto rpcClient = makeRpcClient(network);
+
+  MallocMessageBuilder vatIdMessage(8);
+  auto vatId = vatIdMessage.initRoot<rpc::twoparty::VatId>();
+  vatId.setSide(rpc::twoparty::Side::SERVER);
+  auto cap = rpcClient.bootstrap(vatId).castAs<test::TestPipeline>();
+
+  int pipeFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(pipeFds));
+  kj::OwnFd in(pipeFds[0]);
+  kj::OwnFd out(pipeFds[1]);
+
+  {
+    auto req = cap.testPointersRequest();
+    req.initList(1).set(0, kj::heap<TestFdCap>(kj::mv(out)));
+    req.send().wait(io.waitScope);
+  }
+
+  KJ_EXPECT(io.lowLevelProvider->wrapInputFd(kj::mv(in))->readAllText().wait(io.waitScope) == "");
+}
+
 class FdWriteGate final: public MessageStream {
   // A MessageStream which holds back the first message that has FDs attached until the test
   // releases it, then reports what that FD referred to at the moment it was finally written. This
