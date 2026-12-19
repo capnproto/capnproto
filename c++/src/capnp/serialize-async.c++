@@ -772,6 +772,16 @@ kj::Promise<kj::Maybe<MessageReaderAndFds>> BufferedMessageStream::tryReadMessag
   // if it were we would have taken the readEntireMesage() path earlier.
   KJ_DASSERT(maxBytes >= buffer.asBytes().size() / 2);
 
+#if !__linux__
+  if (fdSpace.size() > 0) {
+    // Linux ends a read at the last byte that FDs were attached to, so FDs always belong to the
+    // last message in the buffer. Other systems, such as macOS, may continue into later messages
+    // which have no FDs, so we couldn't tell which message the FDs belong to. When we accept FDs,
+    // never read past the current message there.
+    maxBytes = minBytes;
+  }
+#endif
+
   // Since minBytes is less that half the buffer and maxBytes is more then half, minBytes is
   // definitely less than maxBytes.
   KJ_DASSERT(minBytes <= maxBytes);
