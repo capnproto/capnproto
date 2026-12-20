@@ -26,6 +26,7 @@
 #include "encoding.h"
 #include "refcount.h"
 #include "mutex.h"
+#include <functional>
 #include <map>
 
 #if __linux__
@@ -943,7 +944,11 @@ private:
   };
 };
 
+}  // namespace
+
 // -----------------------------------------------------------------------------
+
+namespace _ {
 
 class InMemoryDirectory final: public Directory, public AtomicRefcounted {
 public:
@@ -955,6 +960,10 @@ public:
 
   Own<const FsNode> cloneFsNode() const override {
     return atomicAddRef(*this);
+  }
+
+  Maybe<const InMemoryDirectory&> asInMemoryDirectory() const override {
+    return *this;
   }
 
   Maybe<int> getFd() const override {
@@ -1016,22 +1025,28 @@ public:
     if (path.size() == 0) {
       return stat();
     } else if (path.size() == 1) {
-      auto lock = impl.lockShared();
-      KJ_IF_SOME(entry, lock->tryGetEntry(path[0])) {
-        if (entry.node.is<FileNode>()) {
-          return entry.node.get<FileNode>().file->stat();
-        } else if (entry.node.is<DirectoryNode>()) {
-          return entry.node.get<DirectoryNode>().directory->stat();
-        } else if (entry.node.is<SymlinkNode>()) {
-          auto& link = entry.node.get<SymlinkNode>();
-          uint64_t hash = reinterpret_cast<uintptr_t>(link.content.begin());
-          return FsNode::Metadata { FsNode::Type::SYMLINK, 0, 0, link.lastModified, 1, hash };
+      // Clone the child handle and release our lock before calling stat() so we never hold one
+      // directory's lock while acquiring another's.
+      Own<const FsNode> target;
+      {
+        auto lock = impl.lockShared();
+        KJ_IF_SOME(entry, lock->tryGetEntry(path[0])) {
+          if (entry.node.is<FileNode>()) {
+            target = entry.node.get<FileNode>().file->clone();
+          } else if (entry.node.is<DirectoryNode>()) {
+            target = entry.node.get<DirectoryNode>().directory->clone();
+          } else if (entry.node.is<SymlinkNode>()) {
+            auto& link = entry.node.get<SymlinkNode>();
+            uint64_t hash = reinterpret_cast<uintptr_t>(link.content.begin());
+            return FsNode::Metadata { FsNode::Type::SYMLINK, 0, 0, link.lastModified, 1, hash };
+          } else {
+            KJ_FAIL_ASSERT("unknown node type");
+          }
         } else {
-          KJ_FAIL_ASSERT("unknown node type");
+          return kj::none;
         }
-      } else {
-        return kj::none;
       }
+      return target->stat();
     } else {
       KJ_IF_SOME(subdir, tryGetParent(path[0])) {
         return subdir->tryLstat(path.slice(1, path.size()));
@@ -1243,6 +1258,12 @@ public:
         KJ_FAIL_REQUIRE("can't replace self");
       }
     } else if (toPath.size() == 1) {
+      if (mode == TransferMode::MOVE && fromPath.size() > 0) {
+        KJ_IF_SOME(result, tryMoveFromInMemory(fromDirectory, fromPath, toPath[0], toMode)) {
+          return result;
+        }
+      }
+
       if (!has(toMode, WriteMode::MODIFY)) {
         // Replacement is not allowed, so we'll have to check upfront if the target path exists.
         // Unfortunately we have to take a lock and then drop it immediately since we can't keep
@@ -1303,8 +1324,7 @@ public:
               // directory. If we link that into our tree, it's useless. So, instead, perform a
               // deep copy of the directory tree upfront, into an InMemoryDirectory. However, file
               // content need not be copied, since unlinked files keep their contents until closed.
-              if (kj::dynamicDowncastIfAvailable<const InMemoryDirectory>(fromDirectory) ==
-                  kj::none) {
+              if (fromDirectory.asInMemoryDirectory() == kj::none) {
                 subdir = impl.getWithoutLock().copyDirectory(*subdir, /* copyFiles = */ false);
               }
               break;
@@ -1325,19 +1345,26 @@ public:
       }
 
       if (mode == TransferMode::MOVE) {
-        KJ_ASSERT(fromDirectory.tryRemove(fromPath), "couldn't move node", fromPath);
+        KJ_REQUIRE(fromPath.size() > 0, "can't remove self from self");
       }
 
-      // Take the lock to insert the entry into our map. Remember that it's important we do not
-      // manipulate `fromDirectory` while the lock is held, since it could be the same directory.
+      // Take the lock to insert the entry into our map before removing from `fromDirectory`.
+      // Because `tryMoveFromInMemory()` handles moves between InMemoryDirectory instances,
+      // `fromDirectory` here is a distinct Directory implementation, so inserting first avoids
+      // deleting the source if `openEntry()` fails a precondition (e.g. MODIFY on a missing
+      // target or a racing CREATE) and avoids a window where the entry is missing from both sides.
       {
         auto lock = impl.lockExclusive();
         KJ_IF_SOME(targetEntry, lock->openEntry(toPath[0], toMode)) {
-          targetEntry.init(kj::mv(newNode));;
+          targetEntry.init(kj::mv(newNode));
         } else {
           return false;
         }
         lock->modified();
+      }
+
+      if (mode == TransferMode::MOVE) {
+        KJ_ASSERT(fromDirectory.tryRemove(fromPath), "couldn't move node", fromPath);
       }
 
       return true;
@@ -1701,9 +1728,110 @@ private:
     }
   }
 
+  kj::Maybe<Own<const Directory>> tryGetExistingSubdir(kj::StringPtr name) const {
+    auto lock = impl.lockShared();
+    KJ_IF_SOME(entry, lock->tryGetEntry(name)) {
+      if (entry.node.is<DirectoryNode>()) {
+        return entry.node.get<DirectoryNode>().directory->clone();
+      }
+    }
+    return kj::none;
+  }
+
+  Maybe<bool> tryMoveFromInMemory(const Directory& fromDirectory, PathPtr fromPath,
+                                  kj::StringPtr toName, WriteMode toMode) const {
+    // Perform an atomic move when both source and destination parent directories are
+    // InMemoryDirectory instances, holding the exclusive lock(s) across removal and insertion so
+    // concurrent readers never observe the entry missing from both paths.
+    //
+    // Returns kj::none only when the source parent is not an InMemoryDirectory (so the caller
+    // should fall back to the generic cross-implementation transfer path).
+    Own<const Directory> ownedFromDir;
+    const InMemoryDirectory* fromDir;
+    KJ_IF_SOME(inMem, fromDirectory.asInMemoryDirectory()) {
+      fromDir = &inMem;
+    } else {
+      return kj::none;
+    }
+
+    while (fromPath.size() > 1) {
+      KJ_IF_SOME(child, fromDir->tryGetExistingSubdir(fromPath[0])) {
+        ownedFromDir = kj::mv(child);
+        fromPath = fromPath.slice(1, fromPath.size());
+        KJ_IF_SOME(childInMem, ownedFromDir->asInMemoryDirectory()) {
+          fromDir = &childInMem;
+        } else {
+          // Intermediate directory is a foreign Directory implementation.
+          return kj::none;
+        }
+      } else {
+        // Intermediate component does not exist or is not a directory.
+        return false;
+      }
+    }
+
+    kj::StringPtr fromName = fromPath[0];
+
+    if (!has(toMode, WriteMode::CREATE) && !has(toMode, WriteMode::MODIFY)) {
+      return false;
+    }
+
+    // Keep any replaced entry alive until after locks are released so its destructor cannot run
+    // while directory mutexes are held.
+    OneOf<FileNode, DirectoryNode, SymlinkNode> displaced;
+
+    auto moveLocked = [&](Impl& fromImpl, Impl& toImpl) -> bool {
+      auto fromIter = fromImpl.entries.find(fromName);
+      if (fromIter == fromImpl.entries.end()) {
+        return false;
+      }
+
+      if (&fromImpl == &toImpl && fromName == toName) {
+        return has(toMode, WriteMode::MODIFY);
+      }
+
+      auto toIter = toImpl.entries.find(toName);
+      if (toIter != toImpl.entries.end()) {
+        if (!has(toMode, WriteMode::MODIFY)) {
+          return false;
+        }
+        displaced = kj::mv(toIter->second.node);
+        toIter->second.node = kj::mv(fromIter->second.node);
+        fromImpl.entries.erase(fromIter);
+      } else {
+        if (!has(toMode, WriteMode::CREATE)) {
+          return false;
+        }
+        auto inserted = toImpl.entries.emplace(heapString(toName), EntryImpl{});
+        KJ_ASSERT(inserted.second);
+        inserted.first->second.node = kj::mv(fromIter->second.node);
+        fromImpl.entries.erase(fromIter);
+      }
+
+      fromImpl.modified();
+      if (&fromImpl != &toImpl) {
+        toImpl.modified();
+      }
+      return true;
+    };
+
+    if (fromDir == this) {
+      auto lock = impl.lockExclusive();
+      return moveLocked(*lock, *lock);
+    } else if (std::less<const InMemoryDirectory*>{}(fromDir, this)) {
+      auto fromLock = fromDir->impl.lockExclusive();
+      auto toLock = impl.lockExclusive();
+      return moveLocked(*fromLock, *toLock);
+    } else {
+      auto toLock = impl.lockExclusive();
+      auto fromLock = fromDir->impl.lockExclusive();
+      return moveLocked(*fromLock, *toLock);
+    }
+  }
+
   kj::Maybe<Own<const ReadableDirectory>> tryGetParent(kj::StringPtr name) const {
     auto lock = impl.lockShared();
-    KJ_IF_SOME(entry, impl.lockShared()->tryGetEntry(name)) {
+    KJ_IF_SOME(entry, lock->tryGetEntry(name)) {
       return asDirectory(lock, entry);
     } else {
       return kj::none;
@@ -1741,7 +1869,11 @@ private:
   }
 };
 
+}  // namespace _
+
 // -----------------------------------------------------------------------------
+
+namespace {
 
 class AppendableFileImpl final: public AppendableFile {
 public:
@@ -1779,7 +1911,7 @@ Own<File> newInMemoryFile(const Clock& clock) {
   return atomicRefcounted<InMemoryFile>(clock);
 }
 Own<Directory> newInMemoryDirectory(const Clock& clock, const InMemoryFileFactory& fileFactory) {
-  return atomicRefcounted<InMemoryDirectory>(clock, fileFactory);
+  return atomicRefcounted<_::InMemoryDirectory>(clock, fileFactory);
 }
 Own<AppendableFile> newFileAppender(Own<const File> inner) {
   return heap<AppendableFileImpl>(kj::mv(inner));
