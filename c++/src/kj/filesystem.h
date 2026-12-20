@@ -32,6 +32,10 @@ KJ_BEGIN_HEADER
 
 namespace kj {
 
+namespace _ {
+class InMemoryDirectory;
+}
+
 template <typename T>
 class Vector;
 
@@ -901,6 +905,8 @@ public:
   // - fadvise and such
 
 private:
+  friend class _::InMemoryDirectory;
+  virtual Maybe<const _::InMemoryDirectory&> asInMemoryDirectory() const { return kj::none; }
   static void commitFailed(WriteMode mode);
 };
 

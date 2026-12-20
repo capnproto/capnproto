@@ -20,7 +20,10 @@
 // THE SOFTWARE.
 
 #include "filesystem.h"
+#include "mutex.h"
 #include "test.h"
+#include "thread.h"
+#include <atomic>
 #include <wchar.h>
 
 #if __linux__
@@ -795,6 +798,354 @@ KJ_TEST("InMemoryDirectory transfer from self") {
 
   auto file2 = dir->openFile(Path({"bar"}));
   KJ_EXPECT(file.get() == file2.get());
+}
+
+KJ_TEST("InMemoryDirectory move edge cases") {
+  TestClock clock;
+
+  auto dir = newInMemoryDirectory(clock);
+  clock.expectChanged(*dir);
+
+  dir->openFile(Path("a"), WriteMode::CREATE)->writeAll("alpha");
+  clock.expectChanged(*dir);
+  dir->openFile(Path("b"), WriteMode::CREATE)->writeAll("beta");
+  clock.expectChanged(*dir);
+
+  // CREATE fails if destination already exists; neither entry changes.
+  KJ_EXPECT(!dir->tryTransfer(Path("b"), WriteMode::CREATE, *dir, Path("a"), TransferMode::MOVE));
+  clock.expectUnchanged(*dir);
+  KJ_EXPECT(dir->openFile(Path("a"))->readAllText() == "alpha");
+  KJ_EXPECT(dir->openFile(Path("b"))->readAllText() == "beta");
+
+  // MODIFY fails if destination does not exist; source must remain intact.
+  KJ_EXPECT(!dir->tryTransfer(Path("missing"), WriteMode::MODIFY,
+                              *dir, Path("a"), TransferMode::MOVE));
+  clock.expectUnchanged(*dir);
+  KJ_EXPECT(dir->openFile(Path("a"))->readAllText() == "alpha");
+  KJ_EXPECT(!dir->exists(Path("missing")));
+
+  // Missing source returns false without touching destination.
+  KJ_EXPECT(!dir->tryTransfer(Path("b"), WriteMode::CREATE | WriteMode::MODIFY,
+                              *dir, Path("missing"), TransferMode::MOVE));
+  clock.expectUnchanged(*dir);
+  KJ_EXPECT(dir->openFile(Path("b"))->readAllText() == "beta");
+
+  // Self-move: CREATE fails, MODIFY and CREATE|MODIFY succeed and preserve the entry.
+  KJ_EXPECT(!dir->tryTransfer(Path("a"), WriteMode::CREATE, *dir, Path("a"), TransferMode::MOVE));
+  KJ_EXPECT(dir->tryTransfer(Path("a"), WriteMode::MODIFY, *dir, Path("a"), TransferMode::MOVE));
+  KJ_EXPECT(dir->tryTransfer(Path("a"), WriteMode::CREATE | WriteMode::MODIFY,
+                             *dir, Path("a"), TransferMode::MOVE));
+  KJ_EXPECT(!dir->tryTransfer(Path("missing"), WriteMode::CREATE | WriteMode::MODIFY,
+                              *dir, Path("missing"), TransferMode::MOVE));
+  clock.expectUnchanged(*dir);
+  KJ_EXPECT(dir->openFile(Path("a"))->readAllText() == "alpha");
+
+  // MODIFY succeeds when destination already exists, atomically replacing it.
+  KJ_EXPECT(dir->tryTransfer(Path("b"), WriteMode::MODIFY, *dir, Path("a"), TransferMode::MOVE));
+  clock.expectChanged(*dir);
+  KJ_EXPECT(!dir->exists(Path("a")));
+  KJ_EXPECT(dir->openFile(Path("b"))->readAllText() == "alpha");
+
+  // Moving a symlink moves the link itself without following it, and preserves its target.
+  dir->symlink(Path("sym"), "nowhere", WriteMode::CREATE);
+  auto symModified = dir->lstat(Path("sym")).lastModified;
+  clock.expectChanged(*dir);
+  KJ_EXPECT(dir->tryTransfer(Path("sym2"), WriteMode::CREATE,
+                             *dir, Path("sym"), TransferMode::MOVE));
+  clock.expectChanged(*dir);
+  KJ_EXPECT(dir->tryLstat(Path("sym")) == kj::none);
+  KJ_EXPECT(dir->readlink(Path("sym2")) == "nowhere");
+  KJ_EXPECT(dir->lstat(Path("sym2")).lastModified == symModified);
+
+  // Moving over a symlink replaces the symlink itself rather than its target.
+  KJ_EXPECT(dir->tryTransfer(Path("sym2"), WriteMode::CREATE | WriteMode::MODIFY,
+                             *dir, Path("b"), TransferMode::MOVE));
+  clock.expectChanged(*dir);
+  KJ_EXPECT(dir->lstat(Path("sym2")).type == FsNode::Type::FILE);
+  KJ_EXPECT(dir->openFile(Path("sym2"))->readAllText() == "alpha");
+
+  // Multi-component paths: move into a newly created parent, within a subdir, and across subdirs.
+  KJ_EXPECT(dir->tryTransfer(Path({"sub1", "x"}), WriteMode::CREATE | WriteMode::CREATE_PARENT,
+                             *dir, Path("sym2"), TransferMode::MOVE));
+  clock.expectChanged(*dir);
+  KJ_EXPECT(!dir->exists(Path("sym2")));
+  KJ_EXPECT(dir->openFile(Path({"sub1", "x"}))->readAllText() == "alpha");
+
+  KJ_EXPECT(dir->tryTransfer(Path({"sub1", "y"}), WriteMode::CREATE,
+                             *dir, Path({"sub1", "x"}), TransferMode::MOVE));
+  KJ_EXPECT(!dir->exists(Path({"sub1", "x"})));
+  KJ_EXPECT(dir->openFile(Path({"sub1", "y"}))->readAllText() == "alpha");
+
+  KJ_EXPECT(dir->tryTransfer(Path({"sub2", "z"}), WriteMode::CREATE | WriteMode::CREATE_PARENT,
+                             *dir, Path({"sub1", "y"}), TransferMode::MOVE));
+  KJ_EXPECT(!dir->exists(Path({"sub1", "y"})));
+  KJ_EXPECT(dir->openFile(Path({"sub2", "z"}))->readAllText() == "alpha");
+
+  // Missing, non-directory, or symlink intermediate source components return false cleanly.
+  dir->symlink(Path("sym_to_sub2"), "sub2", WriteMode::CREATE);
+  KJ_EXPECT(!dir->tryTransfer(Path("out"), WriteMode::CREATE,
+                              *dir, Path({"sym_to_sub2", "z"}), TransferMode::MOVE));
+  KJ_EXPECT(!dir->tryTransfer(Path("out"), WriteMode::CREATE,
+                              *dir, Path({"missing_dir", "z"}), TransferMode::MOVE));
+  KJ_EXPECT(!dir->tryTransfer(Path("out"), WriteMode::CREATE,
+                              *dir, Path({"sub2", "z", "child"}), TransferMode::MOVE));
+  KJ_EXPECT(!dir->exists(Path("out")));
+  KJ_EXPECT(dir->openFile(Path({"sub2", "z"}))->readAllText() == "alpha");
+
+  // Cross-directory precondition failures leave both directories untouched.
+  auto src = newInMemoryDirectory(clock);
+  auto dst = newInMemoryDirectory(clock);
+  src->openFile(Path("s"), WriteMode::CREATE)->writeAll("src-data");
+  dst->openFile(Path("d"), WriteMode::CREATE)->writeAll("dst-data");
+  clock.expectChanged(*src);
+
+  KJ_EXPECT(!dst->tryTransfer(Path("d"), WriteMode::CREATE, *src, Path("s"), TransferMode::MOVE));
+  KJ_EXPECT(!dst->tryTransfer(Path("absent"), WriteMode::MODIFY,
+                              *src, Path("s"), TransferMode::MOVE));
+  clock.expectUnchanged(*src);
+  clock.expectUnchanged(*dst);
+  KJ_EXPECT(src->openFile(Path("s"))->readAllText() == "src-data");
+  KJ_EXPECT(dst->openFile(Path("d"))->readAllText() == "dst-data");
+
+  // Moving from a non-InMemoryDirectory into an InMemoryDirectory must not delete the source
+  // when the destination WriteMode precondition fails.
+  class ForeignDirectory final: public Directory {
+  public:
+    explicit ForeignDirectory(const Directory& inner): inner(inner) {}
+    Own<const FsNode> cloneFsNode() const override { return inner.clone(); }
+    Metadata stat() const override { return inner.stat(); }
+    void sync() const override { inner.sync(); }
+    void datasync() const override { inner.datasync(); }
+    Array<String> listNames() const override { return inner.listNames(); }
+    Array<Entry> listEntries() const override { return inner.listEntries(); }
+    bool exists(PathPtr path) const override { return inner.exists(path); }
+    Maybe<Metadata> tryLstat(PathPtr path) const override { return inner.tryLstat(path); }
+    Maybe<Own<const ReadableFile>> tryOpenFile(PathPtr path) const override {
+      return inner.tryOpenFile(path);
+    }
+    Maybe<Own<const ReadableDirectory>> tryOpenSubdir(PathPtr path) const override {
+      return inner.tryOpenSubdir(path);
+    }
+    Maybe<String> tryReadlink(PathPtr path) const override { return inner.tryReadlink(path); }
+    Maybe<Own<const File>> tryOpenFile(PathPtr path, WriteMode mode) const override {
+      return inner.tryOpenFile(path, mode);
+    }
+    Own<Replacer<File>> replaceFile(PathPtr path, WriteMode mode) const override {
+      return inner.replaceFile(path, mode);
+    }
+    Own<const File> createTemporary() const override { return inner.createTemporary(); }
+    Maybe<Own<AppendableFile>> tryAppendFile(PathPtr path, WriteMode mode) const override {
+      return inner.tryAppendFile(path, mode);
+    }
+    Maybe<Own<const Directory>> tryOpenSubdir(PathPtr path, WriteMode mode) const override {
+      return inner.tryOpenSubdir(path, mode);
+    }
+    Own<Replacer<Directory>> replaceSubdir(PathPtr path, WriteMode mode) const override {
+      return inner.replaceSubdir(path, mode);
+    }
+    bool trySymlink(PathPtr path, StringPtr content, WriteMode mode) const override {
+      return inner.trySymlink(path, content, mode);
+    }
+    bool tryRemove(PathPtr path) const override { return inner.tryRemove(path); }
+  private:
+    const Directory& inner;
+  };
+
+  ForeignDirectory foreignSrc(*src);
+  KJ_EXPECT(!dst->tryTransfer(Path("absent"), WriteMode::MODIFY,
+                              foreignSrc, Path("s"), TransferMode::MOVE));
+  KJ_EXPECT(!dst->tryTransfer(Path("d"), WriteMode::CREATE,
+                              foreignSrc, Path("s"), TransferMode::MOVE));
+  KJ_EXPECT(src->openFile(Path("s"))->readAllText() == "src-data");
+  KJ_EXPECT(dst->tryTransfer(Path("moved"), WriteMode::CREATE,
+                             foreignSrc, Path("s"), TransferMode::MOVE));
+  KJ_EXPECT(!src->exists(Path("s")));
+  KJ_EXPECT(dst->openFile(Path("moved"))->readAllText() == "src-data");
+}
+
+KJ_TEST("InMemoryDirectory move is atomic for concurrent readers") {
+  // Verify same-directory moves never leave a window where an entry is missing from both the
+  // source and destination paths, nor disappear from directory listings.
+  {
+    auto dir = newInMemoryDirectory(nullClock());
+    dir->openFile(Path("a"), WriteMode::CREATE)->writeAll("payload");
+
+    MutexGuarded<bool> readerReady(false);
+    std::atomic<bool> done{false};
+    std::atomic<size_t> badListings{0};
+
+    {
+      Thread listReader([&]() {
+        *readerReady.lockExclusive() = true;
+        while (!done.load(std::memory_order_acquire)) {
+          auto names = dir->listNames();
+          if (names.size() != 1 || (names[0] != "a" && names[0] != "b")) {
+            badListings.fetch_add(1, std::memory_order_relaxed);
+          }
+          auto entries = dir->listEntries();
+          if (entries.size() != 1 || entries[0].type != FsNode::Type::FILE ||
+              (entries[0].name != "a" && entries[0].name != "b")) {
+            badListings.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+      KJ_DEFER(done.store(true, std::memory_order_release));
+
+      readerReady.when([](bool ready) { return ready; }, [](bool&) {});
+
+      constexpr size_t ITERATIONS = 2000;
+      for (size_t i = 0; i < ITERATIONS; ++i) {
+        dir->transfer(Path("b"), WriteMode::CREATE | WriteMode::MODIFY,
+                      *dir, Path("a"), TransferMode::MOVE);
+        dir->transfer(Path("a"), WriteMode::CREATE | WriteMode::MODIFY,
+                      *dir, Path("b"), TransferMode::MOVE);
+      }
+    }
+
+    KJ_EXPECT(badListings.load() == 0);
+  }
+
+  // Verify one-way renames (src -> dst) are always visible to a reader checking src then dst.
+  {
+    auto dir = newInMemoryDirectory(nullClock());
+    constexpr size_t COUNT = 2000;
+    auto srcPaths = kj::heapArrayBuilder<Path>(COUNT);
+    auto dstPaths = kj::heapArrayBuilder<Path>(COUNT);
+    for (size_t i = 0; i < COUNT; ++i) {
+      srcPaths.add(Path(kj::str("item-", i)));
+      dstPaths.add(Path(kj::str("item-", i, ".moved")));
+      dir->openFile(srcPaths[i], WriteMode::CREATE)->writeAll("ok");
+    }
+
+    std::atomic<size_t> current{0};
+    MutexGuarded<bool> readerReady(false);
+    std::atomic<bool> done{false};
+    std::atomic<size_t> misses{0};
+
+    {
+      Thread lookupReader([&]() {
+        *readerReady.lockExclusive() = true;
+        while (!done.load(std::memory_order_acquire)) {
+          size_t idx = current.load(std::memory_order_acquire);
+          if (idx >= COUNT) break;
+          auto f = dir->tryOpenFile(srcPaths[idx]);
+          if (f == kj::none) {
+            f = dir->tryOpenFile(dstPaths[idx]);
+          }
+          if (f == kj::none) {
+            misses.fetch_add(1, std::memory_order_relaxed);
+          }
+          if (!dir->exists(srcPaths[idx]) && !dir->exists(dstPaths[idx])) {
+            misses.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+      KJ_DEFER(done.store(true, std::memory_order_release));
+
+      readerReady.when([](bool ready) { return ready; }, [](bool&) {});
+
+      for (size_t i = 0; i < COUNT; ++i) {
+        current.store(i, std::memory_order_release);
+        dir->transfer(dstPaths[i], WriteMode::CREATE | WriteMode::MODIFY,
+                      *dir, srcPaths[i], TransferMode::MOVE);
+      }
+    }
+
+    KJ_EXPECT(misses.load() == 0);
+  }
+}
+
+KJ_TEST("InMemoryDirectory cross-directory move is atomic and deadlock-free") {
+  // Verify one-way cross-directory moves are always visible to a reader checking src then dst.
+  {
+    auto srcDir = newInMemoryDirectory(nullClock());
+    auto dstDir = newInMemoryDirectory(nullClock());
+    constexpr size_t COUNT = 2000;
+    auto paths = kj::heapArrayBuilder<Path>(COUNT);
+    for (size_t i = 0; i < COUNT; ++i) {
+      paths.add(Path(kj::str("f-", i)));
+      srcDir->openFile(paths[i], WriteMode::CREATE)->writeAll("ok");
+    }
+
+    std::atomic<size_t> current{0};
+    MutexGuarded<bool> readerReady(false);
+    std::atomic<bool> done{false};
+    std::atomic<size_t> misses{0};
+
+    {
+      Thread reader([&]() {
+        *readerReady.lockExclusive() = true;
+        while (!done.load(std::memory_order_acquire)) {
+          size_t idx = current.load(std::memory_order_acquire);
+          if (idx >= COUNT) break;
+          auto f = srcDir->tryOpenFile(paths[idx]);
+          if (f == kj::none) {
+            f = dstDir->tryOpenFile(paths[idx]);
+          }
+          if (f == kj::none) {
+            misses.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+      KJ_DEFER(done.store(true, std::memory_order_release));
+
+      readerReady.when([](bool ready) { return ready; }, [](bool&) {});
+
+      for (size_t i = 0; i < COUNT; ++i) {
+        current.store(i, std::memory_order_release);
+        dstDir->transfer(paths[i], WriteMode::CREATE | WriteMode::MODIFY,
+                         *srcDir, paths[i], TransferMode::MOVE);
+      }
+    }
+
+    KJ_EXPECT(misses.load() == 0);
+  }
+
+  // Verify concurrent opposing moves between a parent and child directory, plus concurrent
+  // tryLstat() and multi-component exists(), neither deadlock nor lose entries.
+  {
+    auto parent = newInMemoryDirectory(nullClock());
+    auto child = parent->openSubdir(Path("child"), WriteMode::CREATE);
+    parent->openFile(Path("p"), WriteMode::CREATE)->writeAll("from-parent");
+    child->openFile(Path("c"), WriteMode::CREATE)->writeAll("from-child");
+
+    std::atomic<bool> done{false};
+    constexpr size_t ITERATIONS = 1000;
+
+    {
+      Thread observer([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+          auto meta = parent->tryLstat(Path("child"));
+          KJ_ASSERT(meta != kj::none);
+          (void)parent->exists(Path({"child", "c"}));
+        }
+      });
+      KJ_DEFER(done.store(true, std::memory_order_release));
+
+      {
+        Thread mover1([&]() {
+          for (size_t i = 0; i < ITERATIONS; ++i) {
+            child->transfer(Path("p"), WriteMode::CREATE | WriteMode::MODIFY,
+                            *parent, Path("p"), TransferMode::MOVE);
+            parent->transfer(Path("p"), WriteMode::CREATE | WriteMode::MODIFY,
+                             *child, Path("p"), TransferMode::MOVE);
+          }
+        });
+
+        Thread mover2([&]() {
+          for (size_t i = 0; i < ITERATIONS; ++i) {
+            parent->transfer(Path("c"), WriteMode::CREATE | WriteMode::MODIFY,
+                             *child, Path("c"), TransferMode::MOVE);
+            child->transfer(Path("c"), WriteMode::CREATE | WriteMode::MODIFY,
+                            *parent, Path("c"), TransferMode::MOVE);
+          }
+        });
+      }
+    }
+
+    KJ_EXPECT(parent->openFile(Path("p"))->readAllText() == "from-parent");
+    KJ_EXPECT(child->openFile(Path("c"))->readAllText() == "from-child");
+  }
 }
 
 KJ_TEST("InMemoryDirectory createTemporary") {
