@@ -568,7 +568,7 @@ public:
       kj::Vector<kj::Rc<PipelineHook>> pipelinesToRelease;
       kj::Vector<kj::Rc<ClientHook>> clientsToRelease;
       kj::Vector<decltype(Answer::task)> tasksToRelease;
-      kj::Vector<kj::Promise<void>> resolveOpsToRelease;
+      kj::Vector<kj::SingleTask> resolveOpsToRelease;
       KJ_DEFER(tasks.clear());
 
       // All current questions complete with exceptions.
@@ -603,9 +603,7 @@ public:
 
       exports.forEach([&](ExportId id, Export& exp) {
         clientsToRelease.add(kj::mv(exp.clientHook));
-        KJ_IF_SOME(op, exp.resolveOp) {
-          resolveOpsToRelease.add(kj::mv(op));
-        }
+        resolveOpsToRelease.add(kj::mv(exp.resolveOp));
         exp = Export();
       });
 
@@ -739,14 +737,15 @@ private:
     kj::Maybe<kj::Rc<PipelineHook>> pipeline;
     // Send pipelined calls here.  Becomes null as soon as a `Finish` is received.
 
-    using Running = kj::Promise<void>;
+    using Running = kj::SingleTask;
+    using OnlyPromisePipeline = kj::Promise<void>;
     struct Finished {};
     using Redirected = kj::Promise<kj::Rc<RpcResponse>>;
     using Provide = kj::Rc<ThirdPartyExchangeValue>;
 
-    kj::OneOf<Running, Finished, Redirected, Provide> task;
-    // While the RPC is running locally, `task` is a `Promise` representing the task to execute
-    // the RPC.
+    kj::OneOf<Running, OnlyPromisePipeline, Finished, Redirected, Provide> task;
+    // While the RPC is running locally, `task` is a `SingleTask` (`Running`) executing the RPC
+    // (or a `Promise<void>` (`OnlyPromisePipeline`) holding the call context alive until `Finish`).
     //
     // When `Finish` is received (and results are not redirected), `task` becomes `Finished`, which
     // cancels it if it's still running.
@@ -788,8 +787,11 @@ private:
 
     kj::Rc<ClientHook> clientHook;
 
-    kj::Maybe<kj::Promise<void>> resolveOp = kj::none;
-    // If this export is a promise (not a settled capability), the `resolveOp` represents the
+    bool isPromise = false;
+    // If true, this export was created as a promise (senderPromise).
+
+    kj::SingleTask resolveOp;
+    // If this export is a promise (not a settled capability), `resolveOp` represents the
     // ongoing operation to wait for that promise to resolve and then send a `Resolve` message.
 
     kj::Maybe<kj::Own<VineInfo>> vineInfo = kj::none;
@@ -1872,7 +1874,7 @@ private:
       // We've already seen and exported this capability before.  Just up the refcount.
       auto& exp = KJ_ASSERT_NONNULL(exports.find(exportId));
       ++exp.refcount;
-      if (exp.resolveOp == kj::none) {
+      if (!exp.isPromise) {
         descriptor.setSenderHosted(exportId);
         fds.attach(descriptor, *inner);
       } else {
@@ -1893,7 +1895,8 @@ private:
 
       KJ_IF_SOME(wrapped, inner->whenMoreResolved()) {
         // This is a promise.  Arrange for the `Resolve` message to be sent later.
-        exp.resolveOp = resolveExportedPromise(exportId, kj::mv(wrapped));
+        exp.isPromise = true;
+        resolveExportedPromise(exportId, kj::mv(wrapped));
         descriptor.setSenderPromise(exportId);
       } else {
         descriptor.setSenderHosted(exportId);
@@ -1964,14 +1967,15 @@ private:
     }
   }
 
-  kj::Promise<void> resolveExportedPromise(
+  void resolveExportedPromise(
       ExportId exportId, kj::Promise<kj::Rc<ClientHook>>&& promise) {
     // Implements exporting of a promise.  The promise has been exported under the given ID, and is
     // to eventually resolve to the ClientHook produced by `promise`.  This method waits for that
     // resolve to happen and then sends the appropriate `Resolve` message to the peer.
 
-    return promise.then(
-        [this,exportId](kj::Rc<ClientHook>&& resolution) -> kj::Promise<void> {
+    auto& exp = KJ_ASSERT_NONNULL(exports.find(exportId));
+    exp.resolveOp.start(promise.then(
+        [this,exportId](kj::Rc<ClientHook>&& resolution) {
       // Successful resolution.
 
       KJ_ASSERT(connection.is<Connected>(),
@@ -2027,7 +2031,8 @@ private:
             // entry has now been repurposed to represent it.  There is no need to send a resolve
             // message at all.  We do, however, have to start resolving the next promise.
             exp.canonical = true;
-            return resolveExportedPromise(exportId, kj::mv(promise));
+            resolveExportedPromise(exportId, kj::mv(promise));
+            return;
           }
         }
       }
@@ -2052,8 +2057,6 @@ private:
         // strictly to the pipeline, not the promise.
         exp2.clientHook = writeDescResult.described.addRef();
       }
-
-      return kj::READY_NOW;
     }, [this,exportId](kj::Exception&& exception) {
       // send error resolution
       auto message = connection.get<Connected>().connection->newOutgoingMessage(
@@ -2062,7 +2065,7 @@ private:
       resolve.setPromiseId(exportId);
       fromException(exception, resolve.initException());
       message->send();
-    }).eagerlyEvaluate([this](kj::Exception&& exception) {
+    })).catch_([this](kj::Exception&& exception) {
       // Put the exception on the TaskSet which will cause the connection to be terminated.
       tasks.add(kj::mv(exception));
     });
@@ -2801,27 +2804,24 @@ private:
                 kj::Promise<kj::Rc<RpcResponse>>&& redirectLaterParam)
         : connectionState(kj::addRef(connectionState)),
           redirectLater(redirectLaterParam.fork()),
-          resolveSelfPromise(KJ_ASSERT_NONNULL(redirectLater).addBranch().then(
-              [this](kj::Rc<RpcResponse>&& response) {
-                resolve(kj::mv(response));
-              }, [this](kj::Exception&& exception) {
-                resolve(kj::mv(exception));
-              }).eagerlyEvaluate([&](kj::Exception&& e) {
-                // Make any exceptions thrown from resolve() go to the connection's TaskSet which
-                // will cause the connection to be terminated.
-                connectionState.tasks.add(kj::mv(e));
-              })) {
+          state(kj::mv(questionRef)) {
       // Construct a new RpcPipeline.
-
-      state.init<Waiting>(kj::mv(questionRef));
+      resolveSelfTask.start(KJ_ASSERT_NONNULL(redirectLater).addBranch().then(
+          [this](kj::Rc<RpcResponse>&& response) {
+            resolve(kj::mv(response));
+          }, [this](kj::Exception&& exception) {
+            resolve(kj::mv(exception));
+          })).catch_([this](kj::Exception&& e) {
+            // Make any exceptions thrown from resolve() go to the connection's TaskSet which
+            // will cause the connection to be terminated.
+            this->connectionState->tasks.add(kj::mv(e));
+          });
     }
 
     RpcPipeline(RpcConnectionState& connectionState, kj::Own<QuestionRef>&& questionRef)
         : connectionState(kj::addRef(connectionState)),
-          resolveSelfPromise(nullptr) {
+          state(kj::mv(questionRef)) {
       // Construct a new RpcPipeline that is never expected to resolve.
-
-      state.init<Waiting>(kj::mv(questionRef));
     }
 
     // implements PipelineHook ---------------------------------------
@@ -2888,7 +2888,7 @@ private:
 
     // Keep this last, because the continuation uses *this, so it should be destroyed first to
     // ensure the continuation is not still running.
-    kj::Promise<void> resolveSelfPromise;
+    kj::SingleTask resolveSelfTask;
 
     void resolve(kj::Rc<RpcResponse> response) {
       KJ_ASSERT(state.is<Waiting>(), "Already resolved?");
@@ -3259,15 +3259,9 @@ private:
           returnMessage.setNoFinishNeeded(true);
 
           // Tell ourselves that a finish was already received, so that `cleanupAnswerTable()`
-          // removes the answer table entry.
+          // removes the answer table entry. The SingleTask slot is already empty during delivery,
+          // so erasing the answer entry here does not destroy the running task.
           receivedFinish = true;
-
-          // HACK: The answer table's `task` is the thing which is calling `sendReturn()`. We can't
-          //   cancel ourselves. However, we know calling `sendReturn()` is the last thing it does,
-          //   so we can safely detach() it.
-          auto& answer = KJ_ASSERT_NONNULL(connectionState->answers.find(answerId));
-          auto& selfPromise = KJ_ASSERT_NONNULL(answer.task.tryGet<Answer::Running>());
-          selfPromise.detach([](kj::Exception&&) {});
         }
 
         KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() {
@@ -3923,24 +3917,21 @@ private:
         // The promise is probably fake anyway, so don't bother adding a .then(). We do, however,
         // have to attach `context` to this, since we destroy `task` upon receiving a `Finish`
         // message, and we want `RpcCallContext` to be destroyed no earlier than that.
-        answer.task = promiseAndPipeline.promise.attach(kj::mv(context));
+        answer.task = Answer::OnlyPromisePipeline(promiseAndPipeline.promise.attach(kj::mv(context)));
       } else {
         // Hack:  Both the success and error continuations need to use the context.  We could
         //   refcount, but both will be destroyed at the same time anyway.
         RpcCallContext& contextRef = *context;
 
-        answer.task = promiseAndPipeline.promise.then(
+        answer.task.init<Answer::Running>().start(promiseAndPipeline.promise.then(
             [context = kj::mv(context)]() mutable {
               context->sendReturn();
             }, [&contextRef](kj::Exception&& exception) {
               contextRef.sendErrorReturn(kj::mv(exception));
-            }).eagerlyEvaluate([&](kj::Exception&& exception) {
+            })).catch_([this](kj::Exception&& exception) {
               // Handle exceptions that occur in sendReturn()/sendErrorReturn().
-              // We add this as a task since we can't call taskFailed here.
-              // If we did, we'd destroy this promise as part of disconnecting
-              // while it's executing, which would abort the process.
-              // By adding the exception as a task we can defer tearing down the
-              // connection to another turn of the event loop.
+              // Defer tearing down the connection via `tasks` so `taskFailed()` runs on its own
+              // event-loop turn.
               tasks.add(kj::mv(exception));
             });
       }
@@ -4211,9 +4202,9 @@ private:
       // for any `Call` messages we've received to actually be delivered, so that they can opt out
       // of cancellation if desired.
       KJ_IF_SOME(task, promiseToRelease) {
-        KJ_IF_SOME(running, task.tryGet<Answer::Running>()) {
-          tasks.add(kj::evalLast([running = kj::mv(running)]() {
-            // Just drop `running` here to cancel the call.
+        if (task.is<Answer::Running>() || task.is<Answer::OnlyPromisePipeline>()) {
+          tasks.add(kj::evalLast([task = kj::mv(task)]() {
+            // Just drop `task` here to cancel the call.
           }));
         }
       }
@@ -4575,14 +4566,14 @@ private:
     kj::ForkedPromise<kj::Rc<ClientHook>> promise =
         doAccept(connection.get<Connected>(), accept.getProvision(), kj::mv(embargoId)).fork();
 
-    // Set `answer.task` to a promise that eventually sends `Return`.
-    answer.task = promise.addBranch()
-        .then([context = kj::mv(context)](kj::Rc<ClientHook> cap) mutable {
+    // Set `answer.task` to a task that eventually sends `Return`.
+    answer.task.init<Answer::Running>().start(promise.addBranch().then(
+        [context = kj::mv(context)](kj::Rc<ClientHook> cap) mutable {
       context->getResults(MessageSize {4, 1}).setAs<Capability>(Capability::Client(kj::mv(cap)));
       context->sendReturn();
     }, [&contextRef](kj::Exception&& exception) {
       contextRef.sendErrorReturn(kj::mv(exception));
-    }).eagerlyEvaluate([&](kj::Exception&& exception) {
+    })).catch_([this](kj::Exception&& exception) {
       // Handle exceptions that occur in sendReturn()/sendErrorReturn().
       tasks.add(kj::mv(exception));
     });

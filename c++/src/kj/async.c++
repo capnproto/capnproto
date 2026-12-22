@@ -244,17 +244,17 @@ void Canceler::AdapterBase::unlink() {
 }
 
 Canceler::AdapterImpl<void>::AdapterImpl(kj::PromiseFulfiller<void>& fulfiller,
-            Canceler& canceler, kj::Promise<void> inner)
+            Canceler& canceler, kj::Promise<void> innerParam)
     : AdapterBase(canceler),
-      fulfiller(fulfiller),
-      inner(inner.then(
-          [&fulfiller]() { fulfiller.fulfill(); },
-          [&fulfiller](kj::Exception&& e) { fulfiller.reject(kj::mv(e)); })
-          .eagerlyEvaluate(nullptr)) {}
+      fulfiller(fulfiller) {
+  inner.start(kj::mv(innerParam)).then(
+      [&fulfiller]() { fulfiller.fulfill(); },
+      [&fulfiller](kj::Exception&& e) { fulfiller.reject(kj::mv(e)); });
+}
 
 void Canceler::AdapterImpl<void>::cancel(kj::Exception&& e) {
   fulfiller.reject(kj::mv(e));
-  inner = nullptr;
+  inner.cancel();
 }
 
 // =======================================================================================

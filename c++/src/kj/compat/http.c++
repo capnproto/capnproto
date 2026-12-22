@@ -5187,8 +5187,7 @@ private:
   kj::ArrayPtr<byte> leftover;
 };
 
-class AsyncIoStreamWithGuards final: public kj::AsyncIoStream,
-                                     private kj::TaskSet::ErrorHandler {
+class AsyncIoStreamWithGuards final: public kj::AsyncIoStream {
   // This AsyncIoStream adds separate kj::Promise guards to both the input and output,
   // delaying reads and writes until each relevant guard is resolved.
   //
@@ -5205,8 +5204,7 @@ public:
       kj::Promise<void> writeGuard)
       : inner(kj::mv(inner)),
         readGuard(handleReadGuard(kj::mv(readGuard))),
-        writeGuard(handleWriteGuard(kj::mv(writeGuard))),
-        tasks(*this) {}
+        writeGuard(handleWriteGuard(kj::mv(writeGuard))) {}
 
   // AsyncInputStream
   Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
@@ -5243,8 +5241,16 @@ public:
   void shutdownWrite() override {
     if (writeGuardReleased) {
       inner->shutdownWrite();
-    } else {
-      tasks.add(writeGuard.addBranch().then([this]() { inner->shutdownWrite(); }));
+    } else if (!shutdownTask.isPending()) {
+      shutdownTask.start(writeGuard.addBranch())
+          .then([this]() { inner->shutdownWrite(); })
+          .catch_([](kj::Exception&& exception) {
+            // Because we don't care about DISCONNECTED exceptions when `shutdownWrite` is called
+            // we ignore this class of exceptions here.
+            if (exception.getType() != kj::Exception::Type::DISCONNECTED) {
+              KJ_LOG(ERROR, exception);
+            }
+          });
     }
   }
 
@@ -5315,17 +5321,8 @@ private:
   kj::ForkedPromise<void> writeGuard;
   bool readGuardReleased = false;
   bool writeGuardReleased = false;
-  kj::TaskSet tasks;
-  // Set of tasks used to call `shutdownWrite` after write guard is released.
-
-  void taskFailed(kj::Exception&& exception) override {
-    // This `taskFailed` callback is only used when `shutdownWrite` is being called. Because we
-    // don't care about DISCONNECTED exceptions when `shutdownWrite` is called we ignore this
-    // class of exceptions here.
-    if (exception.getType() != kj::Exception::Type::DISCONNECTED) {
-      KJ_LOG(ERROR, exception);
-    }
-  }
+  kj::SingleTask shutdownTask;
+  // Used to call `shutdownWrite` after write guard is released.
 
   kj::ForkedPromise<void> handleWriteGuard(kj::Promise<void> guard) {
     return guard.then([this]() {
@@ -5949,7 +5946,7 @@ public:
     // Serialize before dropping the close watcher: serializeRequest() throws for an invalid URL,
     // and the connection must then stay as usable as it was.
     auto headerText = headers.serializeRequest(method, url, connectionHeaders);
-    closeWatcherTask = kj::none;
+    closeWatcherTask.cancel();
     httpOutput.writeHeaders(kj::mv(headerText));
 
     kj::Own<kj::AsyncOutputStream> bodyStream;
@@ -6010,7 +6007,7 @@ public:
         "of being upgraded");
     KJ_REQUIRE(!closed,
         "this HttpClient's connection has been closed by the server or due to an error");
-    closeWatcherTask = kj::none;
+    closeWatcherTask.cancel();
 
     // Mark upgraded for now, even though the upgrade could fail, because we can't allow pipelined
     // requests in the meantime.
@@ -6175,7 +6172,7 @@ public:
       KJ_UNIMPLEMENTED("This HttpClient does not support TLS.");
     }
 
-    closeWatcherTask = kj::none;
+    closeWatcherTask.cancel();
 
     // Mark upgraded for now even though the tunnel could fail, because we can't allow pipelined
     // requests in the meantime.
@@ -6245,7 +6242,7 @@ private:
   HttpOutputStream httpOutput;
   kj::Own<AsyncIoStream> ownStream;
   HttpClientSettings settings;
-  kj::Maybe<kj::Promise<void>> closeWatcherTask;
+  kj::SingleTask closeWatcherTask;
   bool upgraded = false;
   bool closed = false;
 
@@ -6254,38 +6251,37 @@ private:
   // point in history.
 
   void watchForClose() {
-    closeWatcherTask = httpInput.awaitNextMessage()
-        .then([this](bool hasData) -> kj::Promise<void> {
+    closeWatcherTask.start(httpInput.awaitNextMessage()).then([this](bool hasData) {
       if (hasData) {
         // Uhh... The server sent some data before we asked for anything. Perhaps due to properties
         // of this application, the server somehow already knows what the next request will be, and
         // it is trying to optimize. Or maybe this is some sort of test and the server is just
         // replaying a script. In any case, we will humor it -- leave the data in the buffer and
         // let it become the response to the next request.
-        return kj::READY_NOW;
-      } else {
-        // EOF -- server disconnected.
-        closed = true;
-        if (httpOutput.isInBody()) {
-          // Huh, the application is still sending a request. We should let it finish. We do not
-          // need to proactively free the socket in this case because we know that we're not
-          // sitting in a reusable connection pool, because we know the application is still
-          // actively using the connection.
-          return kj::READY_NOW;
-        } else {
-          return httpOutput.flush().then([this]() {
-            // We might be sitting in NetworkAddressHttpClient's `availableClients` pool. We don't
-            // have a way to notify it to remove this client from the pool; instead, when it tries
-            // to pull this client from the pool later, it will notice the client is dead and will
-            // discard it then. But, we would like to avoid holding on to a socket forever. So,
-            // destroy the socket now.
-            // TODO(cleanup): Maybe we should arrange to proactively remove ourselves? Seems
-            //   like the code will be awkward.
-            ownStream = nullptr;
-          });
-        }
+        return;
       }
-    }).eagerlyEvaluate(nullptr);
+
+      // EOF -- server disconnected.
+      closed = true;
+      if (httpOutput.isInBody()) {
+        // Huh, the application is still sending a request. We should let it finish. We do not
+        // need to proactively free the socket in this case because we know that we're not
+        // sitting in a reusable connection pool, because we know the application is still
+        // actively using the connection.
+        return;
+      }
+
+      closeWatcherTask.start(httpOutput.flush()).then([this]() {
+        // We might be sitting in NetworkAddressHttpClient's `availableClients` pool. We don't
+        // have a way to notify it to remove this client from the pool; instead, when it tries
+        // to pull this client from the pool later, it will notice the client is dead and will
+        // discard it then. But, we would like to avoid holding on to a socket forever. So,
+        // destroy the socket now.
+        // TODO(cleanup): Maybe we should arrange to proactively remove ourselves? Seems
+        //   like the code will be awkward.
+        ownStream = nullptr;
+      }, [](kj::Exception&&) {});
+    }, [](kj::Exception&&) {});
   }
 };
 
@@ -6604,15 +6600,13 @@ private:
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> drainedFulfiller;
   uint activeConnectionCount = 0;
 
-  bool timeoutsScheduled = false;
-  kj::Promise<void> timeoutTask = nullptr;
-
   struct AvailableClient {
     kj::Own<HttpClientImpl> client;
     kj::TimePoint expires;
   };
 
   std::deque<AvailableClient> availableClients;
+  kj::SingleTask timeoutTask;
 
   struct RefcountedClient final: public kj::Refcounted {
     RefcountedClient(NetworkAddressHttpClient& parent, kj::Own<HttpClientImpl> client)
@@ -6659,29 +6653,28 @@ private:
     }
 
     // Call this either way because it also signals onDrained().
-    if (!timeoutsScheduled) {
-      timeoutsScheduled = true;
-      timeoutTask = applyTimeouts();
+    if (!timeoutTask.isPending()) {
+      applyTimeouts();
     }
   }
 
-  kj::Promise<void> applyTimeouts() {
+  void applyTimeouts() {
     if (availableClients.empty()) {
-      timeoutsScheduled = false;
       if (activeConnectionCount == 0) {
         KJ_IF_SOME(f, drainedFulfiller) {
           f->fulfill();
           drainedFulfiller = kj::none;
         }
       }
-      return kj::READY_NOW;
     } else {
       auto time = availableClients.front().expires;
-      return timer.atTime(time).then([this,time]() {
+      timeoutTask.start(timer.atTime(time)).then([this, time]() {
         while (!availableClients.empty() && availableClients.front().expires <= time) {
           availableClients.pop_front();
         }
-        return applyTimeouts();
+        applyTimeouts();
+      }, [](kj::Exception&& e) {
+        KJ_LOG(ERROR, e);
       });
     }
   }
