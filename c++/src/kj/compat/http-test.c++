@@ -813,6 +813,33 @@ KJ_TEST("HttpHeaders moves leave the source empty") {
   }
 }
 
+KJ_TEST("HttpHeaders move assignment disposes of the old contents only once it is done") {
+  HttpHeaderTable::Builder builder;
+  auto hFoo = builder.add("X-Foo");
+  auto table = builder.build();
+
+  // Attached to the target's old contents. Checks, when they are disposed of, that the target
+  // already holds exactly the new ones.
+  struct Check {
+    const HttpHeaders& target;
+    bool& ran;
+    ~Check() noexcept(false) {
+      KJ_EXPECT(target.toString() == "X-Foo: new\r\n\r\n", target.toString());
+      ran = true;
+    }
+  };
+
+  bool ran = false;
+  HttpHeaders target(*table);
+  target.set(hFoo, kj::str("old"));
+  target.takeOwnership(kj::heapArray<char>(1).attach(kj::heap<Check>(target, ran)));
+
+  HttpHeaders source(*table);
+  source.set(hFoo, kj::str("new"));
+  target = kj::mv(source);
+  KJ_EXPECT(ran);
+}
+
 KJ_TEST("HttpHeaderTable matches names case-insensitively, at any length") {
   HttpHeaderTable::Builder builder;
   kj::Vector<kj::String> names;  // The table refers to them.
