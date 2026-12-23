@@ -809,6 +809,9 @@ HttpHeaders::HttpHeaders(HttpHeaders&& other) noexcept
 
 HttpHeaders& HttpHeaders::operator=(HttpHeaders&& other) {
   if (this != &other) {
+    // Take our old contents out first, so that their disposers run only once the assignment is
+    // complete, when `old` goes away, rather than while we're half-assigned.
+    HttpHeaders old(kj::mv(*this));
     table = other.table;
     ownedStrings = kj::mv(other.ownedStrings);
     unindexedHeaders = kj::mv(other.unindexedHeaders);
@@ -1073,11 +1076,7 @@ void HttpHeaders::addNoCheck(kj::StringPtr name, kj::StringPtr value) {
     } else {
       // Duplicate HTTP headers are equivalent to the values being separated by a comma.
 
-#if _MSC_VER
-      if (_stricmp(name.cStr(), "set-cookie") == 0) {
-#else
-      if (strcasecmp(name.cStr(), "set-cookie") == 0) {
-#endif
+      if (headerNamesEqual(name, "set-cookie"_kj)) {
         // Uh-oh, Set-Cookie will be corrupted if we try to concatenate it. We'll make it an
         // unindexed header, which is weird, but the alternative is guaranteed corruption, so...
         // TODO(cleanup): Maybe HttpHeaders should just special-case set-cookie in general?
