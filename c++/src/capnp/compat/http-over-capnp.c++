@@ -22,6 +22,7 @@
 #include "http-over-capnp.h"
 #include <kj/debug.h>
 #include <capnp/schema.h>
+#include <capnp/reconnect.h>
 #include <capnp/message.h>
 
 namespace capnp {
@@ -639,6 +640,10 @@ public:
     // Redundant with httpMethodToCapnp(), but states the rule where requests are sent.
     KJ_REQUIRE(method != kj::HttpMethod::CONNECT, "use connect() for CONNECT requests");
     auto rpcRequest = inner.requestRequest();
+    // newCall() binds this request to a target. A reset may redirect later requests even while
+    // this one is still in flight, so keep the generation with the results it negotiated.
+    const auto generation = factory.peerOptimizationLevel >= LEVEL_3
+        ? _::getAutoReconnectGeneration(inner) : 0;
 
     auto metadata = rpcRequest.initRequest();
     setHttpMethod(metadata, method);
@@ -650,9 +655,16 @@ public:
 
     kj::Maybe<kj::AsyncInputStream&> maybeRequestBody;
 
+    bool peerAcceptsInlineBody =
+        factory.peerOptimizationLevel >= LEVEL_3 && generation == peerGeneration &&
+        (peerServerCapabilities & capnp::HttpService::CAP_INLINE_REQUEST_BODY) != 0;
+
     KJ_IF_SOME(s, requestBody.tryGetLength()) {
       metadata.getBodySize().setFixed(s);
       if (s == 0) {
+        maybeRequestBody = kj::none;
+      } else if (peerAcceptsInlineBody && s <= MAX_INLINE_BODY_SIZE &&
+                 tryInlineRequestBody(requestBody, s, metadata)) {
         maybeRequestBody = kj::none;
       } else {
         maybeRequestBody = requestBody;
@@ -754,6 +766,10 @@ public:
 
     {
       auto r = KJ_ASSERT_NONNULL(kj::mv(results));
+      if (generation >= peerGeneration) {
+        peerGeneration = generation;
+        peerServerCapabilities = r.getServerCapabilities();
+      }
       if (r.hasResponse()) {
         context.deliverReturnedResponse(r.getResponse());
       }
@@ -851,8 +867,47 @@ public:
 
 
 private:
+  // Attempts a non-blocking synchronous read of a fixed-length request body into
+  // `metadata.inlineBody`. Kept outside the `request()` coroutine so the stack buffer never
+  // inflates the coroutine frame. Returns true if the body was read synchronously and inlined
+  // (including truncated early EOF), or false if asynchronous streaming is required.
+  static bool tryInlineRequestBody(
+      kj::AsyncInputStream& requestBody, uint64_t size,
+      capnp::HttpRequest::Builder metadata) {
+    auto tryRead = [&](kj::ArrayPtr<byte> buf) -> bool {
+      KJ_TRY {
+        KJ_IF_SOME(n, requestBody.tryReadSync(buf, size)) {
+          metadata.setInlineBody(buf.first(n));
+          return true;
+        }
+        return false;
+      } KJ_CATCH(e) {
+        // A fixed-length pipe whose write end was already dropped (or an aborted stream) throws
+        // DISCONNECTED from tryReadSync() with no bytes available. Inline an empty body against
+        // the declared fixed size so the RPC is still sent: a server that ignores the body can
+        // respond normally, and a server that reads it observes premature EOF.
+        if (e.getType() == kj::Exception::Type::DISCONNECTED) {
+          metadata.setInlineBody(buf.first(0));
+          return true;
+        }
+        kj::throwException(kj::mv(e));
+      }
+    };
+
+    constexpr size_t STACK_INLINE_BUF_SIZE = 1024;
+    if (size <= STACK_INLINE_BUF_SIZE) {
+      byte stackBuf[STACK_INLINE_BUF_SIZE]{};
+      return tryRead(kj::ArrayPtr<byte>(stackBuf, size));
+    } else {
+      auto heapBuf = kj::heapArray<byte>(size);
+      return tryRead(heapBuf.asPtr());
+    }
+  }
+
   HttpOverCapnpFactory& factory;
   capnp::HttpService::Client inner;
+  uint64_t peerGeneration = 0;
+  uint64_t peerServerCapabilities = 0;
 };
 
 kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(capnp::HttpService::Client rpcService) {
@@ -1353,6 +1408,117 @@ public:
 };
 
 
+namespace {
+
+// Zero-copy `kj::AsyncInputStream` over a request body carried inline in `HttpRequest.inlineBody`.
+// Borrows directly from the incoming `RequestContext` message, which remains alive for the entire
+// `CapnpToKjHttpServiceAdapter::request()` coroutine.
+//
+// When `advertisedLength` is set (fixed-length body) and exceeds `body.size()`, reading or pumping
+// past the available bytes throws `DISCONNECTED`, matching `kj::newOneWayPipe(expectedSize)`'s
+// premature-EOF behavior.
+class InlineRequestBodyStream final: public kj::AsyncInputStream {
+public:
+  InlineRequestBodyStream(kj::ArrayPtr<const byte> body, kj::Maybe<uint64_t> advertisedLength)
+      : remaining(body), advertisedRemaining(advertisedLength) {}
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return advertisedRemaining;
+  }
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    // A forwarding adapter probes the entire advertised length before sending the RPC. If this
+    // read would fail, leave the prefix intact and let the asynchronous path report the error
+    // only if the downstream handler actually reads past the prefix.
+    KJ_IF_SOME(r, advertisedRemaining) {
+      if (remaining.size() < kj::min(r, uint64_t(minBytes))) return kj::none;
+    }
+    return consumeInto(buffer.begin(), minBytes, buffer.size());
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return kj::evalNow([&]() { return consumeInto(buffer, minBytes, maxBytes); });
+  }
+
+  kj::Promise<uint64_t> pumpTo(
+      kj::AsyncOutputStream& output, uint64_t amount = kj::maxValue) override {
+    uint64_t requested = amount;
+    KJ_IF_SOME(r, advertisedRemaining) {
+      if (r == 0) return uint64_t(0);
+      requested = kj::min(amount, r);
+    }
+    if (requested == 0) return uint64_t(0);
+
+    size_t n = static_cast<size_t>(kj::min(requested, uint64_t(remaining.size())));
+    bool prematureEof = false;
+    KJ_IF_SOME(r, advertisedRemaining) {
+      prematureEof = r - n > 0 && n < requested;
+    }
+
+    if (n == 0) {
+      if (prematureEof) {
+        return KJ_EXCEPTION(DISCONNECTED, "inline request body ended prematurely");
+      }
+      return uint64_t(0);
+    }
+
+    auto slice = remaining.first(n);
+    return kj::evalNow([&]() -> kj::Promise<uint64_t> {
+      if (output.tryWriteSync(slice)) {
+        advance(n);
+        if (prematureEof) {
+          return KJ_EXCEPTION(DISCONNECTED, "inline request body ended prematurely");
+        }
+        return uint64_t(n);
+      }
+      return output.write(slice).then([this, n, prematureEof]() -> kj::Promise<uint64_t> {
+        advance(n);
+        if (prematureEof) {
+          return KJ_EXCEPTION(DISCONNECTED, "inline request body ended prematurely");
+        }
+        return uint64_t(n);
+      });
+    });
+  }
+
+private:
+  // Copies up to `maxBytes` into `buffer`, clamped to `advertisedRemaining` if known. Throws
+  // `DISCONNECTED` when EOF is reached before `advertisedRemaining` is exhausted (i.e. fewer than
+  // `minBytes` were available).
+  size_t consumeInto(void* buffer, size_t minBytes, size_t maxBytes) {
+    KJ_IF_SOME(r, advertisedRemaining) {
+      if (r == 0) return 0;
+      minBytes = static_cast<size_t>(kj::min(uint64_t(minBytes), r));
+      maxBytes = static_cast<size_t>(kj::min(uint64_t(maxBytes), r));
+    }
+    size_t n = kj::min(maxBytes, remaining.size());
+    if (n > 0) {
+      kj::arrayPtr(reinterpret_cast<byte*>(buffer), n).copyFrom(remaining.first(n));
+      advance(n);
+    }
+    KJ_IF_SOME(r, advertisedRemaining) {
+      if (r > 0 && n < minBytes) {
+        kj::throwException(KJ_EXCEPTION(DISCONNECTED,
+            "inline request body ended prematurely"));
+      }
+    }
+    return n;
+  }
+
+  void advance(size_t n) {
+    remaining = remaining.slice(n, remaining.size());
+    KJ_IF_SOME(r, advertisedRemaining) {
+      KJ_ASSERT(r >= n);
+      r -= n;
+    }
+  }
+
+  kj::ArrayPtr<const byte> remaining;
+  kj::Maybe<uint64_t> advertisedRemaining;
+};
+
+}  // namespace
+
 class HttpOverCapnpFactory::CapnpToKjHttpServiceAdapter final: public capnp::HttpService::Server {
 public:
   CapnpToKjHttpServiceAdapter(HttpOverCapnpFactory& factory, kj::Own<kj::HttpService> inner)
@@ -1367,12 +1533,19 @@ public:
     bool hasBody = true;
     if (bodySize.isFixed()) {
       auto size = bodySize.getFixed();
-      expectedSize = bodySize.getFixed();
+      expectedSize = size;
       hasBody = size > 0;
     }
 
     kj::Own<kj::AsyncInputStream> requestBody;
-    if (hasBody) {
+    if (metadata.hasInlineBody()) {
+      auto inlineBody = metadata.getInlineBody();
+      KJ_IF_SOME(declared, expectedSize) {
+        KJ_REQUIRE(inlineBody.size() <= declared,
+            "inline request body exceeds declared fixed bodySize", inlineBody.size(), declared);
+      }
+      requestBody = kj::heap<InlineRequestBodyStream>(inlineBody, expectedSize);
+    } else if (hasBody) {
       auto results = context.getResults(MessageSize {8, 2});
       auto pipe = kj::newOneWayPipe(expectedSize);
       auto requestBodyCap = factory.streamFactory.kjToCapnp(kj::mv(pipe.out));
@@ -1401,6 +1574,10 @@ public:
     KJ_IF_SOME(r, impl.returned) {
       r->finish(context);
     }
+    // Advertise server capabilities on every response at every optimization level so peers can
+    // discover support for features like `HttpRequest.inlineBody` without extra round trips.
+    context.getResults(MessageSize { 4, 0 })
+        .setServerCapabilities(capnp::HttpService::CAP_INLINE_REQUEST_BODY);
   }
 
   kj::Promise<void> connect(ConnectContext context) override {

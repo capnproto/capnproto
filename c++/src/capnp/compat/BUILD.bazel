@@ -119,6 +119,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":http-over-capnp_capnp",
+        "//src/capnp:capnp-rpc",
         "//src/kj/compat:kj-http",
     ],
 )

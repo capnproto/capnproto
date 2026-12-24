@@ -79,6 +79,13 @@ auto lazyAutoReconnectWithController(ConnectFunc&& connect);
 // This resets the capability to its original state such that the capability will be lazily
 // reconstructed upon the next RPC call. In-flight RPC calls are not affected.
 
+namespace _ {
+// Identify the current target generation of a local autoReconnect client without triggering a
+// lazy connection. Zero for other clients. Only compare values obtained from the same client;
+// remote intermediaries must enforce their own feature-negotiation contracts.
+uint64_t getAutoReconnectGeneration(Capability::Client& client);
+}  // namespace _
+
 // =======================================================================================
 // inline implementation details
 

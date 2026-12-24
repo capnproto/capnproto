@@ -54,9 +54,13 @@ public:
   };
 
   enum OptimizationLevel {
-    // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
-    // responses. A LEVEL_3 server may send an inline response or return one, if the request
-    // advertises support for it.
+    // Clients at every level call `HttpService.request()` and accept streamed, inline and returned
+    // responses. Servers at every level accept `HttpRequest.inlineBody` and advertise
+    // `HttpService.capInlineRequestBody` in `RequestResults.serverCapabilities`. A LEVEL_3 server
+    // may send an inline response or return one, if the request advertises support for it. A
+    // LEVEL_3 client may also send a small, synchronously available request body inline in
+    // `HttpRequest.inlineBody`, once the peer server has advertised
+    // `HttpService.capInlineRequestBody`.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -80,19 +84,39 @@ public:
     // startResponse(), so a handler that keeps working after responding does not hold its response
     // back.
     //
-    // This level does not break compatibility with a peer that fills in its own requests: a
-    // server only uses a response form that the client's request says it reads
-    // (`HttpRequest.maxResponseForm`), answering a client that only reads inline bodies with
-    // startResponse(), and every other client as at LEVEL_2. The clients that this class makes say
-    // that they read a returned response, and do, at every level. The exception is an intermediary
-    // that copies the `HttpRequest` it received into a request of its own and implements
-    // `ClientRequestContext` itself: it passes the announcement on, so it has to read `inlineBody`
-    // and look for a response in the results of `request()`, or lower the field, before a server
-    // behind it uses this level.
+    // When sending a request whose body has a known size up to `MAX_INLINE_BODY_SIZE` and can be
+    // read synchronously via `AsyncInputStream::tryReadSync()`, send the body inside
+    // `HttpRequest.inlineBody` instead of streaming it over a pipelined `requestBody` ByteStream,
+    // once a previous `request()` response on the same `kj::HttpService` adapter has advertised
+    // `HttpService.capInlineRequestBody` in `RequestResults.serverCapabilities`. The first request
+    // on an adapter streams its body while discovering the peer's capabilities. Local
+    // `autoReconnect()` clients repeat discovery after each reconnect or controller reset.
+    // Other wrappers that can switch targets must guarantee support across all targets or
+    // mask the bit, including when forwarding through another RPC connection.
+    //
+    // This level does not break compatibility with older peers:
+    // - A server only uses a response form that the client's request says it reads
+    //   (`HttpRequest.maxResponseForm`), answering a client that only reads inline bodies with
+    //   startResponse(), and every other client as at LEVEL_2. The clients that this class makes
+    //   say that they read a returned response, and do, at every level.
+    // - A client only sends `HttpRequest.inlineBody` after the peer advertises
+    //   `HttpService.capInlineRequestBody` in `RequestResults.serverCapabilities`. The servers
+    //   that this class makes advertise and accept `inlineBody` at every level.
+    //
+    // The exception is an intermediary that forwards requests or results without honoring the
+    // corresponding capabilities:
+    // - An intermediary that copies `HttpRequest` into a request of its own and implements
+    //   `ClientRequestContext` itself passes `maxResponseForm` on, so it has to read `inlineBody`
+    //   and look for a response in the results of `request()`, or lower the field, before a server
+    //   behind it uses this level.
+    // - An intermediary that forwards `request()` results (e.g. via tail call or copying
+    //   `serverCapabilities`) passes `capInlineRequestBody` on, so it must preserve
+    //   `HttpRequest.inlineBody` (and not expect a `requestBody` stream when set), or mask off
+    //   unsupported bits in `serverCapabilities`.
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
-  // The largest response body that LEVEL_3 sends inline.
+  // The largest response or request body that LEVEL_3 sends inline.
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);
