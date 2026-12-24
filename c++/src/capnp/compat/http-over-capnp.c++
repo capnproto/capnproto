@@ -717,14 +717,15 @@ public:
 
     // Pump upstream -- unless we don't expect a request body.
     kj::Maybe<kj::Own<kj::Exception>> pumpRequestFailedReason;
-    kj::Maybe<kj::Promise<void>> pumpRequestTask;
+    kj::SingleTask pumpRequestTask;
     KJ_IF_SOME(rb, maybeRequestBody) {
       auto bodyOut = factory.streamFactory.capnpToKjExplicitEnd(pipeline.getRequestBody());
-      pumpRequestTask = rb.pumpTo(*bodyOut)
-          .then([&bodyOut = *bodyOut](uint64_t) mutable {
-        return bodyOut.end();
-      }).eagerlyEvaluate([&pumpRequestFailedReason, bodyOut = kj::mv(bodyOut)]
-                         (kj::Exception&& e) mutable {
+      auto& bodyOutRef = *bodyOut;
+      pumpRequestTask.start(rb.pumpTo(bodyOutRef)
+          .then([&bodyOutRef](uint64_t) {
+            return bodyOutRef.end();
+          }).attach(kj::mv(bodyOut)))
+          .catch_([&pumpRequestFailedReason](kj::Exception&& e) {
         // A DISCONNECTED exception probably means the server decided not to read the whole request
         // before responding. In that case we simply want the pump to end, so that on this end it
         // also appears that the service simply didn't read everything. So we don't propagate the
@@ -762,7 +763,7 @@ public:
     // Once the server indicates it is done, then we can cancel pumping the request, because
     // obviously the server won't use it. We should not cancel pumping the response since there
     // could be data in-flight still.
-    { auto drop = kj::mv(pumpRequestTask); }
+    pumpRequestTask.cancel();
 
     // If the request pump failed (for a non-disconnect reason) we'd better propagate that
     // exception.
@@ -898,8 +899,10 @@ class HttpOverCapnpFactory::ReturnedResponse final: public kj::Refcounted {
 public:
   void holdOrSend(StartResponseRequest request) {
     if (state.is<Open>()) {
-      state = Held { kj::mv(request) };
-      idleTask = kj::evalLast([this]() { sendHeld(); }).eagerlyEvaluate(nullptr);
+      auto& held = state.init<Held>(Held { kj::mv(request), {} });
+      held.idleTask.start(kj::yieldUntilQueueEmpty()).then(
+          [this]() { sendHeld(); },
+          [](kj::Exception&& e) { KJ_LOG(ERROR, e); });
     } else {
       dontWaitForRpc(request.send());
     }
@@ -916,13 +919,11 @@ public:
           .setResponse(response);
     }
     state = Closed();
-    idleTask = nullptr;
   }
 
   void close() {
     // Sends a held response via startResponse(), if one is waiting, and closes this slot.
     sendHeld();
-    idleTask = nullptr;
   }
 
   static void holdOrSend(kj::Maybe<kj::Own<ReturnedResponse>>& returned,
@@ -944,14 +945,12 @@ private:
   struct Open {};
   struct Held {
     StartResponseRequest request;
+    kj::SingleTask idleTask;
+    // Sends a held response if the event loop goes idle while still Held.
   };
   struct Closed {};
 
   kj::OneOf<Open, Held, Closed> state = Open();
-
-  kj::Promise<void> idleTask = nullptr;
-  // Sends a held response if the event loop goes idle while still Held. Not part of `Held`, so
-  // the callback can transition `state` to `Closed` without destroying itself.
 
   void sendHeld() {
     KJ_IF_SOME(held, state.tryGet<Held>()) {
@@ -997,8 +996,11 @@ public:
   InlineResponseBody(HttpOverCapnpFactory& factory, StartResponseRequest request,
                      uint64_t expectedSize, kj::Maybe<kj::Own<ReturnedResponse>> returned)
       : factory(factory), returned(kj::mv(returned)),
-        state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none }),
-        idleTask(kj::evalLast([this]() { startStreaming(); }).eagerlyEvaluate(nullptr)) {}
+        state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none, {} }) {
+    state.get<Pending>().idleTask.start(kj::yieldUntilQueueEmpty()).then(
+        [this]() { startStreaming(); },
+        [](kj::Exception&& e) { KJ_LOG(ERROR, e); });
+  }
 
   ~InlineResponseBody() noexcept(false) {
     KJ_SWITCH_ONEOF(state) {
@@ -1087,6 +1089,8 @@ private:
     uint64_t expectedSize;
     kj::Vector<byte> buffered;
     kj::Maybe<Disconnect> earlyDisconnect;  // set if whenWriteDisconnected() was called
+    kj::SingleTask idleTask;
+    // Starts streaming if the body is still pending when the event loop goes idle.
   };
 
   struct Streaming {
@@ -1107,10 +1111,6 @@ private:
   HttpOverCapnpFactory& factory;
   kj::Maybe<kj::Own<ReturnedResponse>> returned;  // set if the response may be returned
   kj::OneOf<Pending, Streaming, Done> state;
-
-  kj::Promise<void> idleTask;
-  // Starts streaming if the body is still pending when the event loop goes idle. Not part of
-  // `Pending`, so that the task can change the state without destroying itself.
 
   void bufferPieces(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) {
     // Handles a write made while nothing is being streamed. Throws, and keeps none of the
@@ -1144,9 +1144,8 @@ private:
     pending.request.getResponse().setInlineBody(pending.buffered.asPtr());
     auto request = kj::mv(pending.request);
     auto disconnect = kj::mv(pending.earlyDisconnect);
-    // The request has its own copy of the body, so this also frees the buffer.
+    // The request has its own copy of the body, so this also frees the buffer and cancels idleTask.
     state = Done();
-    idleTask = nullptr;
     KJ_IF_SOME(d, disconnect) {
       d.fulfiller->fulfill(kj::NEVER_DONE);
     }
@@ -1302,7 +1301,7 @@ public:
       context(context), factory(factory) {}
 
   void accept(uint statusCode, kj::StringPtr statusText, const kj::HttpHeaders& headers) override {
-    KJ_REQUIRE(replyTask == kj::none, "already called accept() or reject()");
+    KJ_REQUIRE(!replied, "already called accept() or reject()");
 
     auto req = context.startConnectRequest();
     auto rpcResponse = req.initResponse();
@@ -1311,7 +1310,8 @@ public:
     rpcResponse.adoptHeaders(factory.headersToCapnp(
         headers, Orphanage::getForMessageContaining(rpcResponse)));
 
-    replyTask = req.sendIgnoringResult();
+    replyTask.start(req.sendIgnoringResult()).catch_([](kj::Exception&&) {});
+    replied = true;
   }
 
   kj::Own<kj::AsyncOutputStream> reject(
@@ -1319,7 +1319,7 @@ public:
       kj::StringPtr statusText,
       const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
-    KJ_REQUIRE(replyTask == kj::none, "already called accept() or reject()");
+    KJ_REQUIRE(!replied, "already called accept() or reject()");
     auto pipe = kj::newOneWayPipe(expectedBodySize);
 
     auto req = context.startErrorRequest();
@@ -1335,21 +1335,23 @@ public:
       rpcResponse.getBodySize().setFixed(size);
     }
 
-    replyTask = req.send().then(
+    replyTask.start(req.send().then(
         [this, errorBody = kj::mv(errorBody)](auto resp) mutable -> kj::Promise<void> {
       auto body = factory.streamFactory.capnpToKjExplicitEnd(resp.getBody());
       return errorBody->pumpTo(*body)
           .then([&body = *body](uint64_t) mutable {
         return body.end();
       }).attach(kj::mv(errorBody), kj::mv(body));
-    });
+    })).catch_([](kj::Exception&&) {});
+    replied = true;
 
     return kj::mv(pipe.out);
   }
 
   capnp::HttpService::ConnectClientRequestContext::Client context;
   capnp::HttpOverCapnpFactory& factory;
-  kj::Maybe<kj::Promise<void>> replyTask;
+  bool replied = false;
+  kj::SingleTask replyTask;
 };
 
 

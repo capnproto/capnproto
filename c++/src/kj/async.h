@@ -938,6 +938,201 @@ PromiseCrossThreadFulfillerPair<T> newPromiseAndCrossThreadFulfiller();
 // equivalent to writing: `getCurrentThreadExecutor().newPromiseAndCrossThreadfulfiller()`.
 
 // =======================================================================================
+// SingleTask
+
+struct SingleTaskOptions {
+  bool replace = false;
+  // When false (default), starting on an occupied slot throws without disturbing the pending
+  // task. When true, installs the new task before synchronously canceling the old one; cleanup
+  // sees the new task and may cancel or replace it or destroy the slot, and a throwing cleanup
+  // propagates without rolling back the replacement.
+};
+
+class SingleTask: private AsyncObject {
+  // Owns one pending operation on the current event loop. Unlike a stored eager promise, the
+  // slot is already empty when either callback runs. The callback may start another operation,
+  // cancel it, or destroy the SingleTask. Returning from the callback won't affect a new task.
+  //
+  // Prefer SingleTask over Maybe<Promise<void>> (or a nullable eager Promise<void>) for owning
+  // a single background operation with completion callbacks. Beyond preventing terminal
+  // self-cancellation, SingleTask keeps callbacks and their captures alive even if delivery
+  // destroys the SingleTask, takes callbacks by value (avoiding Promise::then()'s dangling
+  // reference to local functors), unregisters and disarms before teardown on cancel(), and
+  // installs the successor before canceling the predecessor when options.replace is true. When
+  // migrating code, note that isPending() is already false during delivery (so it is not a
+  // reentrancy/busy guard), and exceptions thrown by callbacks are logged and swallowed rather
+  // than propagated.
+  //
+  // Put reentrant work in the callbacks, not in the input promise. The slot is cleared when
+  // the terminal event fires, BEFORE evaluating lazy continuations and destroying the input.
+  // From then on delivery cannot be canceled, even by cleanup that destroys the slot. Ensure
+  // any borrows used in delivery survive that cleanup. Earlier stages (e.g. a coroutine or a
+  // continuation returning a promise) can run while still pending and must not cancel themselves.
+  //
+  // Typical usage:
+  //
+  //   // 1. Mutually exclusive callbacks (safe if onSuccess may destroy `this` or restart `task`):
+  //   task.start(readNext()).then(
+  //       [this](Message msg) { handle(kj::mv(msg)); },
+  //       [this](kj::Exception&& e) { onError(kj::mv(e)); });
+  //
+  //   // 2. Route exceptions from BOTH the input promise AND the success callback to onError:
+  //   task.start(readNext())
+  //       .then([this](Message msg) { handle(kj::mv(msg)); })
+  //       .catch_([this](kj::Exception&& e) { abort(kj::mv(e)); });
+  //
+  //   // 3. Watch a Promise<void> for failure only (success releases the slot silently):
+  //   task.start(watchPeer()).catch_([this](kj::Exception&& e) { onDisconnect(kj::mv(e)); });
+  //
+  //   // 4. Replace any currently pending task (installs new task before canceling old one):
+  //   task.start(timer.afterDelay(timeout), {.replace = true}).then(
+  //       [this]() { onTimeout(); },
+  //       [this](kj::Exception&& e) { onError(kj::mv(e)); });
+  //
+  //   // 5. Defer synchronous work to a later event-loop turn (like kj::evalLater()):
+  //   task.start(kj::yield())
+  //       .then([this]() { flush(); })
+  //       .catch_([this](kj::Exception&& e) { abort(kj::mv(e)); });
+
+public:
+  using Options = SingleTaskOptions;
+
+  template <typename T>
+  class [[nodiscard]] Starter;
+
+  class [[nodiscard]] CatchStarter {
+    // Returned by Starter::then(func). Finalize in the same expression with .catch_(onError);
+    // nothing is scheduled on the SingleTask until .catch_() is called.
+  public:
+    KJ_DISALLOW_COPY_AND_MOVE(CatchStarter);
+
+    template <typename ErrorFunc>
+    void catch_(ErrorFunc onError) && {
+      static_assert(isSameType<_::ReturnType<ErrorFunc, Exception>, void>(),
+          "SingleTask callbacks must return void");
+      slot.startImpl(input.catch_(kj::mv(onError), location), options, location);
+    }
+    // Handles errors from both the input promise and the preceding then() callback (including
+    // throwing destructors in that callback's captures). `onError` is a functor taken by value
+    // with signature `void(kj::Exception&&)` (or `kj::Exception` / `const kj::Exception&`).
+    // Exceptions thrown by `onError` itself are logged and swallowed.
+
+  private:
+    CatchStarter(SingleTask& slot, Promise<void>&& input, Options options, SourceLocation location)
+        : slot(slot), input(kj::mv(input)), options(options), location(location) {}
+
+    SingleTask& slot;
+    Promise<void> input;
+    Options options;
+    SourceLocation location;
+
+    template <typename>
+    friend class Starter;
+  };
+
+  template <typename T>
+  class [[nodiscard]] Starter {
+    // Returned by SingleTask::start(). Finalize in the same expression with one of:
+    // - `.then(onSuccess, onError)`     (mutually exclusive callbacks)
+    // - `.then(func).catch_(onError)`   (onError catches both input and func failures)
+    // - `.catch_(onError)`              (Promise<void> only; ignores success)
+    // Nothing is scheduled on the SingleTask until a terminal callback is attached.
+  public:
+    KJ_DISALLOW_COPY_AND_MOVE(Starter);
+
+    template <typename Func, typename ErrorFunc>
+    void then(Func onSuccess, ErrorFunc onError) && {
+      static_assert(isSameType<_::ReturnType<Func, T>, void>() &&
+                    isSameType<_::ReturnType<ErrorFunc, Exception>, void>(),
+          "SingleTask callbacks must return void");
+      slot.startImpl(input.then(kj::mv(onSuccess), kj::mv(onError), location), options, location);
+    }
+    // Mutually exclusive delivery, like Promise::then(onSuccess, onError).
+    //
+    // Expected callback shapes (functors/lambdas, taken by value, must return void):
+    // - `onSuccess`: `void(T&&)` (or `void()` when `T` is `void`; `T` or `const T&` also accepted).
+    // - `onError`: `void(kj::Exception&&)` (or `kj::Exception` / `const kj::Exception&`).
+    //
+    // Input cleanup errors are handled as in Promise::then(). Exceptions from the callbacks
+    // themselves are logged and swallowed, not passed to onError or propagated; use
+    // `.then(func).catch_(onError)` to route success-callback failures to onError, or catch
+    // explicitly if callback failures must propagate.
+
+    template <typename Func>
+    CatchStarter then(Func func) && {
+      // A void result keeps both transforms lazy until the terminal event calls get().
+      static_assert(isSameType<_::ReturnType<Func, T>, void>(),
+          "SingleTask callbacks must return void");
+      return CatchStarter(slot, input.then(kj::mv(func)), options, location);
+    }
+    // Chains a success callback and requires a trailing `.catch_(onError)` that catches failures
+    // from both the input promise and `func`, like Promise::then(func).catch_(onError). `func` is
+    // a functor taken by value with signature `void(T&&)` (or `void()` when `T` is `void`). Use
+    // `.then(onSuccess, onError)` instead if `func` can invalidate `onError`'s captures: `onError`
+    // may run after `func` destroys the owner and throws, or after `func`'s captures are released.
+
+    template <typename ErrorFunc, typename U = T, typename = EnableIf<isSameType<U, void>()>>
+    void catch_(ErrorFunc onError) && {
+      static_assert(isSameType<_::ReturnType<ErrorFunc, Exception>, void>(),
+          "SingleTask callbacks must return void");
+      slot.startImpl(input.catch_(kj::mv(onError), location), options, location);
+    }
+    // Available only for Promise<void>. Releases the slot silently on success and delivers
+    // failures to `onError`, a functor taken by value with signature `void(kj::Exception&&)` (or
+    // `kj::Exception` / `const kj::Exception&`). Use `.then(onSuccess, onError)` instead if
+    // successful completion would indicate a bug.
+
+  private:
+    Starter(SingleTask& slot, Promise<T>&& input, Options options, SourceLocation location)
+        : slot(slot), input(kj::mv(input)), options(options), location(location) {}
+
+    SingleTask& slot;
+    Promise<T> input;
+    Options options;
+    SourceLocation location;
+
+    friend class SingleTask;
+  };
+
+  SingleTask();
+  ~SingleTask() noexcept(false);
+  KJ_DISALLOW_COPY(SingleTask);
+  SingleTask(SingleTask&& other) noexcept;
+  SingleTask& operator=(SingleTask&& other);
+  // Moving transfers pending work, not references captured in callbacks. Assignment installs
+  // the incoming task before canceling the old one, so cleanup sees the new state.
+
+  template <typename T>
+  Starter<T> start(Promise<T>&& input, Options options = {}, SourceLocation location = {}) {
+    return Starter<T>(*this, kj::mv(input), options, location);
+  }
+  Starter<void> start(Promise<void>&& input, Options options = {}, SourceLocation location = {}) {
+    return Starter<void>(*this, kj::mv(input), options, location);
+  }
+  // Begins scheduling an operation on the slot (requiring an empty slot unless options.replace
+  // is true). Even an already-ready input is delivered asynchronously. Chain `.then(onSuccess,
+  // onError)`, `.then(func).catch_(onError)`, or (for Promise<void>) `.catch_(onError)` to
+  // attach callbacks and install the task. Pass `kj::yield()` to defer synchronous work to a
+  // later turn, like `kj::evalLater()`.
+
+  bool isPending() const { return task.get() != nullptr; }
+  // Reports whether the slot holds an undispatched task (including ready inputs awaiting
+  // dispatch), not whether a delivery callback is currently executing. Use a separate busy flag
+  // if reentrant calls during delivery must be suppressed.
+
+  void cancel();
+  // Synchronously drops pending work without delivery. The slot is empty during cleanup, so
+  // recursive cancel() is harmless and a new task started by cleanup survives. As usual, don't
+  // start work on an object being destroyed.
+
+private:
+  class Task;
+  Own<Task, _::PromiseDisposer> task;
+
+  void startImpl(Promise<void>&& delivery, Options options, SourceLocation location);
+};
+
+// =======================================================================================
 // Canceler
 
 class Canceler: private AsyncObject {
@@ -1007,22 +1202,22 @@ private:
   class AdapterImpl: public AdapterBase {
   public:
     AdapterImpl(PromiseFulfiller<T>& fulfiller,
-                Canceler& canceler, Promise<T> inner)
+                Canceler& canceler, Promise<T> innerParam)
         : AdapterBase(canceler),
-          fulfiller(fulfiller),
-          inner(inner.then(
-              [&fulfiller](T&& value) { fulfiller.fulfill(kj::mv(value)); },
-              [&fulfiller](Exception&& e) { fulfiller.reject(kj::mv(e)); })
-              .eagerlyEvaluate(nullptr)) {}
+          fulfiller(fulfiller) {
+      inner.start(kj::mv(innerParam)).then(
+          [&fulfiller](T&& value) { fulfiller.fulfill(kj::mv(value)); },
+          [&fulfiller](Exception&& e) { fulfiller.reject(kj::mv(e)); });
+    }
 
     void cancel(Exception&& e) override {
       fulfiller.reject(kj::mv(e));
-      inner = nullptr;
+      inner.cancel();
     }
 
   private:
     PromiseFulfiller<T>& fulfiller;
-    Promise<void> inner;
+    SingleTask inner;
   };
 
   Maybe<AdapterBase&> list;
@@ -1039,7 +1234,7 @@ public:
 
 private:
   kj::PromiseFulfiller<void>& fulfiller;
-  kj::Promise<void> inner;
+  kj::SingleTask inner;
 };
 
 // =======================================================================================

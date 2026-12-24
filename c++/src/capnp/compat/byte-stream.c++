@@ -599,11 +599,51 @@ public:
                kj::PromiseFulfillerPair<void> paf = kj::newPromiseAndFulfiller<void>())
         : parent(parent), inner(kj::mv(inner)),
           readyFulfiller(kj::mv(paf.fulfiller)),
-          readyPromise(paf.promise.fork()),
-          task(nullptr) {}
+          readyPromise(paf.promise.fork()) {}
 
     void startProbing() {
-      task = probeForShorterPath();
+      task.start(kj::evalNow([&]() -> kj::Promise<uint64_t> {
+        return pumpTo(*inner, kj::maxValue);
+      })).then([this](uint64_t actual) {
+        KJ_IF_SOME(f, doneFulfiller) {
+          f->fulfill();
+          doneFulfiller = kj::none;
+        }
+        KJ_IF_SOME(currentParent, parent) {
+          KJ_IF_SOME(prober, currentParent.state.tryGet<kj::Own<PathProber>>()) {
+            // Either we didn't find any shorter path at all during probing and faked an EOF
+            // to get out of the probe (see comments in tryRead()), or we DID find a shorter path,
+            // completed a pumpTo() using a substream, and that substream redirected back to us,
+            // and THEN we couldn't find any further shorter paths for subsequent pumps.
+            //
+            // Hold `ownProber` on the stack until after `readyFulfiller->fulfill()` so `this`
+            // stays alive through the state transition and is then destroyed safely now that the
+            // SingleTask slot is already empty.
+            auto ownProber = kj::mv(prober);
+            parent = kj::none;
+
+            // OK, now we can change the parent state and signal it to proceed.
+            currentParent.state = kj::mv(inner);
+            readyFulfiller->fulfill();
+          }
+        }
+      }, [this](kj::Exception&& exception) {
+        // Something threw, so propagate the exception to break the parent.
+        readyFulfiller->reject(kj::mv(exception));
+        KJ_IF_SOME(f, doneFulfiller) {
+          f->fulfill();
+          doneFulfiller = kj::none;
+        }
+      });
+    }
+
+    kj::Promise<void> whenDone() {
+      if (!task.isPending()) {
+        return kj::READY_NOW;
+      }
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      doneFulfiller = kj::mv(paf.fulfiller);
+      return kj::mv(paf.promise);
     }
 
     void setNewParent(CapnpToKjStreamAdapter& newParent) {
@@ -688,37 +728,10 @@ public:
     // declare fulfiller first, so that destructor doesn't try to resolve the promise
     kj::Own<kj::PromiseFulfiller<void>> readyFulfiller;
     kj::ForkedPromise<void> readyPromise;
-    kj::Promise<void> task;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> doneFulfiller;
+    kj::SingleTask task;
 
     friend class SubstreamCallbackImpl;
-
-    kj::Promise<void> probeForShorterPath() {
-      return kj::evalNow([&]() -> kj::Promise<uint64_t> {
-        return pumpTo(*inner, kj::maxValue);
-      }).then([this](uint64_t actual) {
-        KJ_IF_SOME(currentParent, parent) {
-          KJ_IF_SOME(prober, currentParent.state.tryGet<kj::Own<PathProber>>()) {
-            // Either we didn't find any shorter path at all during probing and faked an EOF
-            // to get out of the probe (see comments in tryRead(), or we DID find a shorter path,
-            // completed a pumpTo() using a substream, and that substream redirected back to us,
-            // and THEN we couldn't find any further shorter paths for subsequent pumps.
-
-            // HACK: If we overwrite the Probing state now, we'll delete ourselves and delete
-            //   this task promise, which is an error... let the event loop do it later by
-            //   detaching.
-            task.attach(kj::mv(prober)).detach([](kj::Exception&&){});
-            parent = kj::none;
-
-            // OK, now we can change the parent state and signal it to proceed.
-            currentParent.state = kj::mv(inner);
-            readyFulfiller->fulfill();
-          }
-        }
-      }).eagerlyEvaluate([this](kj::Exception&& exception) mutable {
-        // Something threw, so propagate the exception to break the parent.
-        readyFulfiller->reject(kj::mv(exception));
-      });
-    }
   };
 
 protected:
@@ -935,7 +948,7 @@ private:
       originalPumpfulfiller->fulfill(context.getParams().getByteCount());
 
       // Give the original pump task a chance to finish up.
-      co_await pathProber->task;
+      co_await pathProber->whenDone();
 
       // If the PathProber originally wrapped a stream with an end() method, we need to call that
       // now.

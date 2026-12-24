@@ -244,20 +244,99 @@ void Canceler::AdapterBase::unlink() {
 }
 
 Canceler::AdapterImpl<void>::AdapterImpl(kj::PromiseFulfiller<void>& fulfiller,
-            Canceler& canceler, kj::Promise<void> inner)
+            Canceler& canceler, kj::Promise<void> innerParam)
     : AdapterBase(canceler),
-      fulfiller(fulfiller),
-      inner(inner.then(
-          [&fulfiller]() { fulfiller.fulfill(); },
-          [&fulfiller](kj::Exception&& e) { fulfiller.reject(kj::mv(e)); })
-          .eagerlyEvaluate(nullptr)) {}
+      fulfiller(fulfiller) {
+  inner.start(kj::mv(innerParam)).then(
+      [&fulfiller]() { fulfiller.fulfill(); },
+      [&fulfiller](kj::Exception&& e) { fulfiller.reject(kj::mv(e)); });
+}
 
 void Canceler::AdapterImpl<void>::cancel(kj::Exception&& e) {
   fulfiller.reject(kj::mv(e));
-  inner = nullptr;
+  inner.cancel();
 }
 
 // =======================================================================================
+
+class SingleTask::Task final: public _::PromiseArenaMember, public _::Event {
+public:
+  Task(_::OwnPromiseNode&& node, SingleTask& slot, SourceLocation location)
+      : Event(location), slot(&slot), node(kj::mv(node)) {
+    this->node->setSelfPointer(&this->node);
+    this->node->onReady(this);
+  }
+
+  void destroy() override {
+    // Event's destructor runs after node's. Unregister and unqueue first in case cancellation
+    // cleanup traces or pumps the loop from outside an event callback.
+    if (node.get() != nullptr) {
+      node->onReady(nullptr);
+    }
+    disarm();
+    freePromise(this);
+  }
+
+  SingleTask* slot;  // Updated when a container relocates its elements.
+
+private:
+  _::OwnPromiseNode node;
+
+  void fire() override {
+    // The terminal then() is a synchronous transform, so get() runs the delivery. Take ownership
+    // first: even evaluating the input can destroy the slot. Keep the event alive until its
+    // node (which may share the event's arena) and both callbacks have been destroyed.
+    auto self = kj::mv(slot->task);
+    _::ExceptionOr<_::Void> result;
+    node->get(result);
+    permitSelfDestruction();
+    KJ_IF_SOME(e, result.exception) {
+      KJ_LOG(ERROR, "exception in SingleTask callback", e);
+    }
+    KJ_IF_SOME(e, kj::runCatchingExceptions([this]() { node = nullptr; })) {
+      KJ_LOG(ERROR, "exception destroying SingleTask callbacks", e);
+    }
+  }
+
+  void traceEvent(_::TraceBuilder& builder) override {
+    if (node.get() != nullptr) {
+      node->tracePromise(builder, true);
+    }
+  }
+};
+
+SingleTask::SingleTask() = default;
+SingleTask::~SingleTask() noexcept(false) {
+  // Keep the empty slot alive while cancellation cleanup runs.
+  cancel();
+}
+
+SingleTask::SingleTask(SingleTask&& other) noexcept: task(kj::mv(other.task)) {
+  if (isPending()) task->slot = this;
+}
+
+SingleTask& SingleTask::operator=(SingleTask&& other) {
+  if (this == &other) return *this;
+  auto old = kj::mv(task);
+  task = kj::mv(other.task);
+  if (isPending()) task->slot = this;
+  return *this;
+}
+
+void SingleTask::startImpl(Promise<void>&& delivery, Options options, SourceLocation location) {
+  KJ_REQUIRE(options.replace || !isPending(), "SingleTask already pending");
+  // Build the successor before disturbing the slot, then install it before canceling the
+  // predecessor so cleanup sees the new state.
+  auto next = _::PromiseDisposer::appendPromise<Task>(
+      _::PromiseNode::from(kj::mv(delivery)), *this, location);
+  auto old = kj::mv(task);
+  task = kj::mv(next);
+}
+
+void SingleTask::cancel() {
+  // Don't write to the slot after releasing the node: cleanup can start another task.
+  auto canceled = kj::mv(task);
+}
 
 TaskSet::TaskSet(TaskSet::ErrorHandler& errorHandler, SourceLocation location)
   : errorHandler(errorHandler), location(location) {}

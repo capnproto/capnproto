@@ -964,17 +964,17 @@ private:
         // reached EOF, and therefore the abortRead() on the other end would *not* propagate an
         // exception! We need the same behavior here. To that end, we need to detect if we're at EOF
         // by reading one last byte.
-        checkEofTask = kj::evalNow([&]() {
+        checkEofTask.start(kj::evalNow([&]() {
           static char junk;
-          return input.tryRead(&junk, 1, 1).then([this](uint64_t n) {
-            if (n == 0) {
-              fulfiller.fulfill(kj::cp(pumpedSoFar));
-            } else {
-              fulfiller.reject(KJ_EXCEPTION(DISCONNECTED, "read end of pipe was aborted"));
-            }
-          }).eagerlyEvaluate([this](kj::Exception&& e) {
-            fulfiller.reject(kj::mv(e));
-          });
+          return input.tryRead(&junk, 1, 1);
+        })).then([this](size_t n) {
+          if (n == 0) {
+            fulfiller.fulfill(kj::cp(pumpedSoFar));
+          } else {
+            fulfiller.reject(KJ_EXCEPTION(DISCONNECTED, "read end of pipe was aborted"));
+          }
+        }, [this](kj::Exception&& e) {
+          fulfiller.reject(kj::mv(e));
         });
       } else {
         // Read is in-flight; by definition we are not at EOF.
@@ -1028,7 +1028,7 @@ private:
     uint64_t amount;
     uint64_t pumpedSoFar = 0;
     Canceler canceler;
-    kj::Promise<void> checkEofTask = nullptr;
+    kj::SingleTask checkEofTask;
 
     // If true, a tryRead() call is either still in progress or didn't complete sucessfully.
     // In this case, we cannot invoke tryRead() again during an abortRead() call.
@@ -2443,24 +2443,24 @@ private:
   }
 
   void ensurePulling() {
-    if (!pulling) {
-      pulling = true;
-      UnwindDetector unwind;
-      KJ_DEFER(if (unwind.isUnwinding()) pulling = false);
-      pullPromise = pull();
+    if (!pullTask.isPending()) {
+      pullTask.start(pullLoop())
+          .then([this]() {
+            // Re-check in case a sink was added while pullLoop() was winding down.
+            if (analyzeSinks() != kj::none) {
+              ensurePulling();
+            }
+          })
+          .catch_([this](Exception&& exception) {
+            // Exception from our loop, not from inner tryRead(). Something is broken; tell
+            // everybody!
+            for (auto& branch: branches) {
+              KJ_IF_SOME(sink, branch.sink) {
+                sink.reject(KJ_EXCEPTION(FAILED, "Exception in tee loop", exception));
+              }
+            }
+          });
     }
-  }
-
-  Promise<void> pull() {
-    return pullLoop().eagerlyEvaluate([this](Exception&& exception) {
-      // Exception from our loop, not from inner tryRead(). Something is broken; tell everybody!
-      pulling = false;
-      for (auto& branch: branches) {
-        KJ_IF_SOME(sink, branch.sink) {
-          sink.reject(KJ_EXCEPTION(FAILED, "Exception in tee loop", exception));
-        }
-      }
-    });
   }
 
   constexpr static size_t MAX_BLOCK_SIZE = 1 << 14;  // 16k
@@ -2470,8 +2470,7 @@ private:
   Maybe<uint64_t> length;
   List<Branch, &Branch::link> branches;
   Maybe<Stoppage> stoppage;
-  Promise<void> pullPromise = READY_NOW;
-  bool pulling = false;
+  SingleTask pullTask;
 
 private:
   Promise<void> pullLoop() {
@@ -2497,7 +2496,6 @@ private:
 
       if (need == kj::none) {
         // No more sinks, stop pulling.
-        pulling = false;
         return READY_NOW;
       }
 
@@ -2674,7 +2672,7 @@ Tee newTee(Own<AsyncInputStream> input, uint64_t limit) {
 
 namespace {
 
-class PromisedAsyncIoStream final: public kj::AsyncIoStream, private kj::TaskSet::ErrorHandler {
+class PromisedAsyncIoStream final: public kj::AsyncIoStream {
   // An AsyncIoStream which waits for a promise to resolve then forwards all calls to the promised
   // stream.
 
@@ -2682,8 +2680,7 @@ public:
   PromisedAsyncIoStream(kj::Promise<kj::Own<AsyncIoStream>> promise)
       : promise(promise.then([this](kj::Own<AsyncIoStream> result) {
           stream = kj::mv(result);
-        }).fork()),
-        tasks(*this) {}
+        }).fork()) {}
 
   kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
     KJ_IF_SOME(s, stream) {
@@ -2794,20 +2791,28 @@ public:
   void shutdownWrite() override {
     KJ_IF_SOME(s, stream) {
       return s->shutdownWrite();
-    } else {
-      tasks.add(promise.addBranch().then([this]() {
-        return KJ_ASSERT_NONNULL(stream)->shutdownWrite();
-      }));
+    } else if (!shutdownWriteTask.isPending()) {
+      shutdownWriteTask.start(promise.addBranch())
+          .then([this]() {
+            KJ_ASSERT_NONNULL(stream)->shutdownWrite();
+          })
+          .catch_([](kj::Exception&& exception) {
+            KJ_LOG(ERROR, exception);
+          });
     }
   }
 
   void abortRead() override {
     KJ_IF_SOME(s, stream) {
       return s->abortRead();
-    } else {
-      tasks.add(promise.addBranch().then([this]() {
-        return KJ_ASSERT_NONNULL(stream)->abortRead();
-      }));
+    } else if (!abortReadTask.isPending()) {
+      abortReadTask.start(promise.addBranch())
+          .then([this]() {
+            KJ_ASSERT_NONNULL(stream)->abortRead();
+          })
+          .catch_([](kj::Exception&& exception) {
+            KJ_LOG(ERROR, exception);
+          });
     }
   }
 
@@ -2822,11 +2827,8 @@ public:
 private:
   kj::ForkedPromise<void> promise;
   kj::Maybe<kj::Own<AsyncIoStream>> stream;
-  kj::TaskSet tasks;
-
-  void taskFailed(kj::Exception&& exception) override {
-    KJ_LOG(ERROR, exception);
-  }
+  kj::SingleTask shutdownWriteTask;
+  kj::SingleTask abortReadTask;
 };
 
 class PromisedAsyncOutputStream final: public kj::AsyncOutputStream {
@@ -3278,7 +3280,7 @@ class AggregateConnectionReceiver final: public ConnectionReceiver {
 public:
   AggregateConnectionReceiver(Array<Own<ConnectionReceiver>> receiversParam)
       : receivers(kj::mv(receiversParam)),
-        acceptTasks(kj::heapArray<Maybe<Promise<void>>>(receivers.size())) {}
+        acceptTasks(kj::heapArray<SingleTask>(receivers.size())) {}
 
   Promise<Own<AsyncIoStream>> accept() override {
     return acceptAuthenticated().then([](AuthenticatedStream&& authenticated) {
@@ -3331,7 +3333,7 @@ public:
 
 private:
   Array<Own<ConnectionReceiver>> receivers;
-  Array<Maybe<Promise<void>>> acceptTasks;
+  Array<SingleTask> acceptTasks;
 
   struct Waiter {
     Waiter(PromiseFulfiller<AuthenticatedStream>& fulfiller,
@@ -3356,15 +3358,16 @@ private:
 
   void ensureAllAccepting() {
     for (auto i: kj::indices(receivers)) {
-      if (acceptTasks[i] == kj::none) {
-        acceptTasks[i] = acceptLoop(i);
+      if (!acceptTasks[i].isPending()) {
+        startAccept(i);
       }
     }
   }
 
-  Promise<void> acceptLoop(size_t index) {
-    return kj::evalNow([&]() { return receivers[index]->acceptAuthenticated(); })
-        .then([this](AuthenticatedStream&& as) {
+  void startAccept(size_t index) {
+    acceptTasks[index].start(kj::evalNow([&]() {
+      return receivers[index]->acceptAuthenticated();
+    })).then([this, index](AuthenticatedStream&& as) {
       if (waiters.empty()) {
         backlog.push_back(kj::mv(as));
       } else {
@@ -3372,7 +3375,10 @@ private:
         waiter.fulfiller.fulfill(kj::mv(as));
         waiters.remove(waiter);
       }
-    }, [this](Exception&& e) {
+      if (!waiters.empty()) {
+        startAccept(index);
+      }
+    }, [this, index](Exception&& e) {
       if (waiters.empty()) {
         backlog.push_back(kj::mv(e));
       } else {
@@ -3380,21 +3386,8 @@ private:
         waiter.fulfiller.reject(kj::mv(e));
         waiters.remove(waiter);
       }
-    }).then([this, index]() -> Promise<void> {
-      if (waiters.empty()) {
-        // Don't keep accepting if there's no one waiting.
-        // HACK: We can't cancel ourselves, so detach the task so we can null out the slot.
-        //   We know that the promise we're detaching here is exactly the promise that's currently
-        //   executing and has no further `.then()`s on it, so no further callbacks will run in
-        //   detached state... we're just using `detach()` as a tricky way to have the event loop
-        //   dispose of this promise later after we've returned.
-        // TODO(cleanup): This pattern has come up several times, we need a better way to handle
-        //   it.
-        KJ_ASSERT_NONNULL(acceptTasks[index]).detach([](auto&&) {});
-        acceptTasks[index] = kj::none;
-        return READY_NOW;
-      } else {
-        return acceptLoop(index);
+      if (!waiters.empty()) {
+        startAccept(index);
       }
     });
   }

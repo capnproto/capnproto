@@ -337,7 +337,7 @@ public:
       : ClientHook(MEMBRANE_BRAND), inner(kj::mv(inner)), policy(kj::mv(policyParam)),
         reverse(reverse) {
     KJ_IF_SOME(r, policy->onRevoked()) {
-      revocationTask = r.eagerlyEvaluate([this](kj::Exception&& exception) {
+      revocationTask.start(kj::mv(r)).catch_([this](kj::Exception&& exception) {
         // Since `inner` will be overwritten here and could even be destroyed, it's important that
         // we clear our map entry, which is keyed by `inner`'s address.
         removeFromMap();
@@ -552,7 +552,7 @@ private:
   bool reverse;
   bool revoked = false;
   kj::Maybe<kj::Rc<ClientHook>> resolved;
-  kj::Promise<void> revocationTask = nullptr;
+  kj::SingleTask revocationTask;
 
   void removeFromMap() noexcept {
     // Remove this object from the policy's wrapper map.
