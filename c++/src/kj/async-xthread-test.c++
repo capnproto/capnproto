@@ -1129,11 +1129,16 @@ KJ_TEST("cross-thread fulfiller isWaiting concurrent with cancellation") {
   auto paf = kj::newPromiseAndCrossThreadFulfiller<void>();
   auto* fulfiller = paf.fulfiller.get();
 
+  // The observers spin without yielding, so leave a CPU each for this thread and the fulfilling
+  // thread, which this test waits on. Observers beyond that can't run at the same time as the
+  // fulfill anyway, and on Windows, whose scheduler lets busy threads starve others for whole
+  // quanta, oversubscribing the CPUs has stalled this test for over 30 seconds.
+  uint cpus = std::thread::hardware_concurrency();
 #if KJ_HAS_COMPILER_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__)
   // TSAN serializes atomic operations, so a large number of polling threads is extremely slow.
-  constexpr uint OBSERVER_COUNT = 4;
+  const uint OBSERVER_COUNT = kj::max(1u, kj::min(4u, cpus - kj::min(cpus, 2u)));
 #else
-  constexpr uint OBSERVER_COUNT = 64;
+  const uint OBSERVER_COUNT = kj::max(1u, kj::min(64u, cpus - kj::min(cpus, 2u)));
 #endif
   std::atomic<uint> entered(0);
   std::atomic<bool> start(false);
