@@ -25,10 +25,12 @@ namespace capnp {
 
 namespace {
 
+const uint RECONNECT_BRAND = 0;
+
 class ReconnectHook final: public ClientHook, public AutoReconnectController {
 public:
   ReconnectHook(kj::Function<Capability::Client()> connectParam, bool lazy = false)
-      : connect(kj::mv(connectParam)),
+      : ClientHook(&RECONNECT_BRAND), connect(kj::mv(connectParam)),
         current(lazy ? kj::Maybe<kj::Rc<ClientHook>>() : ClientHook::from(connect())) {}
 
   Request<AnyPointer, AnyPointer> newCall(
@@ -73,13 +75,18 @@ public:
   }
 
   void reset() override {
+    // In-flight calls still belong to the old target, just as on an automatic disconnect.
+    ++generation;
     current = kj::none;
   }
+
+  // Zero is reserved for clients that are not local reconnect wrappers.
+  uint64_t getGeneration() const { return generation; }
 
 private:
   kj::Function<Capability::Client()> connect;
   kj::Maybe<kj::Rc<ClientHook>> current;
-  uint generation = 0;
+  uint64_t generation = 1;
 
   template <typename T>
   void wrap(kj::Promise<T>& promise) {
@@ -142,6 +149,21 @@ private:
 };
 
 }  // namespace
+
+uint64_t _::getAutoReconnectGeneration(Capability::Client& client) {
+  auto hook = ClientHook::from(client);
+  auto* target = hook.get();
+  // A promised capability can resolve to a reconnect wrapper after the adapter is constructed.
+  for (;;) {
+    KJ_IF_SOME(resolved, target->getResolved()) {
+      target = &resolved;
+    } else {
+      break;
+    }
+  }
+  if (!target->isBrand(&RECONNECT_BRAND)) return 0;
+  return kj::downcast<ReconnectHook>(*target).getGeneration();
+}
 
 Capability::Client autoReconnect(kj::Function<Capability::Client()> connect) {
   return Capability::Client(kj::rc<ReconnectHook>(kj::mv(connect)));

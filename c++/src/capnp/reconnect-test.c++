@@ -264,6 +264,72 @@ KJ_TEST("lazyAutoReconnectWithController() through RPC (exercises call() / CallC
   });
 }
 
+KJ_TEST("getAutoReconnectGeneration() tracks reset, disconnect, and promised clients") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+
+  // Non-reconnect clients report generation 0.
+  test::TestInterface::Client direct = kj::heap<TestInterfaceImpl>(1);
+  KJ_EXPECT(getAutoReconnectGeneration(direct) == 0);
+  test::TestInterface::Client nullClient = nullptr;
+  KJ_EXPECT(getAutoReconnectGeneration(nullClient) == 0);
+
+  TestInterfaceImpl* currentServer = nullptr;
+  uint connectCount = 0;
+  auto reconnect = lazyAutoReconnectWithController([&]() {
+    auto server = kj::heap<TestInterfaceImpl>(++connectCount);
+    currentServer = server;
+    return test::TestInterface::Client(kj::mv(server));
+  });
+
+  // Reading generation does not trigger a lazy connection.
+  uint64_t gen1 = getAutoReconnectGeneration(reconnect.cap);
+  KJ_EXPECT(gen1 == 1);
+  KJ_EXPECT(connectCount == 0);
+
+  // A promised client reports 0 until resolved, then follows resolution to the reconnect wrapper.
+  auto paf = kj::newPromiseAndFulfiller<test::TestInterface::Client>();
+  test::TestInterface::Client promised = kj::mv(paf.promise);
+  KJ_EXPECT(getAutoReconnectGeneration(promised) == 0);
+  paf.fulfiller->fulfill(kj::cp(reconnect.cap));
+  promised.whenResolved().wait(ws);
+  KJ_EXPECT(getAutoReconnectGeneration(promised) == gen1);
+
+  // Start an in-flight call on generation 1, then reset() before it disconnects.
+  auto req1 = reconnect.cap.fooRequest();
+  req1.setI(1);
+  req1.setJ(true);
+  auto fulfiller = currentServer->block();
+  auto inflight = req1.send();
+  KJ_EXPECT(connectCount == 1);
+
+  reconnect.controller->reset();
+  uint64_t gen2 = getAutoReconnectGeneration(reconnect.cap);
+  KJ_EXPECT(gen2 > gen1);
+  KJ_EXPECT(getAutoReconnectGeneration(promised) == gen2);
+  KJ_EXPECT(connectCount == 1);
+
+  // Establish generation 2.
+  auto req2 = reconnect.cap.fooRequest();
+  req2.setI(2);
+  req2.setJ(false);
+  KJ_EXPECT(req2.send().wait(ws).getX() == "2 false 2");
+  KJ_EXPECT(connectCount == 2);
+
+  // When the pre-reset call later fails with DISCONNECTED, it must not clobber generation 2.
+  fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "stale generation disconnect"));
+  KJ_EXPECT_THROW_MESSAGE("stale generation disconnect", inflight.ignoreResult().wait(ws));
+  KJ_EXPECT(connectCount == 2);
+  KJ_EXPECT(getAutoReconnectGeneration(reconnect.cap) == gen2);
+
+  // A disconnect on generation 2 advances to generation 3 and reconnects.
+  currentServer->setError(KJ_EXCEPTION(DISCONNECTED, "gen2 disconnect"));
+  auto req3 = reconnect.cap.fooRequest();
+  KJ_EXPECT_THROW_MESSAGE("gen2 disconnect", req3.send().ignoreResult().wait(ws));
+  KJ_EXPECT(connectCount == 3);
+  KJ_EXPECT(getAutoReconnectGeneration(reconnect.cap) > gen2);
+}
+
 }  // namespace
 }  // namespace _
 }  // namespace capnp

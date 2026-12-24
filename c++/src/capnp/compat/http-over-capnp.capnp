@@ -29,13 +29,17 @@ $Cxx.namespace("capnp");
 $Cxx.allowCancellation;
 
 interface HttpService {
+  const capInlineRequestBody :UInt64 = 0x1;
+  # Server accepts `HttpRequest.inlineBody` and returns a null `requestBody` stream when it is
+  # non-null.
+
   request @1 (request :HttpRequest, context :ClientRequestContext)
-          -> (requestBody :ByteStream, response :HttpResponse);
+          -> (requestBody :ByteStream, response :HttpResponse, serverCapabilities :UInt64);
   # Perform an HTTP request.
   #
   # The client sends the request method/url/headers. The server responds with a `ByteStream` where
   # the client can make calls to stream up the request body. `requestBody` will be null in the case
-  # that request.bodySize.fixed == 0.
+  # that `request.inlineBody` is non-null or `request.bodySize.fixed == 0`.
   #
   # The server will send a response by invoking a method on `context`.
   #
@@ -43,6 +47,14 @@ interface HttpService {
   # server made no call to `context`. The body is `inlineBody`, or empty if that is null. A server
   # only does this if the request's `maxResponseForm` is at least `responseFormReturned`: a client
   # that does not look for a response in the results finishes the request without one.
+  #
+  # `serverCapabilities` is a bitmask of optional protocol capabilities supported by the server
+  # (see the `cap*` constants on `HttpService`). Older servers omit this field, which reads as 0.
+  # Clients may cache the returned bitmask for subsequent requests on the same `HttpService`
+  # capability. An intermediary that forwards `request()` by copying its results or tail-calling
+  # must mask out any capability bit it cannot safely pass through (for example, `capInlineRequestBody`
+  # if it reconstructs `HttpRequest` without preserving `inlineBody`, inspects `requestBody`, or
+  # routes across heterogeneous backends).
   #
   # `request()` does not return until the server is completely done processing the request,
   # including sending the response. The client therefore must use promise pipelining to send the
@@ -183,6 +195,18 @@ struct HttpRequest {
   const responseFormReturned :UInt8 = 2;
   # The results of `request()` may also carry the whole response, in which case the server makes
   # no call to `context`.
+
+  inlineBody @7 :Data;
+  # If non-null, the request body. `bodySize` is typically `fixed`; if `inlineBody` is shorter than
+  # that, the body ended early, as if the stream had been dropped at that point (reading past the
+  # end of `inlineBody` reports a premature EOF). If `bodySize` is `unknown`, `inlineBody` is the
+  # entire body.
+  #
+  # When `inlineBody` is non-null, the server reads the body from this field and returns a null
+  # `requestBody` stream, even if `inlineBody` is empty. Only sent to peers that have advertised
+  # `HttpService.capInlineRequestBody` in `serverCapabilities`: an older server that does not know
+  # `inlineBody` returns a `requestBody` stream that the client never writes to, and would wait for
+  # the body.
 }
 
 struct HttpResponse {
