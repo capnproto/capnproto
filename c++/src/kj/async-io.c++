@@ -456,6 +456,20 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    // Unlike shutdownWrite(), which the reader sees as EOF, the reader sees `exception`, so that
+    // it can tell that what it read so far is incomplete.
+    KJ_IF_SOME(s, state) {
+      s.abortWrite(kj::mv(exception));
+    } else {
+      ownState = kj::heap<AbortedWrite>(kj::mv(exception));
+      state = *ownState;
+
+      // Writes can no longer succeed, as with an aborted HTTP body.
+      readAbortEvent.signal();
+    }
+  }
+
 private:
   Maybe<AsyncCapabilityStream&> state;
   // Object-oriented state! If any method call is blocked waiting on activity from the other end,
@@ -793,6 +807,14 @@ private:
       KJ_FAIL_REQUIRE("can't shutdownWrite() until previous write() completes");
     }
 
+    void abortWrite(kj::Exception&& exception) override {
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(exception.clone());
+      // Cancel last: destroying the canceled operation might use the pipe, which is now aborted.
+      canceler.cancel(exception);
+    }
+
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
@@ -1015,6 +1037,14 @@ private:
     }
     void shutdownWrite() override {
       KJ_FAIL_REQUIRE("can't shutdownWrite() until previous tryPumpFrom() completes");
+    }
+
+    void abortWrite(kj::Exception&& exception) override {
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(exception.clone());
+      // Cancel last: destroying the canceled operation might use the pipe, which is now aborted.
+      canceler.cancel(exception);
     }
 
     Promise<void> whenWriteDisconnected() override {
@@ -1329,6 +1359,14 @@ private:
       fulfiller.fulfill(kj::cp(readSoFar));
       pipe->endState(*this);
       pipe->shutdownWrite();
+    }
+
+    void abortWrite(kj::Exception&& exception) override {
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(exception.clone());
+      // Cancel last: destroying the canceled operation might use the pipe, which is now aborted.
+      canceler.cancel(exception);
     }
 
     Promise<void> whenWriteDisconnected() override {
@@ -1653,6 +1691,14 @@ private:
       pipe->shutdownWrite();
     }
 
+    void abortWrite(kj::Exception&& exception) override {
+      fulfiller.reject(exception.clone());
+      pipe->endState(*this);
+      pipe->abortWrite(exception.clone());
+      // Cancel last: destroying the canceled operation might use the pipe, which is now aborted.
+      canceler.cancel(exception);
+    }
+
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
@@ -1743,6 +1789,9 @@ private:
       // ignore -- currently shutdownWrite() actually means that the PipeWriteEnd was dropped,
       // which is not an error even if reads have been aborted.
     }
+    void abortWrite(kj::Exception&& exception) override {
+      // ignore -- nobody is reading anymore
+    }
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
@@ -1804,9 +1853,80 @@ private:
       // ignore -- currently shutdownWrite() actually means that the PipeWriteEnd was dropped,
       // so it will only be called once anyhow.
     }
+    void abortWrite(kj::Exception&& exception) override {
+      // ignore -- the reader has already seen EOF, or will
+    }
     Promise<void> whenWriteDisconnected() override {
       KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
     }
+  };
+
+  class AbortedWrite final: public AsyncCapabilityStream {
+    // AsyncPipe state when abortWrite() has been called. Every operation fails with the abort
+    // reason.
+
+  public:
+    explicit AbortedWrite(kj::Exception&& exception): exception(kj::mv(exception)) {}
+
+    Promise<size_t> tryRead(void* readBufferPtr, size_t minBytes, size_t maxBytes) override {
+      return exception.clone();
+    }
+    Maybe<size_t> tryReadSync(ArrayPtr<byte> buffer, size_t minBytes) override {
+      kj::throwException(exception.clone());
+    }
+    Promise<ReadResult> tryReadWithFds(void* readBuffer, size_t minBytes, size_t maxBytes,
+                                       OwnFd* fdBuffer, size_t maxFds) override {
+      return exception.clone();
+    }
+    Promise<ReadResult> tryReadWithStreams(
+        void* readBuffer, size_t minBytes, size_t maxBytes,
+        Own<AsyncCapabilityStream>* streamBuffer, size_t maxStreams) override {
+      return exception.clone();
+    }
+    Promise<uint64_t> pumpTo(AsyncOutputStream& output, uint64_t amount) override {
+      return exception.clone();
+    }
+    void abortRead() override {
+      // ignore
+    }
+
+    Promise<void> write(ArrayPtr<const byte> buffer) override {
+      return exception.clone();
+    }
+    Promise<void> write(ArrayPtr<const ArrayPtr<const byte>> pieces) override {
+      return exception.clone();
+    }
+    bool tryWriteSync(ArrayPtr<const byte> buffer) override {
+      kj::throwException(exception.clone());
+    }
+    bool tryWriteSync(ArrayPtr<const ArrayPtr<const byte>> pieces) override {
+      kj::throwException(exception.clone());
+    }
+    Promise<void> writeWithFds(ArrayPtr<const byte> data,
+                               ArrayPtr<const ArrayPtr<const byte>> moreData,
+                               ArrayPtr<const int> fds) override {
+      return exception.clone();
+    }
+    Promise<void> writeWithStreams(ArrayPtr<const byte> data,
+                                   ArrayPtr<const ArrayPtr<const byte>> moreData,
+                                   Array<Own<AsyncCapabilityStream>> streams) override {
+      return exception.clone();
+    }
+    Maybe<Promise<uint64_t>> tryPumpFrom(AsyncInputStream& input, uint64_t amount) override {
+      return Promise<uint64_t>(exception.clone());
+    }
+    void shutdownWrite() override {
+      // ignore -- the PipeWriteEnd was dropped after it was aborted
+    }
+    void abortWrite(kj::Exception&& exception) override {
+      // ignore repeated abort
+    }
+    Promise<void> whenWriteDisconnected() override {
+      KJ_FAIL_ASSERT("can't get here -- implemented by AsyncPipe");
+    }
+
+  private:
+    kj::Exception exception;
   };
 };
 
@@ -1868,6 +1988,10 @@ public:
 
   Promise<void> whenWriteDisconnected() override {
     return pipe->whenWriteDisconnected();
+  }
+
+  void abortWrite(kj::Exception&& exception) override {
+    pipe->abortWrite(kj::mv(exception));
   }
 
 private:
@@ -1939,6 +2063,9 @@ public:
   }
   void shutdownWrite() override {
     out->shutdownWrite();
+  }
+  void abortWrite(kj::Exception&& exception) override {
+    out->abortWrite(kj::mv(exception));
   }
 
 private:
@@ -2681,6 +2808,7 @@ class PromisedAsyncIoStream final: public kj::AsyncIoStream, private kj::TaskSet
 public:
   PromisedAsyncIoStream(kj::Promise<kj::Own<AsyncIoStream>> promise)
       : promise(promise.then([this](kj::Own<AsyncIoStream> result) {
+          KJ_IF_SOME(e, abortReason) result->abortWrite(e.clone());
           stream = kj::mv(result);
         }).fork()),
         tasks(*this) {}
@@ -2726,6 +2854,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(buffer);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,buffer]() {
         return KJ_ASSERT_NONNULL(stream)->write(buffer);
       });
@@ -2735,6 +2864,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(pieces);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,pieces]() {
         return KJ_ASSERT_NONNULL(stream)->write(pieces);
       });
@@ -2766,6 +2896,7 @@ public:
       // or whatnot to detect stream types it can retry those on the inner stream.
       return input.pumpTo(*s, amount);
     } else {
+      KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
       return promise.addBranch().then([this,&input,amount]() {
         // Here we actually have no choice but to call input.pumpTo() because if we called
         // tryPumpFrom(input, amount) and it returned kj::none, what would we do? It's too late for
@@ -2779,6 +2910,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->whenWriteDisconnected();
     } else {
+      if (abortReason != kj::none) return kj::READY_NOW;
       return promise.addBranch().then([this]() {
         return KJ_ASSERT_NONNULL(stream)->whenWriteDisconnected();
       }, [](kj::Exception&& e) -> kj::Promise<void> {
@@ -2819,9 +2951,20 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    KJ_IF_SOME(s, stream) {
+      s->abortWrite(kj::mv(exception));
+    } else if (abortReason == kj::none) {
+      // The stream is aborted as soon as it arrives, before anything else can use it. If this
+      // object is destroyed first, the promise for the stream is canceled instead.
+      abortReason = kj::mv(exception);
+    }
+  }
+
 private:
   kj::ForkedPromise<void> promise;
   kj::Maybe<kj::Own<AsyncIoStream>> stream;
+  kj::Maybe<kj::Exception> abortReason;
   kj::TaskSet tasks;
 
   void taskFailed(kj::Exception&& exception) override {
@@ -2838,6 +2981,7 @@ class PromisedAsyncOutputStream final: public kj::AsyncOutputStream {
 public:
   PromisedAsyncOutputStream(kj::Promise<kj::Own<AsyncOutputStream>> promise)
       : promise(promise.then([this](kj::Own<AsyncOutputStream> result) {
+          KJ_IF_SOME(e, abortReason) result->abortWrite(e.clone());
           stream = kj::mv(result);
         }).fork()) {}
 
@@ -2845,6 +2989,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(buffer);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,buffer]() {
         return KJ_ASSERT_NONNULL(stream)->write(buffer);
       });
@@ -2854,6 +2999,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->write(pieces);
     } else {
+      KJ_IF_SOME(e, abortReason) return e.clone();
       return promise.addBranch().then([this,pieces]() {
         return KJ_ASSERT_NONNULL(stream)->write(pieces);
       });
@@ -2883,6 +3029,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->tryPumpFrom(input, amount);
     } else {
+      KJ_IF_SOME(e, abortReason) return kj::Promise<uint64_t>(e.clone());
       return promise.addBranch().then([this,&input,amount]() {
         // Call input.pumpTo() on the resolved stream instead.
         return input.pumpTo(*KJ_ASSERT_NONNULL(stream), amount);
@@ -2894,6 +3041,7 @@ public:
     KJ_IF_SOME(s, stream) {
       return s->whenWriteDisconnected();
     } else {
+      if (abortReason != kj::none) return kj::READY_NOW;
       return promise.addBranch().then([this]() {
         return KJ_ASSERT_NONNULL(stream)->whenWriteDisconnected();
       }, [](kj::Exception&& e) -> kj::Promise<void> {
@@ -2906,9 +3054,20 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    KJ_IF_SOME(s, stream) {
+      s->abortWrite(kj::mv(exception));
+    } else if (abortReason == kj::none) {
+      // The stream is aborted as soon as it arrives, before anything else can use it. If this
+      // object is destroyed first, the promise for the stream is canceled instead.
+      abortReason = kj::mv(exception);
+    }
+  }
+
 private:
   kj::ForkedPromise<void> promise;
   kj::Maybe<kj::Own<AsyncOutputStream>> stream;
+  kj::Maybe<kj::Exception> abortReason;
 };
 
 class PromisedAsyncInputStream final: public kj::AsyncInputStream {
