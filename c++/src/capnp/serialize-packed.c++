@@ -478,7 +478,7 @@ size_t computeUnpackedSizeInWords(kj::ArrayPtr<const byte> packedBytes) {
     uint tag = *ptr;
     size_t count = kj::popCount(tag);
     total += 1;
-    KJ_REQUIRE(end - ptr >= count, "invalid packed data");
+    KJ_REQUIRE(end - ptr >= count + 1, "invalid packed data");
     ptr += count + 1;
 
     if (tag == 0) {
