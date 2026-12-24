@@ -24,6 +24,7 @@
 #endif
 
 #include "test-util.h"
+#include "exception.capnp.h"
 #include <kj/debug.h>
 #include <kj/compat/gtest.h>
 #include <kj/io.h>
@@ -1222,12 +1223,16 @@ kj::Promise<void> TestMoreStuffImpl::throwException(ThrowExceptionContext contex
 }
 
 kj::Promise<void> TestMoreStuffImpl::throwRemoteException(ThrowRemoteExceptionContext context) {
-  return KJ_EXCEPTION(FAILED, "remote exception: test exception");
+  auto e = KJ_EXCEPTION(FAILED, "remote exception: test exception");
+  e.setDetail(rpc::Exception::REMOTE_DETAIL_ID, kj::heapArray<kj::byte>(0));
+  return e;
 }
 
 kj::Promise<void> TestMoreStuffImpl::throwExceptionWithDetail(
     ThrowExceptionWithDetailContext context) {
   auto e = KJ_EXCEPTION(FAILED, "test exception");
+  e.wrapContext("caller.cc", 7, kj::str("writing"));
+  e.setRemoteTrace(kj::str("private trace"));
   e.setDetail(1, kj::heapArray<byte>("foo"_kjb));
   return e;
 }

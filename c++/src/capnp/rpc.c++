@@ -20,6 +20,7 @@
 // THE SOFTWARE.
 
 #include "rpc.h"
+#include "exception.h"
 #include "message.h"
 #include <kj/debug.h>
 #include <kj/vector.h>
@@ -114,79 +115,12 @@ Orphan<List<rpc::PromisedAnswer::Op>> fromPipelineOps(
   return result;
 }
 
-kj::Exception toException(const rpc::Exception::Reader& exception) {
-  auto reason = [&]() {
-    if (exception.getReason().startsWith("remote exception: ")) {
-      return kj::str(exception.getReason());
-    } else {
-      return kj::str("remote exception: ", exception.getReason());
-    }
-  }();
-
-  // Cap'n Proto enums are encoded as raw UInt16 on the wire, so a peer can send any value 0-65535.
-  // We must clamp to valid kj::Exception::Type values to avoid undefined behavior (e.g. out-of-
-  // bounds array access when stringifying the exception type).
-  kj::Exception::Type type = kj::Exception::Type::FAILED;
-  switch (exception.getType()) {
-    case rpc::Exception::Type::FAILED:        type = kj::Exception::Type::FAILED; break;
-    case rpc::Exception::Type::OVERLOADED:    type = kj::Exception::Type::OVERLOADED; break;
-    case rpc::Exception::Type::DISCONNECTED:  type = kj::Exception::Type::DISCONNECTED; break;
-    case rpc::Exception::Type::UNIMPLEMENTED: type = kj::Exception::Type::UNIMPLEMENTED; break;
-  }
-
-  kj::Exception result(type, "(remote)", 0, kj::mv(reason));
-  if (exception.hasTrace()) {
-    result.setRemoteTrace(kj::str(exception.getTrace()));
-  }
-  for (auto detail : exception.getDetails()) {
-    if (detail.hasData()) {
-      result.setDetail(detail.getDetailId(), kj::heapArray(detail.getData()));
-    }
-  }
-  return result;
-}
-
-void fromException(const kj::Exception& exception, rpc::Exception::Builder builder,
-                   kj::Maybe<kj::Function<kj::String(const kj::Exception&)>&> traceEncoder) {
-  kj::String scratch;
-  kj::StringPtr description = exception.getDescription();
-
-  // Include context, if any.
-  kj::Vector<kj::String> contextLines;
-  for (auto context = exception.getContext();;) {
-    KJ_IF_SOME(c, context) {
-      contextLines.add(kj::str("context: ", c.file, ": ", c.line, ": ", c.description));
-      context = c.next;
-    } else {
-      break;
-    }
-  }
-  if (contextLines.size() > 0) {
-    scratch = kj::str(description, '\n', kj::strArray(contextLines, "\n"));
-    description = scratch;
-  }
-
-  builder.setReason(description);
-  builder.setType(static_cast<rpc::Exception::Type>(exception.getType()));
-
-  auto details = exception.getDetails();
-  if (details.size()) {
-    auto detailsBuilder = builder.initDetails(details.size());
-    for (auto i : kj::indices(details)) {
-      auto out = detailsBuilder[i];
-      out.setDetailId(details[i].id);
-      out.setData(details[i].value);
-    }
-  }
-
-  KJ_IF_SOME(t, traceEncoder) {
-    builder.setTrace(t(exception));
-  }
-
-  if (exception.getType() == kj::Exception::Type::FAILED &&
-      !exception.getDescription().startsWith("remote exception:")) {
-    KJ_LOG(INFO, "returning failure over rpc", exception);
-  }
+kj::Exception receiveException(rpc::Exception::Reader reader) {
+  // Mark receipt even for peers that don't know this detail. setDetail() replaces any
+  // existing marker, so forwarding through multiple RPC connections adds only one.
+  auto exception = kj::deserializeException(reader);
+  exception.setDetail(rpc::Exception::REMOTE_DETAIL_ID, kj::heapArray<kj::byte>(0));
+  return exception;
 }
 
 uint exceptionSizeHint(const kj::Exception& exception) {
@@ -535,8 +469,10 @@ public:
       KJ_LOG(WARNING, "NOSENTRY RPC connection broken for non-DISCONNECTED reason.", exception);
     }
 
+    // A deserialized exception owns its filename. The connection outlives that exception.
     kj::Exception networkException(kj::Exception::Type::DISCONNECTED,
-        exception.getFile(), exception.getLine(), kj::heapString(exception.getDescription()));
+        kj::heapString(exception.getFile()), exception.getLine(),
+        kj::heapString(exception.getDescription()));
 
     // Don't throw away the stack trace.
     if (exception.getRemoteTrace() != nullptr) {
@@ -2069,7 +2005,19 @@ private:
   }
 
   void fromException(const kj::Exception& exception, rpc::Exception::Builder builder) {
-    _::fromException(exception, builder, traceEncoder);
+    kj::serializeException(exception, builder);
+    // Only the application's encoder may disclose trace information to peers.
+    KJ_IF_SOME(t, traceEncoder) {
+      builder.setTrace(t(exception));
+    } else if (builder.hasTrace()) {
+      builder.disownTrace();
+    }
+
+    // Don't log a forwarded failure again at every hop.
+    if (exception.getType() == kj::Exception::Type::FAILED &&
+        exception.getDetail(rpc::Exception::REMOTE_DETAIL_ID) == kj::none) {
+      KJ_LOG(INFO, "returning failure over rpc", exception);
+    }
   }
 
   // =====================================================================================
@@ -3772,7 +3720,7 @@ private:
   }
 
   void handleAbort(const rpc::Exception::Reader& exception) {
-    kj::throwRecoverableException(toException(exception));
+    kj::throwRecoverableException(receiveException(exception));
   }
 
   // ---------------------------------------------------------------------------
@@ -4077,7 +4025,7 @@ private:
             KJ_REQUIRE(!question.isTailCall,
                 "Tail call `Return` must set `resultsSentElsewhere`, not `exception`.");
 
-            questionRef.reject(toException(ret.getException()));
+            questionRef.reject(receiveException(ret.getException()));
             break;
 
           case rpc::Return::CANCELED:
@@ -4241,7 +4189,7 @@ private:
         // We can't set `replacement` to a new broken cap here because this will confuse
         // PromiseClient::Resolve() into thinking that the remote promise resolved to a local
         // capability and therefore a Disembargo is needed. We must actually reject the promise.
-        exception = toException(resolve.getException());
+        exception = receiveException(resolve.getException());
         break;
 
       default:
