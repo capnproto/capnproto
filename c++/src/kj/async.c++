@@ -56,7 +56,7 @@
 #endif
 
 #if _WIN32 || __CYGWIN__
-#include <windows.h>  // for Sleep(0) and fibers
+#include <windows.h>  // for fibers
 #include <kj/windows-sanity.h>
 #else
 
@@ -71,7 +71,7 @@
 #endif
 
 #if !_WIN32
-#include <sched.h>    // just for sched_yield()
+#include <sched.h>    // for sched_getcpu()
 #endif
 
 #if !KJ_NO_RTTI
@@ -749,11 +749,6 @@ struct Executor::Impl {
     List<_::XThreadPaf, &_::XThreadPaf::link> fulfilled;
     // Set of XThreadPafs that have been fulfilled by another thread.
 
-    bool waitingForCancel = false;
-    // True if this thread is currently blocked waiting for some other thread to pump its
-    // cancellation queue. If that other thread tries to block on *this* thread, then it could
-    // deadlock -- it must take precautions against this.
-
     bool isDispatchNeeded() const {
       return !start.empty() || !cancel.empty() || !replies.empty() || !fulfilled.empty();
     }
@@ -784,15 +779,11 @@ struct Executor::Impl {
     void dispatchCancels(Vector<_::XThreadEvent*>& eventsToCancelOutsideLock) {
       for (auto& event: cancel) {
         cancel.remove(event);
-
-        if (event.promiseNode == kj::none) {
-          event.setDoneState();
-        } else {
-          // We can't destroy the promiseNode while the mutex is locked, because we don't know
-          // what the destructor might do. But, we *must* destroy it before acknowledging
-          // cancellation. So we have to add it to a list to destroy later.
-          eventsToCancelOutsideLock.add(&event);
-        }
+        // We can't destroy the promiseNode while the mutex is locked, because we don't know
+        // what the destructor might do. We also notify `replyExecutor` outside the lock after
+        // marking the event DONE, so every canceled event is handled by
+        // processAsyncCancellations().
+        eventsToCancelOutsideLock.add(&event);
       }
     }
   };
@@ -805,21 +796,38 @@ struct Executor::Impl {
   // dispatchAll(), which drains all four lists at once. Removing entries never consumes a wake.
 
   void processAsyncCancellations(Vector<_::XThreadEvent*>& eventsToCancelOutsideLock) {
-    // After calling dispatchAll() or dispatchCancels() with the lock held, it may be that some
-    // cancellations require dropping the lock before destroying the promiseNode. In that case
-    // those cancellations will be added to the eventsToCancelOutsideLock Vector passed to the
-    // method. That vector must then be passed to processAsyncCancellations() as soon as the lock
-    // is released.
+    // After calling dispatchAll() or dispatchCancels() with the lock held, canceled events must
+    // have their promiseNodes destroyed outside the lock, be marked DONE under the lock, and have
+    // their reply executors notified outside the lock so requesting threads waiting in
+    // ensureDoneOrCanceled() wake up.
+    if (eventsToCancelOutsideLock.empty()) return;
+
+    Vector<Own<const Executor>> replyExecutorsToNotify;
+    replyExecutorsToNotify.reserve(eventsToCancelOutsideLock.size());
 
     for (auto& event: eventsToCancelOutsideLock) {
       event->promiseNode = kj::none;
       event->disarm();
+      KJ_IF_SOME(replyExec, event->replyExecutor) {
+        if (replyExecutorsToNotify.empty() || replyExecutorsToNotify.back().get() != &replyExec) {
+          replyExecutorsToNotify.add(replyExec.addRef());
+        }
+      }
     }
 
     // Now we need to mark all the events "done" under lock.
-    auto lock = state.lockExclusive();
-    for (auto& event: eventsToCancelOutsideLock) {
-      event->setDoneState();
+    {
+      auto lock = state.lockExclusive();
+      for (auto& event: eventsToCancelOutsideLock) {
+        event->setDoneState();
+      }
+    }
+
+    // Wake any requesting threads waiting on their own executor's mutex for cancellation to
+    // complete. The strong references were captured before marking the events DONE, after which
+    // the requesting threads may destroy the events and exit their loops.
+    for (auto& replyExec: replyExecutorsToNotify) {
+      replyExec->impl->state.lockExclusive();
     }
   }
 
@@ -849,6 +857,7 @@ struct Executor::Impl {
       KJ_DTOR_ASSERT(event.state == _::XThreadEvent::EXECUTING, event.state);
       s.executing.remove(event);
       event.promiseNode = kj::none;
+      event.disarm();
       event.setDisconnected();
       event.sendReply();
       event.setDoneState();
@@ -858,7 +867,13 @@ struct Executor::Impl {
       KJ_DTOR_ASSERT(event.state == _::XThreadEvent::CANCELING, event.state);
       s.cancel.remove(event);
       event.promiseNode = kj::none;
+      event.disarm();
+      Maybe<Own<const Executor>> replyExec =
+          event.replyExecutor.map([](const Executor& e) { return e.addRef(); });
       event.setDoneState();
+      KJ_IF_SOME(e, replyExec) {
+        e->impl->state.lockExclusive();
+      }
     }
 
     // The replies list "should" be empty, because any locally-initiated tasks should have been
@@ -929,84 +944,63 @@ void XThreadEvent::ensureDoneOrCanceled() {
         kj::atomicStore(&state, CANCELING, kj::AtomicMemoryOrder::RELAXED);
         if (!wakePending) loop->wake();
 
-        Maybe<Executor&> maybeSelfExecutor = kj::none;
-        if (threadLocalEventLoop != nullptr) {
-          KJ_IF_SOME(e, threadLocalEventLoop->executor) {
-            maybeSelfExecutor = *e;
+        Maybe<const Executor&> maybeSelfExecutor = kj::none;
+        KJ_IF_SOME(r, replyExecutor) {
+          if (threadLocalEventLoop != nullptr) {
+            KJ_IF_SOME(e, threadLocalEventLoop->executor) {
+              if (e.get() == &r) {
+                maybeSelfExecutor = r;
+              }
+            }
           }
         }
 
         KJ_IF_SOME(selfExecutor, maybeSelfExecutor) {
           // If, while waiting for other threads to process our cancellation request, we have
           // cancellation requests queued back to this thread, we must process them. Otherwise,
-          // we could deadlock with two threads waiting on each other to process cancellations.
+          // we could deadlock with two or more threads waiting on each other to process
+          // cancellations.
           //
-          // We don't have a terribly good way to detect this, except to check if the remote
-          // thread is itself waiting for cancellations and, if so, wake ourselves up to check for
-          // cancellations to process. This will busy-loop but at least it should eventually
-          // resolve assuming fair scheduling.
-          //
-          // To make things extra-annoying, in order to update our waitingForCancel flag, we have
-          // to lock our own executor state, but we can't take both locks at once, so we have to
-          // release the other lock in the meantime.
-
-          // Make sure we unset waitingForCancel on the way out.
-          KJ_DEFER({
-            lock = {};
-
-            Vector<_::XThreadEvent*> eventsToCancelOutsideLock;
-            KJ_DEFER(selfExecutor.impl->processAsyncCancellations(eventsToCancelOutsideLock));
-
-            auto selfLock = selfExecutor.impl->state.lockExclusive();
-            selfLock->waitingForCancel = false;
-            selfLock->dispatchCancels(eventsToCancelOutsideLock);
-
-            // We don't need to re-take the lock on the other executor here; it's not used again
-            // after this scope.
-          });
+          // Wait on our own executor's mutex until either this event reaches DONE or a
+          // cancellation arrives in our `cancel` queue. Every path that transitions a CANCELING
+          // event to DONE acquires and releases `replyExecutor`'s mutex afterwards, waking this
+          // wait directly without busy-looping or yielding.
+          lock = {};
 
           while (kj::atomicLoad(&state, kj::AtomicMemoryOrder::ACQUIRE) != DONE) {
-            bool otherThreadIsWaiting = lock->waitingForCancel;
-
-            // Make sure our waitingForCancel is on and dispatch any pending cancellations on this
-            // thread.
-            lock = {};
+            _::XThreadEvent* eventToCancel = nullptr;
             {
-              Vector<_::XThreadEvent*> eventsToCancelOutsideLock;
-              KJ_DEFER(selfExecutor.impl->processAsyncCancellations(eventsToCancelOutsideLock));
-
               auto selfLock = selfExecutor.impl->state.lockExclusive();
-              selfLock->waitingForCancel = true;
+              selfLock.wait([&](const Executor::Impl::State& selfState) {
+                return kj::atomicLoad(&state, kj::AtomicMemoryOrder::ACQUIRE) == DONE ||
+                    !selfState.cancel.empty();
+              });
 
-              // Note that we don't have to proactively delete the PromiseNodes extracted from
-              // the canceled events because those nodes belong to this thread and can't possibly
-              // continue executing while we're blocked here.
-              selfLock->dispatchCancels(eventsToCancelOutsideLock);
+              if (!selfLock->cancel.empty()) {
+                eventToCancel = &selfLock->cancel.front();
+                selfLock->cancel.remove(*eventToCancel);
+              }
             }
 
-            if (otherThreadIsWaiting) {
-              // We know the other thread was waiting for cancellations to complete a moment ago.
-              // We may have just processed the necessary cancellations in this thread, in which
-              // case the other thread needs a chance to receive control and notice this. Or, it
-              // may be that the other thread is waiting for some third thread to take action.
-              // Either way, we should yield control here to give things a chance to settle.
-              // Otherwise we could end up in a tight busy loop.
-#if _WIN32
-              Sleep(0);
-#else
-              sched_yield();
-#endif
+            if (eventToCancel != nullptr) {
+              // Destroy the promiseNode outside any lock. Popping one event at a time leaves any
+              // other queued cancellations in `selfExecutor`'s `cancel` list so that a re-entrant
+              // `ensureDoneOrCanceled()` triggered by this destructor can still service them.
+              eventToCancel->promiseNode = kj::none;
+              eventToCancel->disarm();
+
+              Maybe<Own<const Executor>> replyExec = eventToCancel->replyExecutor.map(
+                  [](const Executor& e) { return e.addRef(); });
+              {
+                auto selfLock = selfExecutor.impl->state.lockExclusive();
+                eventToCancel->setDoneState();
+              }
+              KJ_IF_SOME(e, replyExec) {
+                if (e.get() != &selfExecutor) {
+                  e->impl->state.lockExclusive();
+                }
+              }
             }
-
-            // OK now we can take the original lock again.
-            lock = targetExecutor->impl->state.lockExclusive();
-
-            // OK, now we can wait for the other thread to either process our cancellation or
-            // indicate that it is waiting for remote cancellation.
-            lock.wait([&](const Executor::Impl::State& executorState) {
-              return kj::atomicLoad(&state, kj::AtomicMemoryOrder::ACQUIRE) == DONE ||
-                  executorState.waitingForCancel;
-            });
           }
         } else {
           // We have no executor of our own so we don't have to worry about cancellation cycles
@@ -1078,6 +1072,7 @@ void XThreadEvent::done() {
 
   sendReply();
 
+  Maybe<Own<const Executor>> replyExecToNotify;
   {
     auto lock = targetExecutor->impl->state.lockExclusive();
 
@@ -1087,14 +1082,20 @@ void XThreadEvent::done() {
         break;
       case CANCELING:
         // Sending thread requested cancellation, but we're done anyway, so it doesn't matter at this
-        // point.
+        // point. Capture a strong ref to `replyExecutor` before `setDoneState()` so we can wake
+        // the requesting thread (which is waiting on `replyExecutor`'s mutex) outside our lock.
         lock->cancel.remove(*this);
+        replyExecToNotify = replyExecutor.map([](const Executor& e) { return e.addRef(); });
         break;
       default:
         KJ_FAIL_ASSERT("can't call done() from this state", (uint)state);
     }
 
     setDoneState();
+  }
+
+  KJ_IF_SOME(e, replyExecToNotify) {
+    e->impl->state.lockExclusive();
   }
 }
 

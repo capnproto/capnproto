@@ -402,7 +402,7 @@ KJ_TEST("cross-thread cancellation in both directions at once") {
   MutexGuarded<uint> readyCount(0);
 
   thread_local uint threadNumber = 0;
-  thread_local bool receivedFinalCall = false;
+  thread_local Maybe<PromiseFulfiller<void>&> finalCallFulfiller = kj::none;
 
   // Code to execute simultaneously in two threads...
   // We mark this noexcept so that any exceptions thrown will immediately invoke the termination
@@ -411,6 +411,10 @@ KJ_TEST("cross-thread cancellation in both directions at once") {
                           MutexGuarded<kj::Maybe<const Executor&>>& otherExecutor,
                           uint threadCount) noexcept {
     KJ_XTHREAD_TEST_SETUP_LOOP;
+
+    auto finalCallPaf = newPromiseAndFulfiller<void>();
+    finalCallFulfiller = *finalCallPaf.fulfiller;
+    KJ_DEFER(finalCallFulfiller = kj::none);
 
     *selfExecutor.lockExclusive() = getCurrentThreadExecutor();
 
@@ -459,15 +463,12 @@ KJ_TEST("cross-thread cancellation in both directions at once") {
     // those cancellation requests. In particular we'll queue a function to the other thread and
     // wait for it to complete. The other thread will queue its own function to this thread just
     // before completing the function we queued to it.
-    receivedFinalCall = false;
-    exec->executeAsync([&]() { receivedFinalCall = true; }).wait(waitScope);
+    exec->executeAsync([&]() {
+      KJ_ASSERT_NONNULL(finalCallFulfiller).fulfill();
+    }).wait(waitScope);
 
-    // To be safe, make sure we've actually executed the function that the other thread queued to
-    // us by repeatedly polling until `receivedFinalCall` becomes true in this thread.
-    while (!receivedFinalCall) {
-      waitScope.poll();
-      loop.run();
-    }
+    // Wait until we've actually executed the function that the other thread queued to us.
+    finalCallPaf.promise.wait(waitScope);
 
     // OK, signal other that we're all done.
     *otherExecutor.lockExclusive() = kj::none;
@@ -1126,56 +1127,111 @@ KJ_TEST("cross-thread fulfiller isWaiting concurrent with cancellation") {
   // deletion. ASan then detects its subsequent access to `target->state`.
   KJ_XTHREAD_TEST_SETUP_LOOP;
 
-  auto paf = kj::newPromiseAndCrossThreadFulfiller<void>();
-  auto* fulfiller = paf.fulfiller.get();
-
-#if KJ_HAS_COMPILER_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__)
-  // TSAN serializes atomic operations, so a large number of polling threads is extremely slow.
+  // Keep the thread count small to avoid starving the fulfiller or main thread on low-core CI
+  // runners (especially Windows), and reuse the threads across multiple rounds to exercise the
+  // race window repeatedly.
   constexpr uint OBSERVER_COUNT = 4;
+#if KJ_HAS_COMPILER_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__)
+  // TSAN serializes atomic operations, so fewer rounds keep runtime reasonable.
+  constexpr uint ITERATIONS = 4;
 #else
-  constexpr uint OBSERVER_COUNT = 64;
+  constexpr uint ITERATIONS = 16;
 #endif
-  std::atomic<uint> entered(0);
-  std::atomic<bool> start(false);
-  std::atomic<bool> cancel(false);
-  std::atomic<bool> stop(false);
+
+  struct RoundState {
+    uint round = 0;
+    uint entered = 0;
+    uint exited = 0;
+    uint fulfillRound = 0;
+    uint fulfilledRound = 0;
+    bool stop = false;
+    PromiseFulfiller<void>* fulfiller = nullptr;
+  };
+  MutexGuarded<RoundState> state;
+  std::atomic<uint> activeRound(0);
 
   Vector<Own<Thread>> observers;
   for (uint i = 0; i < OBSERVER_COUNT; ++i) {
     observers.add(kj::heap<Thread>([&]() noexcept {
-      while (!start.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
-      }
+      uint seenRound = 0;
+      for (;;) {
+        PromiseFulfiller<void>* fulfiller = nullptr;
+        {
+          auto lock = state.lockExclusive();
+          lock.wait([&](const RoundState& s) { return s.stop || s.round > seenRound; });
+          if (lock->stop) return;
+          seenRound = lock->round;
+          fulfiller = lock->fulfiller;
+        }
 
-      // Ensure that every observer is actively polling before cancellation starts.
-      fulfiller->isWaiting();
-      entered.fetch_add(1, std::memory_order_release);
-      while (!stop.load(std::memory_order_acquire)) {
+        // Ensure that every observer is actively polling before cancellation starts.
         fulfiller->isWaiting();
+        ++state.lockExclusive()->entered;
+
+        uint spins = 0;
+        while (activeRound.load(std::memory_order_acquire) == seenRound) {
+          fulfiller->isWaiting();
+          if ((++spins & 63) == 0) {
+            std::this_thread::yield();
+          }
+        }
+
+        ++state.lockExclusive()->exited;
       }
     }));
   }
 
-  {
-    Thread fulfillThread([&]() noexcept {
-      while (!cancel.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
+  Thread fulfillThread([&]() noexcept {
+    uint seenRound = 0;
+    for (;;) {
+      PromiseFulfiller<void>* fulfiller = nullptr;
+      {
+        auto lock = state.lockExclusive();
+        lock.wait([&](const RoundState& s) { return s.stop || s.fulfillRound > seenRound; });
+        if (lock->stop) return;
+        seenRound = lock->fulfillRound;
+        fulfiller = lock->fulfiller;
       }
-      fulfiller->fulfill();
-    });
 
-    start.store(true, std::memory_order_release);
-    while (entered.load(std::memory_order_acquire) != OBSERVER_COUNT) {
-      std::this_thread::yield();
+      // `fulfill()` must atomically claim the target, see the canceled state, and delete it before
+      // it returns.
+      fulfiller->fulfill();
+      state.lockExclusive()->fulfilledRound = seenRound;
+    }
+  });
+
+  KJ_DEFER({
+    state.lockExclusive()->stop = true;
+    activeRound.store(0, std::memory_order_release);
+  });
+
+  for (uint round = 1; round <= ITERATIONS; ++round) {
+    auto paf = kj::newPromiseAndCrossThreadFulfiller<void>();
+    {
+      auto lock = state.lockExclusive();
+      lock->fulfiller = paf.fulfiller.get();
+      lock->entered = 0;
+      lock->exited = 0;
+      activeRound.store(round, std::memory_order_release);
+      lock->round = round;
     }
 
-    paf.promise = nullptr;
-    cancel.store(true, std::memory_order_release);
+    state.lockExclusive().wait([&](const RoundState& s) {
+      return s.entered == OBSERVER_COUNT;
+    });
 
-    // `fulfill()` must atomically claim the target, see the canceled state, and delete it before
-    // it returns. Leaving this scope joins the thread, establishing that deletion is complete.
+    paf.promise = nullptr;
+    state.lockExclusive()->fulfillRound = round;
+
+    state.lockExclusive().wait([&](const RoundState& s) {
+      return s.fulfilledRound == round;
+    });
+
+    activeRound.store(0, std::memory_order_release);
+    state.lockExclusive().wait([&](const RoundState& s) {
+      return s.exited == OBSERVER_COUNT;
+    });
   }
-  stop.store(true, std::memory_order_release);
 }
 
 KJ_TEST("cross-thread fulfiller isWaiting after cross-thread dispatch") {
