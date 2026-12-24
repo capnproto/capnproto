@@ -621,6 +621,10 @@ public:
     return kj::READY_NOW;
   }
 
+  bool hasSentResponse() const {
+    return sent;
+  }
+
 private:
   HttpOverCapnpFactory& factory;
   bool sent = false;
@@ -803,6 +807,18 @@ public:
 
     ConnectClientRequestContextImpl context(factory, tunnel);
     RevocableServer<capnp::HttpService::ConnectClientRequestContext> revocableContext(context);
+    KJ_DEFER({
+      if (!context.hasSentResponse()) {
+        // Client is disconnecting before server has sent a response. Revoke with DISCONNECTED so
+        // the server doesn't see a spurious FAILED error.
+        revocableContext.revoke(KJ_EXCEPTION(DISCONNECTED,
+            "client disconnected before HTTP-over-capnp connect response was sent"));
+      } else if (revocableContext.isInUse()) {
+        revocableContext.revoke(KJ_EXCEPTION(DISCONNECTED,
+            "client disconnected before HTTP-over-capnp connect completed (but after response "
+            "started)"));
+      }
+    });
 
     auto builder = capnp::Request<
         capnp::HttpService::ConnectParams,
@@ -847,6 +863,14 @@ public:
     });
 
     co_await pipeline;
+
+    if (!context.hasSentResponse()) {
+      // As in ClientRequestContextImpl::finishPump(), a server that doesn't wait for
+      // startConnect()/startError() before returning from connect() can let the return beat a
+      // locally queued call (delayed by kj::evalLater()). Yield once before revoking
+      // `revocableContext` so an already-queued call can be delivered.
+      co_await kj::yield();
+    }
   }
 
 
@@ -1311,7 +1335,7 @@ public:
     rpcResponse.adoptHeaders(factory.headersToCapnp(
         headers, Orphanage::getForMessageContaining(rpcResponse)));
 
-    replyTask = req.sendIgnoringResult();
+    replyTask = req.sendIgnoringResult().eagerlyEvaluate(nullptr);
   }
 
   kj::Own<kj::AsyncOutputStream> reject(
@@ -1336,8 +1360,9 @@ public:
     }
 
     replyTask = req.send().then(
-        [this, errorBody = kj::mv(errorBody)](auto resp) mutable -> kj::Promise<void> {
-      auto body = factory.streamFactory.capnpToKjExplicitEnd(resp.getBody());
+        [&streamFactory = factory.streamFactory, errorBody = kj::mv(errorBody)](auto resp) mutable
+        -> kj::Promise<void> {
+      auto body = streamFactory.capnpToKjExplicitEnd(resp.getBody());
       return errorBody->pumpTo(*body)
           .then([&body = *body](uint64_t) mutable {
         return body.end();
@@ -1345,6 +1370,16 @@ public:
     });
 
     return kj::mv(pipe.out);
+  }
+
+  kj::Promise<void> finish() {
+    KJ_IF_SOME(task, replyTask) {
+      auto promise = kj::mv(task);
+      replyTask = kj::none;
+      return promise;
+    } else {
+      return kj::READY_NOW;
+    }
   }
 
   capnp::HttpService::ConnectClientRequestContext::Client context;
@@ -1478,6 +1513,7 @@ public:
     HttpOverCapnpConnectResponseImpl response(factory, context.getParams().getContext());
     co_await inner->connect(host, headers, *pipe.ends[0], response, settings)
         .exclusiveJoin(kj::mv(pumpTask));
+    co_await response.finish();
   }
 
 private:
