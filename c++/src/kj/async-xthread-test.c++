@@ -83,6 +83,414 @@ KJ_TEST("Executor::isCurrent() and tryGetCurrentThreadExecutor()") {
   });
 }
 
+class TestWakeable final: public _::CrossThreadWakeable {
+public:
+  TestWakeable() = default;
+  explicit TestWakeable(Function<void()> run): run(kj::mv(run)) {}
+
+  Function<void()> run;
+  uint cancellations = 0;
+
+  void runOnEventLoop() override { run(); }
+  void cancelOnLoopExit() noexcept override { ++cancellations; }
+};
+
+class WakeableTestEvent final: public _::Event {
+public:
+  WakeableTestEvent(): Event({}) {}
+  uint fires = 0;
+  void fire() override { ++fires; }
+  void traceEvent(_::TraceBuilder& builder) override {}
+};
+
+KJ_TEST("cross-thread wakeable arms an event from loopless and event loop threads") {
+  KJ_XTHREAD_TEST_SETUP_LOOP;
+  const auto& executor = getCurrentThreadExecutor();
+  WakeableTestEvent event;
+
+  TestWakeable wakeable([&]() {
+    KJ_EXPECT(executor.isCurrent());
+    event.armBreadthFirst();
+  });
+
+  Thread([&]() {
+    KJ_EXPECT(tryGetCurrentThreadExecutor() == kj::none);
+    KJ_EXPECT(wakeable.tryEnqueue(executor));
+  });
+  KJ_EXPECT(event.fires == 0);
+  waitScope.poll();
+  KJ_EXPECT(event.fires == 1);
+
+  Thread([&]() {
+    EventLoop otherLoop;
+    WaitScope otherWaitScope(otherLoop);
+    KJ_EXPECT(!executor.isCurrent());
+    KJ_EXPECT(wakeable.tryEnqueue(executor));
+  });
+  waitScope.poll();
+  KJ_EXPECT(event.fires == 2);
+}
+
+KJ_TEST("cross-thread wakeable can be re-enqueued during dispatch") {
+  KJ_XTHREAD_TEST_SETUP_LOOP;
+  const auto& executor = getCurrentThreadExecutor();
+  uint calls = 0;
+  TestWakeable wakeable;
+  wakeable.run = [&]() {
+    if (++calls == 1) {
+      KJ_EXPECT(wakeable.tryEnqueue(executor));
+    } else if (calls == 2) {
+      Thread([&]() { KJ_EXPECT(wakeable.tryEnqueue(executor)); });
+    }
+  };
+
+  KJ_ASSERT(wakeable.tryEnqueue(executor));
+  for (uint expected = 1; expected <= 3; ++expected) {
+    waitScope.poll();
+    KJ_EXPECT(calls == expected);
+  }
+}
+
+KJ_TEST("cross-thread wakeable can be dequeued before dispatch or during its batch") {
+  KJ_XTHREAD_TEST_SETUP_LOOP;
+  const auto& executor = getCurrentThreadExecutor();
+  {
+    TestWakeable queued([]() { KJ_FAIL_EXPECT("unexpected dispatch"); });
+    Thread([&]() {
+      KJ_ASSERT(queued.tryEnqueue(executor));
+      KJ_EXPECT_THROW_MESSAGE("must dequeue on the target event loop", queued.tryDequeue(executor));
+    });
+    KJ_EXPECT(queued.tryDequeue(executor));
+    KJ_EXPECT(!queued.tryDequeue(executor));
+    KJ_EXPECT(queued.cancellations == 0);
+  }
+
+  auto next = kj::heap<TestWakeable>([]() { KJ_FAIL_EXPECT("unexpected dispatch"); });
+  TestWakeable first;
+  first.run = [&]() {
+    KJ_EXPECT(!first.tryDequeue(executor));
+    KJ_ASSERT(next->tryDequeue(executor));
+    KJ_EXPECT(next->cancellations == 0);
+    next = nullptr;
+  };
+  bool ranLast = false;
+  TestWakeable last([&]() { ranLast = true; });
+  KJ_ASSERT(first.tryEnqueue(executor));
+  KJ_ASSERT(next->tryEnqueue(executor));
+  KJ_ASSERT(last.tryEnqueue(executor));
+  waitScope.poll();
+  KJ_EXPECT(next.get() == nullptr);
+  KJ_EXPECT(ranLast);
+}
+
+KJ_TEST("cross-thread wakeable can be dequeued after the WaitScope exits") {
+  EventLoop loop;
+  const auto& executor = loop.getExecutor();
+  TestWakeable queued([]() { KJ_FAIL_EXPECT("unexpected dispatch"); });
+  {
+    WaitScope waitScope(loop);
+    KJ_ASSERT(queued.tryEnqueue(executor));
+  }
+  KJ_EXPECT(!executor.isCurrent());
+  Thread([&]() { KJ_EXPECT_THROW(FAILED, queued.tryDequeue(executor)); });
+  KJ_EXPECT(queued.tryDequeue(executor));
+
+  KJ_ASSERT(queued.tryEnqueue(executor));
+  Thread([&]() {
+    WaitScope waitScope(loop);
+    KJ_EXPECT(queued.tryDequeue(executor));
+  });
+}
+
+KJ_TEST("cross-thread wakeables share one port wake per batch") {
+  class CountingPort final: public EventPort {
+  public:
+    bool failWake = true;
+    mutable uint wakes = 0;
+    uint consumed = 0;
+    bool wait() override { KJ_FAIL_ASSERT("unexpected wait"); }
+    bool poll() override {
+      if (consumed == wakes) return false;
+      consumed = wakes;
+      return true;
+    }
+    void wake() const override {
+      if (failWake) EventPort::wake();
+      ++wakes;
+    }
+  } port;
+  EventLoop loop(port);
+  WaitScope waitScope(loop);
+  const auto& executor = getCurrentThreadExecutor();
+
+  uint calls = 0;
+  TestWakeable first([&]() { ++calls; });
+  TestWakeable second([&]() { ++calls; });
+  KJ_EXPECT_THROW(UNIMPLEMENTED, first.tryEnqueue(executor));
+  port.failWake = false;
+  for (uint batch = 1; batch <= 2; ++batch) {
+    KJ_ASSERT(first.tryEnqueue(executor));
+    KJ_ASSERT(second.tryEnqueue(executor));
+    KJ_EXPECT(port.wakes == batch);
+    waitScope.poll();
+    KJ_EXPECT(calls == 2 * batch);
+  }
+
+  auto before = newPromiseAndCrossThreadFulfiller<void>();
+  before.fulfiller->fulfill();
+  KJ_ASSERT(first.tryEnqueue(executor));
+  before.promise = nullptr;
+  KJ_EXPECT(port.wakes == 3);
+  waitScope.poll();
+  KJ_EXPECT(calls == 5);
+
+  auto after = newPromiseAndCrossThreadFulfiller<void>();
+  KJ_ASSERT(second.tryEnqueue(executor));
+  after.fulfiller->fulfill();
+  KJ_ASSERT(second.tryDequeue(executor));
+  KJ_EXPECT(port.wakes == 4);
+  waitScope.poll();
+  after.promise.wait(waitScope);
+  KJ_EXPECT(calls == 5);
+}
+
+class ThrowingWakeablePort final: public EventPort {
+public:
+  mutable bool pending = false;
+  uint failures = 0;
+  uint failCount = 1;
+  bool wait() override { KJ_FAIL_ASSERT("unexpected wait"); }
+  bool poll() override {
+    bool result = pending;
+    pending = false;
+    return result;
+  }
+  void wake() const override { pending = true; }
+  void setRunnable(bool runnable) override {
+    if (runnable && failures < failCount) {
+      if (++failures == 1) KJ_FAIL_ASSERT("first setRunnable failed");
+      KJ_FAIL_ASSERT("second setRunnable failed");
+    }
+  }
+};
+
+KJ_TEST("cross-thread wakeables finish the batch when arming an event throws") {
+  ThrowingWakeablePort port;
+  EventLoop loop(port);
+  WaitScope waitScope(loop);
+  const auto& executor = getCurrentThreadExecutor();
+  WakeableTestEvent event;
+  bool ranLast = false;
+  TestWakeable first([&]() { event.armBreadthFirst(); });
+  TestWakeable second([]() { KJ_FAIL_ASSERT("secondary failure"); });
+  TestWakeable last([&]() { ranLast = true; });
+  KJ_ASSERT(first.tryEnqueue(executor));
+  KJ_ASSERT(second.tryEnqueue(executor));
+  KJ_ASSERT(last.tryEnqueue(executor));
+  KJ_EXPECT_LOG(ERROR, "secondary failure");
+  KJ_EXPECT_THROW_MESSAGE("setRunnable failed", waitScope.poll());
+  KJ_EXPECT(ranLast);
+  waitScope.poll();
+  KJ_EXPECT(event.fires == 1);
+}
+
+KJ_TEST("cross-thread wakeables are not stranded when dispatch throws") {
+  ThrowingWakeablePort port;
+  port.failCount = 2;
+  EventLoop loop(port);
+  WaitScope waitScope(loop);
+  const auto& executor = getCurrentThreadExecutor();
+  WakeableTestEvent event;
+  TestWakeable arm([&]() { event.armBreadthFirst(); });
+  uint calls = 0;
+  TestWakeable first([&]() { ++calls; });
+  TestWakeable second([&]() { ++calls; });
+  auto promise = executor.executeAsync([]() {});
+  KJ_ASSERT(arm.tryEnqueue(executor));
+  KJ_ASSERT(first.tryEnqueue(executor));
+  KJ_EXPECT_LOG(ERROR, "second setRunnable failed");
+  KJ_EXPECT_THROW_MESSAGE("first setRunnable failed", waitScope.poll());
+  KJ_EXPECT(port.failures == 2);
+  KJ_EXPECT(calls == 1);
+  KJ_EXPECT(!port.pending);
+  KJ_ASSERT(second.tryEnqueue(executor));
+  KJ_EXPECT(port.pending);
+  waitScope.poll();
+  KJ_EXPECT(event.fires == 1);
+  KJ_EXPECT(calls == 2);
+  promise.wait(waitScope);
+}
+
+KJ_TEST("cross-thread wakeable shares a fresh wake with work left by interrupted dispatch") {
+  ThrowingWakeablePort port;
+  EventLoop loop(port);
+  WaitScope waitScope(loop);
+  const auto& executor = getCurrentThreadExecutor();
+  auto promise = executor.executeAsync([]() {});
+  auto pending = newPromiseAndCrossThreadFulfiller<void>();
+  pending.fulfiller->fulfill();
+  KJ_EXPECT_THROW_MESSAGE("first setRunnable failed", waitScope.poll());
+  KJ_EXPECT(port.pending);
+
+  bool ran = false;
+  TestWakeable wakeable([&]() { ran = true; });
+  KJ_ASSERT(wakeable.tryEnqueue(executor));
+  pending.promise = nullptr;
+  waitScope.poll();
+  KJ_EXPECT(ran);
+  promise.wait(waitScope);
+}
+
+KJ_TEST("cross-thread wakeable propagates errors when polling starts during unwind") {
+  KJ_XTHREAD_TEST_SETUP_LOOP;
+  TestWakeable wakeable([]() { KJ_FAIL_ASSERT("callback failure"); });
+  KJ_ASSERT(wakeable.tryEnqueue(getCurrentThreadExecutor()));
+  KJ_EXPECT_THROW_MESSAGE("outer failure", {
+    KJ_DEFER({
+      KJ_EXPECT_THROW_MESSAGE("callback failure", waitScope.poll());
+    });
+    KJ_FAIL_ASSERT("outer failure");
+  });
+}
+
+KJ_TEST("cross-thread wakeable can destroy itself during dispatch or loop exit") {
+  class SelfDeletingWakeable final: public _::CrossThreadWakeable {
+  public:
+    SelfDeletingWakeable(Own<SelfDeletingWakeable>& owner, const Executor& executor)
+        : owner(owner), executor(executor) {}
+
+    void runOnEventLoop() noexcept override {
+      KJ_EXPECT(executor.isCurrent());
+      owner = nullptr;
+    }
+
+    void cancelOnLoopExit() noexcept override {
+      KJ_EXPECT(!executor.isCurrent());
+      KJ_EXPECT(!tryEnqueue(executor));
+      owner = nullptr;
+    }
+
+  private:
+    Own<SelfDeletingWakeable>& owner;
+    const Executor& executor;
+  };
+
+  for (bool dispatch: {false, true}) {
+    Own<SelfDeletingWakeable> first;
+    bool ranSecond = false;
+    TestWakeable second([&]() { ranSecond = true; });
+    {
+      KJ_XTHREAD_TEST_SETUP_LOOP;
+      const auto& executor = getCurrentThreadExecutor();
+      first = kj::heap<SelfDeletingWakeable>(first, executor);
+      KJ_ASSERT(first->tryEnqueue(executor));
+      KJ_ASSERT(second.tryEnqueue(executor));
+      if (dispatch) waitScope.poll();
+      KJ_EXPECT((first.get() == nullptr) == dispatch);
+    }
+    KJ_EXPECT(first.get() == nullptr);
+    KJ_EXPECT(ranSecond == dispatch);
+    KJ_EXPECT(second.cancellations == (dispatch ? 0 : 1));
+  }
+}
+
+KJ_TEST("cross-thread wakeable can dequeue and destroy the next node during loop exit") {
+  class RemoveNext final: public _::CrossThreadWakeable {
+  public:
+    RemoveNext(const Executor& executor, Own<TestWakeable>& next)
+        : executor(executor), next(next) {}
+
+    void runOnEventLoop() noexcept override { KJ_FAIL_EXPECT("unexpected dispatch"); }
+    void cancelOnLoopExit() noexcept override {
+      KJ_EXPECT(!executor.isCurrent());
+      KJ_EXPECT(!tryDequeue(executor));
+      Thread([&]() { KJ_EXPECT_THROW(FAILED, next->tryDequeue(executor)); });
+      KJ_ASSERT(next->tryDequeue(executor));
+      KJ_EXPECT(next->cancellations == 0);
+      next = nullptr;
+    }
+
+  private:
+    const Executor& executor;
+    Own<TestWakeable>& next;
+  };
+
+  Own<const Executor> executor;
+  auto next = kj::heap<TestWakeable>([]() { KJ_FAIL_EXPECT("unexpected dispatch"); });
+  Own<RemoveNext> first;
+  TestWakeable last([]() { KJ_FAIL_EXPECT("unexpected dispatch"); });
+  {
+    KJ_XTHREAD_TEST_SETUP_LOOP;
+    executor = getCurrentThreadExecutor().addRef();
+    first = kj::heap<RemoveNext>(*executor, next);
+    KJ_ASSERT(first->tryEnqueue(*executor));
+    KJ_ASSERT(next->tryEnqueue(*executor));
+    KJ_ASSERT(last.tryEnqueue(*executor));
+  }
+  KJ_EXPECT(next.get() == nullptr);
+  KJ_EXPECT(last.cancellations == 1);
+  KJ_EXPECT(!last.tryDequeue(*executor));
+  Thread([&]() { KJ_EXPECT(!last.tryDequeue(*executor)); });
+}
+
+KJ_TEST("cross-thread wakeable enqueue racing with loop exit is canceled or rejected") {
+  TestWakeable racing([]() { KJ_FAIL_EXPECT("unexpected dispatch"); });
+  Own<const Executor> executor;
+  bool accepted = false;
+  {
+    MutexGuarded<uint> ready(0);
+    auto synchronize = [&]() {
+      auto lock = ready.lockExclusive();
+      ++*lock;
+      lock.wait([](uint count) { return count == 2; });
+    };
+    Own<Thread> thread;
+    {
+      KJ_XTHREAD_TEST_SETUP_LOOP;
+      executor = getCurrentThreadExecutor().addRef();
+      thread = kj::heap<Thread>([&]() {
+        synchronize();
+        accepted = racing.tryEnqueue(*executor);
+      });
+      synchronize();
+    }
+  }
+  KJ_EXPECT(racing.cancellations == (accepted ? 1 : 0));
+  KJ_EXPECT(!racing.tryEnqueue(*executor));
+  KJ_EXPECT(racing.cancellations == (accepted ? 1 : 0));
+}
+
+KJ_TEST("cross-thread wakeable coalesces concurrent notifications without losing work") {
+  KJ_XTHREAD_TEST_SETUP_LOOP;
+  const auto& executor = getCurrentThreadExecutor();
+  constexpr uint THREAD_COUNT = 4;
+  constexpr uint PER_THREAD = 10000;
+  auto done = newPromiseAndFulfiller<void>();
+  std::atomic<uint> pending(0);
+  uint received = 0;
+  TestWakeable wakeable([&]() {
+    KJ_EXPECT(executor.isCurrent());
+    uint count = pending.exchange(0);
+    KJ_EXPECT(count > 0);
+    received += count;
+    if (received == THREAD_COUNT * PER_THREAD) done.fulfiller->fulfill();
+  });
+
+  Vector<Own<Thread>> threads;
+  for (uint index = 0; index < THREAD_COUNT; ++index) {
+    threads.add(kj::heap<Thread>([&]() noexcept {
+      for (uint iteration = 0; iteration < PER_THREAD; ++iteration) {
+        if (pending.fetch_add(1) == 0) {
+          KJ_ASSERT(wakeable.tryEnqueue(executor));
+        }
+      }
+    }));
+  }
+  done.promise.wait(waitScope);
+  KJ_EXPECT(received == THREAD_COUNT * PER_THREAD);
+  KJ_EXPECT(pending.load() == 0);
+}
+
 KJ_TEST("synchronous simple cross-thread events") {
   MutexGuarded<kj::Maybe<const Executor&>> executor;  // to get the Executor from the other thread
   Own<PromiseFulfiller<uint>> fulfiller;  // accessed only from the subthread
