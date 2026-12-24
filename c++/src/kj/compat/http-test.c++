@@ -4178,6 +4178,154 @@ KJ_TEST("WebSocket maximum compressed message size") {
   auto nread = clientTask.wait(waitScope);
   assertContainsWebSocketClose(rawCloseMessage.first(nread), 1009, "too large"_kjc);
 }
+
+KJ_TEST("WebSocket tryPumpFrom rejects used DEFLATE contexts with context takeover") {
+  KJ_HTTP_TEST_SETUP_IO;
+  FakeEntropySource maskGenerator;
+  CompressionParameters takeoverConfig{
+      .outboundNoContextTakeover = false,
+      .inboundNoContextTakeover = false,
+      .outboundMaxWindowBits = 15,
+      .inboundMaxWindowBits = 15,
+  };
+
+  // Case 1: Both source inbound and destination outbound have used context takeover.
+  // Pumping raw frames here would silently corrupt "Hello" into "Horld".
+  {
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, takeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, takeoverConfig);
+
+    auto sendFirst = client->send("Hello"_kj);
+    auto msg1 = proxyIn->receive().wait(waitScope);
+    sendFirst.wait(waitScope);
+    KJ_ASSERT(msg1.is<kj::String>());
+    KJ_EXPECT(msg1.get<kj::String>() == "Hello");
+
+    auto sendOriginFirst = proxyOut->send("World"_kj);
+    auto originMsg1 = origin->receive().wait(waitScope);
+    sendOriginFirst.wait(waitScope);
+    KJ_ASSERT(originMsg1.is<kj::String>());
+    KJ_EXPECT(originMsg1.get<kj::String>() == "World");
+
+    // tryPumpFrom() must refuse raw forwarding and fall back to message pumping.
+    KJ_EXPECT(proxyOut->tryPumpFrom(*proxyIn) == kj::none);
+
+    auto pump = proxyIn->pumpTo(*proxyOut);
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->close(1000, "bye"_kj); });
+    auto originMsg2 = origin->receive().wait(waitScope);
+    KJ_ASSERT(originMsg2.is<kj::String>());
+    KJ_EXPECT(originMsg2.get<kj::String>() == "Hello");
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    KJ_EXPECT(originClose.get<WebSocket::Close>().code == 1000);
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+
+  // Case 2: Only source inbound has used context takeover; destination is fresh.
+  // Pumping raw frames here would trigger 1002 Invalid compressed data at the origin.
+  {
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, takeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, takeoverConfig);
+
+    auto sendFirst = client->send("Hello"_kj);
+    auto msg1 = proxyIn->receive().wait(waitScope);
+    sendFirst.wait(waitScope);
+    KJ_ASSERT(msg1.is<kj::String>());
+    KJ_EXPECT(msg1.get<kj::String>() == "Hello");
+
+    KJ_EXPECT(proxyOut->tryPumpFrom(*proxyIn) == kj::none);
+
+    auto pump = proxyIn->pumpTo(*proxyOut);
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->close(1000, "bye"_kj); });
+    auto originMsg2 = origin->receive().wait(waitScope);
+    KJ_ASSERT(originMsg2.is<kj::String>());
+    KJ_EXPECT(originMsg2.get<kj::String>() == "Hello");
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+
+  // Case 3: Fresh compressed sockets with context takeover still use optimized raw pumping.
+  {
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, takeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, takeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, takeoverConfig);
+
+    auto maybePump = proxyOut->tryPumpFrom(*proxyIn);
+    KJ_ASSERT(maybePump != kj::none);
+    auto pump = KJ_ASSERT_NONNULL(kj::mv(maybePump));
+
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->send("Hello"_kj); })
+        .then([&]() { return client->close(1000, "bye"_kj); })
+        .then([&]() { client->disconnect(); });
+    for (int i = 0; i < 2; ++i) {
+      auto msg = origin->receive().wait(waitScope);
+      KJ_ASSERT(msg.is<kj::String>());
+      KJ_EXPECT(msg.get<kj::String>() == "Hello");
+    }
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+
+  // Case 4: With no_context_takeover, prior messages do not prevent optimized raw pumping.
+  {
+    CompressionParameters noTakeoverConfig{
+        .outboundNoContextTakeover = true,
+        .inboundNoContextTakeover = true,
+        .outboundMaxWindowBits = 15,
+        .inboundMaxWindowBits = 15,
+    };
+    auto frontPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto backPipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    auto client = newWebSocket(kj::mv(frontPipe.ends[0]), maskGenerator, noTakeoverConfig);
+    auto proxyIn = newWebSocket(kj::mv(frontPipe.ends[1]), kj::none, noTakeoverConfig);
+    auto proxyOut = newWebSocket(kj::mv(backPipe.ends[0]), maskGenerator, noTakeoverConfig);
+    auto origin = newWebSocket(kj::mv(backPipe.ends[1]), kj::none, noTakeoverConfig);
+
+    auto sendFirst = client->send("Hello"_kj);
+    auto msg1 = proxyIn->receive().wait(waitScope);
+    sendFirst.wait(waitScope);
+    KJ_ASSERT(msg1.is<kj::String>());
+
+    auto sendOriginFirst = proxyOut->send("World"_kj);
+    auto originMsg1 = origin->receive().wait(waitScope);
+    sendOriginFirst.wait(waitScope);
+    KJ_ASSERT(originMsg1.is<kj::String>());
+
+    auto maybePump = proxyOut->tryPumpFrom(*proxyIn);
+    KJ_ASSERT(maybePump != kj::none);
+    auto pump = KJ_ASSERT_NONNULL(kj::mv(maybePump));
+
+    auto clientTask = client->send("Hello"_kj)
+        .then([&]() { return client->close(1000, "bye"_kj); })
+        .then([&]() { client->disconnect(); });
+    auto originMsg2 = origin->receive().wait(waitScope);
+    KJ_ASSERT(originMsg2.is<kj::String>());
+    KJ_EXPECT(originMsg2.get<kj::String>() == "Hello");
+    auto originClose = origin->receive().wait(waitScope);
+    KJ_ASSERT(originClose.is<WebSocket::Close>());
+    clientTask.wait(waitScope);
+    pump.wait(waitScope);
+  }
+}
 #endif
 
 class TestWebSocketService final: public HttpService, private kj::TaskSet::ErrorHandler {
@@ -10152,6 +10300,188 @@ KJ_TEST("Range header parsing") {
       }
     }
   }
+}
+
+class EagerHupIoStream final: public kj::AsyncIoStream {
+  // Wraps an AsyncIoStream and resolves whenWriteDisconnected() as soon as the server calls
+  // shutdownWrite() (simulating Linux raising EPOLLHUP on a socket whose peer has already
+  // half-closed), or when explicitly triggered via triggerWriteDisconnect().
+public:
+  EagerHupIoStream(kj::Own<kj::AsyncIoStream> inner, bool& shutdownWriteCalled)
+      : inner(kj::mv(inner)), shutdownWriteCalled(shutdownWriteCalled) {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    disconnectPromise = paf.promise.fork();
+    disconnectFulfiller = kj::mv(paf.fulfiller);
+  }
+
+  void triggerWriteDisconnect() {
+    disconnectFulfiller->fulfill();
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner->tryRead(buffer, minBytes, maxBytes);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    return inner->write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner->write(pieces);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return disconnectPromise.addBranch().exclusiveJoin(inner->whenWriteDisconnected());
+  }
+  void shutdownWrite() override {
+    shutdownWriteCalled = true;
+    inner->shutdownWrite();
+    disconnectFulfiller->fulfill();
+  }
+
+private:
+  kj::Own<kj::AsyncIoStream> inner;
+  kj::ForkedPromise<void> disconnectPromise = nullptr;
+  kj::Own<kj::PromiseFulfiller<void>> disconnectFulfiller;
+  bool& shutdownWriteCalled;
+};
+
+class PumpingWebSocketService final: public kj::HttpService {
+public:
+  PumpingWebSocketService(kj::HttpClient& upstream, bool& completedNormally)
+      : upstream(upstream), completedNormally(completedNormally) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
+                            const kj::HttpHeaders& headers,
+                            kj::AsyncInputStream& requestBody,
+                            Response& response) override {
+    auto upstreamResp = co_await upstream.openWebSocket(url, headers);
+    KJ_ASSERT(upstreamResp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+    auto upstreamWs = kj::mv(upstreamResp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+    auto downstreamWs = response.acceptWebSocket(*upstreamResp.headers);
+
+    auto up = downstreamWs->pumpTo(*upstreamWs);
+    auto down = upstreamWs->pumpTo(*downstreamWs);
+    co_await kj::joinPromises(kj::arr(kj::mv(up), kj::mv(down)));
+    downstreamWs = nullptr;
+    upstreamWs = nullptr;
+
+    // Yield after optimizedPumpTo() has called shutdownWrite() on the upgraded stream.
+    // On Linux, EPOLLHUP fires when both halves are shut down; HttpServer must not cancel us here.
+    co_await kj::yield();
+    completedNormally = true;
+  }
+
+private:
+  kj::HttpClient& upstream;
+  bool& completedNormally;
+};
+
+KJ_TEST("HttpServer WebSocket shutdownWrite does not cancel handler on EPOLLHUP") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  kj::HttpHeaderTable headerTable;
+  FakeEntropySource entropySource;
+  HttpClientSettings clientSettings;
+  clientSettings.entropySource = entropySource;
+
+  auto originDonePaf = kj::newPromiseAndFulfiller<void>();
+  class OriginService final: public kj::HttpService {
+  public:
+    OriginService(const kj::HttpHeaderTable& table, kj::Promise<void> donePromise)
+        : table(table), donePromise(kj::mv(donePromise)) {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+                              kj::AsyncInputStream&, Response& response) override {
+      auto ws = response.acceptWebSocket(kj::HttpHeaders(table));
+      auto msg = co_await ws->receive();
+      KJ_ASSERT(msg.is<kj::WebSocket::Close>());
+      co_await ws->close(1000, "bye"_kj);
+      ws->disconnect();
+      // Drain until client EOF so TwoWayPipe's lazy BlockedPumpFrom observes clientWs->disconnect().
+      co_await ws->receive().ignoreResult().catch_([](kj::Exception&&) {});
+      co_await donePromise;
+    }
+  private:
+    const kj::HttpHeaderTable& table;
+    kj::Promise<void> donePromise;
+  };
+
+  OriginService originService(headerTable, kj::mv(originDonePaf.promise));
+  kj::HttpServer originServer(timer, headerTable, originService);
+  auto originPipe = kj::newTwoWayPipe();
+  auto originListen = originServer.listenHttp(kj::mv(originPipe.ends[0]));
+  auto originClient = kj::newHttpClient(headerTable, *originPipe.ends[1], clientSettings);
+
+  bool completedNormally = false;
+  bool shutdownWriteCalled = false;
+  PumpingWebSocketService proxyService(*originClient, completedNormally);
+  kj::HttpServer frontServer(timer, headerTable, proxyService);
+  auto frontPipe = kj::newTwoWayPipe();
+  auto hupStream = kj::heap<EagerHupIoStream>(kj::mv(frontPipe.ends[0]), shutdownWriteCalled);
+  auto frontListen = frontServer.listenHttp(kj::mv(hupStream));
+  auto frontClient = kj::newHttpClient(headerTable, *frontPipe.ends[1], clientSettings);
+
+  auto resp = frontClient->openWebSocket("/ws", kj::HttpHeaders(headerTable)).wait(waitScope);
+  KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+  auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+
+  clientWs->close(1000, "done"_kj).wait(waitScope);
+  auto reply = clientWs->receive().wait(waitScope);
+  KJ_ASSERT(reply.is<kj::WebSocket::Close>());
+  KJ_EXPECT(reply.get<kj::WebSocket::Close>().code == 1000);
+
+  clientWs->disconnect();
+  frontListen.wait(waitScope);
+  clientWs = nullptr;
+  frontClient = nullptr;
+  originDonePaf.fulfiller->fulfill();
+  originClient = nullptr;
+  originListen.wait(waitScope);
+  KJ_EXPECT(shutdownWriteCalled);
+  KJ_EXPECT(completedNormally);
+}
+
+KJ_TEST("HttpServer WebSocket cancels handler on write disconnect before server shutdownWrite") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  kj::HttpHeaderTable headerTable;
+  FakeEntropySource entropySource;
+  HttpClientSettings clientSettings;
+  clientSettings.entropySource = entropySource;
+
+  bool canceled = false;
+  bool shutdownWriteCalled = false;
+  class WaitingService final: public kj::HttpService {
+  public:
+    WaitingService(const kj::HttpHeaderTable& table, bool& canceled)
+        : table(table), canceled(canceled) {}
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+                              kj::AsyncInputStream&, Response& response) override {
+      auto ws = response.acceptWebSocket(kj::HttpHeaders(table));
+      KJ_DEFER(canceled = true);
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
+  private:
+    const kj::HttpHeaderTable& table;
+    bool& canceled;
+  };
+
+  WaitingService service(headerTable, canceled);
+  kj::HttpServer server(timer, headerTable, service);
+  auto pipe = kj::newTwoWayPipe();
+  auto hupStream = kj::heap<EagerHupIoStream>(kj::mv(pipe.ends[0]), shutdownWriteCalled);
+  auto& hupRef = *hupStream;
+  auto listen = server.listenHttp(kj::mv(hupStream));
+  auto client = kj::newHttpClient(headerTable, *pipe.ends[1], clientSettings);
+
+  auto resp = client->openWebSocket("/ws", kj::HttpHeaders(headerTable)).wait(waitScope);
+  KJ_ASSERT(resp.webSocketOrBody.is<kj::Own<kj::WebSocket>>());
+  auto clientWs = kj::mv(resp.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+
+  KJ_EXPECT(!canceled);
+  hupRef.triggerWriteDisconnect();
+  listen.wait(waitScope);
+  KJ_EXPECT(!shutdownWriteCalled);
+  KJ_EXPECT(canceled);
 }
 
 }  // namespace

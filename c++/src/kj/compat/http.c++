@@ -3701,51 +3701,26 @@ public:
 
   kj::Maybe<kj::Promise<void>> tryPumpFrom(WebSocket& other) override {
     KJ_IF_SOME(optOther, kj::dynamicDowncastIfAvailable<WebSocketImpl>(other)) {
-      // Both WebSockets are raw WebSockets, so we can pump the streams directly rather than read
-      // whole messages.
+      if (canRawPumpFrom(optOther)) {
+        // Both websockets use compatible compression configurations so we can pump directly.
 
-      if ((maskKeyGenerator == kj::none) == (optOther.maskKeyGenerator == kj::none)) {
-        // Oops, it appears that we either believe we are the client side of both sockets, or we
-        // are the server side of both sockets. Since clients must "mask" their outgoing frames but
-        // servers must *not* do so, we can't direct-pump. Sad.
-        return kj::none;
+        // Check same error conditions as with sendImpl().
+        KJ_REQUIRE(!disconnected, "WebSocket can't send after disconnect()");
+        KJ_REQUIRE(!currentlySending, "another message send is already in progress");
+        currentlySending = true;
+
+        // If the application chooses to pump messages out, but receives incoming messages normally
+        // with `receive()`, then we will receive pings and attempt to send pongs. But we can't
+        // safely insert a pong in the middle of a pumped stream. We kind of don't have a choice
+        // except to drop them on the floor, which is what will happen if we set `hasSentClose` true.
+        // Hopefully most apps that set up a pump do so in both directions at once, and so pings will
+        // flow through and pongs will flow back.
+        hasSentClose = true;
+
+        return optOther.optimizedPumpTo(*this);
       }
 
-      KJ_IF_SOME(config, compressionConfig) {
-        KJ_IF_SOME(otherConfig, optOther.compressionConfig) {
-          if (config.outboundMaxWindowBits != otherConfig.inboundMaxWindowBits ||
-              config.inboundMaxWindowBits != otherConfig.outboundMaxWindowBits ||
-              config.inboundNoContextTakeover!= otherConfig.outboundNoContextTakeover ||
-              config.outboundNoContextTakeover!= otherConfig.inboundNoContextTakeover) {
-            // Compression configurations differ.
-            return kj::none;
-          }
-        } else {
-          // Only one websocket uses compression.
-          return kj::none;
-        }
-      } else {
-        if (optOther.compressionConfig != kj::none) {
-          // Only one websocket uses compression.
-          return kj::none;
-        }
-      }
-      // Both websockets use compatible compression configurations so we can pump directly.
-
-      // Check same error conditions as with sendImpl().
-      KJ_REQUIRE(!disconnected, "WebSocket can't send after disconnect()");
-      KJ_REQUIRE(!currentlySending, "another message send is already in progress");
-      currentlySending = true;
-
-      // If the application chooses to pump messages out, but receives incoming messages normally
-      // with `receive()`, then we will receive pings and attempt to send pongs. But we can't
-      // safely insert a pong in the middle of a pumped stream. We kind of don't have a choice
-      // except to drop them on the floor, which is what will happen if we set `hasSentClose` true.
-      // Hopefully most apps that set up a pump do so in both directions at once, and so pings will
-      // flow through and pongs will flow back.
-      hasSentClose = true;
-
-      return optOther.optimizedPumpTo(*this);
+      return kj::none;
     }
 
     return kj::none;
@@ -4248,6 +4223,44 @@ private:
   kj::Maybe<ZlibContext> compressionContext;
   kj::Maybe<ZlibContext> decompressionContext;
 #endif // KJ_HAS_ZLIB
+
+  bool canRawPumpFrom(const WebSocketImpl& optOther) const {
+    if ((maskKeyGenerator == kj::none) == (optOther.maskKeyGenerator == kj::none)) {
+      // Oops, it appears that we either believe we are the client side of both sockets, or we
+      // are the server side of both sockets. Since clients must "mask" their outgoing frames but
+      // servers must *not* do so, we can't direct-pump. Sad.
+      return false;
+    }
+
+    KJ_IF_SOME(config, compressionConfig) {
+      KJ_IF_SOME(otherConfig, optOther.compressionConfig) {
+        if (config.outboundMaxWindowBits != otherConfig.inboundMaxWindowBits ||
+            config.inboundMaxWindowBits != otherConfig.outboundMaxWindowBits ||
+            config.inboundNoContextTakeover != otherConfig.outboundNoContextTakeover ||
+            config.outboundNoContextTakeover != otherConfig.inboundNoContextTakeover) {
+          // Compression configurations differ.
+          return false;
+        }
+#if KJ_HAS_ZLIB
+        if (!config.outboundNoContextTakeover &&
+            (optOther.decompressionContext != kj::none || compressionContext != kj::none)) {
+          // Context takeover is enabled and at least one side has already advanced its DEFLATE
+          // history, so raw compressed frames would reference mismatched dictionaries.
+          return false;
+        }
+#endif
+      } else {
+        // Only one websocket uses compression.
+        return false;
+      }
+    } else {
+      if (optOther.compressionConfig != kj::none) {
+        // Only one websocket uses compression.
+        return false;
+      }
+    }
+    return true;
+  }
 
   bool hasSentClose = false;
   bool disconnected = false;
@@ -8310,6 +8323,85 @@ kj::Promise<void> HttpService::connect(
   KJ_UNIMPLEMENTED("CONNECT is not implemented by this HttpService");
 }
 
+namespace {
+
+class WebSocketStreamWrapper final: public kj::AsyncIoStream {
+  // Wraps an HttpServer connection's underlying AsyncIoStream for an upgraded WebSocket so that
+  // when the server shuts down its own write half (e.g. after optimizedPumpTo() reaches EOF),
+  // HttpServer::listenHttpImpl() stops watching stream.whenWriteDisconnected(). On Linux, once
+  // both peers have half-closed, the OS immediately raises EPOLLHUP, which would otherwise cancel
+  // the in-flight request handler before it finishes unwinding.
+public:
+  WebSocketStreamWrapper(kj::Canceler& writeDisconnectCanceler,
+                         bool& writeShutDown,
+                         kj::AsyncIoStream& inner)
+      : writeDisconnectCanceler(writeDisconnectCanceler),
+        writeShutDown(writeShutDown),
+        inner(inner) {}
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return inner.tryRead(buffer, minBytes, maxBytes);
+  }
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    return inner.tryReadSync(buffer, minBytes);
+  }
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return inner.tryGetLength();
+  }
+  kj::Promise<uint64_t> pumpTo(kj::AsyncOutputStream& output, uint64_t amount) override {
+    return inner.pumpTo(output, amount);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    return inner.write(buffer);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner.write(pieces);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const byte> buffer) override {
+    return inner.tryWriteSync(buffer);
+  }
+  bool tryWriteSync(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    return inner.tryWriteSync(pieces);
+  }
+  kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(
+      kj::AsyncInputStream& input, uint64_t amount) override {
+    return inner.tryPumpFrom(input, amount);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return inner.whenWriteDisconnected();
+  }
+  void shutdownWrite() override {
+    writeShutDown = true;
+    writeDisconnectCanceler.cancel("server shut down write side of upgraded stream");
+    inner.shutdownWrite();
+  }
+  void abortRead() override {
+    inner.abortRead();
+  }
+  void getsockopt(int level, int option, void* value, kj::uint* length) override {
+    inner.getsockopt(level, option, value, length);
+  }
+  void setsockopt(int level, int option, const void* value, kj::uint length) override {
+    inner.setsockopt(level, option, value, length);
+  }
+  void getsockname(struct sockaddr* addr, kj::uint* length) override {
+    inner.getsockname(addr, length);
+  }
+  void getpeername(struct sockaddr* addr, kj::uint* length) override {
+    inner.getpeername(addr, length);
+  }
+  kj::Maybe<int> getFd() const override {
+    return inner.getFd();
+  }
+
+private:
+  kj::Canceler& writeDisconnectCanceler;
+  bool& writeShutDown;
+  kj::AsyncIoStream& inner;
+};
+
+}  // namespace
+
 class HttpServer::Connection final: private HttpService::Response,
                                     private HttpService::ConnectResponse,
                                     private HttpServerErrorHandler {
@@ -8388,9 +8480,21 @@ public:
     };
   }
 
+  kj::Promise<void> whenWriteDisconnected() {
+    return writeDisconnectCanceler.wrap(stream.whenWriteDisconnected())
+        .catch_([this](kj::Exception&& e) -> kj::Promise<void> {
+      if (webSocketWriteShutDown) {
+        return kj::NEVER_DONE;
+      }
+      return kj::mv(e);
+    });
+  }
+
 private:
   HttpServer& server;
   kj::AsyncIoStream& stream;
+  kj::Canceler writeDisconnectCanceler;
+  bool webSocketWriteShutDown = false;
 
   SuspendableHttpServiceFactory factory;
   // Creates a new kj::Own<HttpService> for each request we handle on this connection.
@@ -8953,7 +9057,8 @@ private:
     // from the request handler. For some extra safety, we check that webSocketOrConnectClosed has
     // been set true when the handler returns.
     auto deferNoteClosed = kj::defer([this]() { webSocketOrConnectClosed = true; });
-    kj::Own<kj::AsyncIoStream> ownStream(&stream, kj::NullDisposer::instance);
+    kj::Own<kj::AsyncIoStream> ownStream =
+        kj::heap<WebSocketStreamWrapper>(writeDisconnectCanceler, webSocketWriteShutDown, stream);
     return upgradeToWebSocket(ownStream.attach(kj::mv(deferNoteClosed)),
                               httpInput, httpOutput, kj::none, kj::mv(acceptedParameters),
                              server.settings.webSocketErrorHandler);
@@ -9170,7 +9275,7 @@ kj::Promise<bool> HttpServer::listenHttpImpl(kj::AsyncIoStream& connection,
   // disconnects.
   co_return co_await obj
       .startLoop()
-      .exclusiveJoin(connection.whenWriteDisconnected().then([]() {return false;}))
+      .exclusiveJoin(obj.whenWriteDisconnected().then([]() {return false;}))
       // Eagerly evaluate so that we drop the connection when the promise resolves, even if the caller
       // doesn't eagerly evaluate.
       .eagerlyEvaluate(nullptr);
