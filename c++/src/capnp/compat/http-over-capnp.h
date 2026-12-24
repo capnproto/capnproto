@@ -54,9 +54,11 @@ public:
   };
 
   enum OptimizationLevel {
-    // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
-    // responses. A LEVEL_3 server may send an inline response or return one, if the request
-    // advertises support for it.
+    // Clients at every level call `HttpService.request()` and accept streamed, inline and returned
+    // responses. Servers at every level accept `HttpRequest.inlineBody`. A LEVEL_3 server may send
+    // an inline response or return one, if the request advertises support for it. A LEVEL_4 client
+    // may also send a small, synchronously available request body inline in
+    // `HttpRequest.inlineBody`.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -68,7 +70,7 @@ public:
     // Use request(). This is more efficient than startRequest() but won't work with old peers that
     // only implement startRequest().
 
-    LEVEL_3
+    LEVEL_3,
     // When serving a request, send a response body of known, small size inside startResponse(),
     // as `HttpResponse.inlineBody`, when the application has written all of it by the time the
     // event loop next goes idle. This saves the calls that otherwise stream the body.
@@ -89,10 +91,17 @@ public:
     // `ClientRequestContext` itself: it passes the announcement on, so it has to read `inlineBody`
     // and look for a response in the results of `request()`, or lower the field, before a server
     // behind it uses this level.
+
+    LEVEL_4
+    // In addition to LEVEL_3, when sending a request whose body has a known size up to
+    // `MAX_INLINE_BODY_SIZE` and can be read synchronously via `AsyncInputStream::tryReadSync()`,
+    // send the body inside `HttpRequest.inlineBody` instead of streaming it over a pipelined
+    // `requestBody` ByteStream. Only enable this level when the peer server understands
+    // `HttpRequest.inlineBody`.
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
-  // The largest response body that LEVEL_3 sends inline.
+  // The largest response or request body that LEVEL_3 / LEVEL_4 sends inline.
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);

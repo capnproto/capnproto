@@ -654,6 +654,26 @@ public:
       metadata.getBodySize().setFixed(s);
       if (s == 0) {
         maybeRequestBody = kj::none;
+      } else if (factory.peerOptimizationLevel >= LEVEL_4 && s <= MAX_INLINE_BODY_SIZE) {
+        // Attempt a non-blocking synchronous read of the entire fixed-length body so small
+        // already-buffered bodies avoid creating and pipelining a `ByteStream`. Use a small stack
+        // buffer for typical JSON/API payloads to avoid heap allocation on the hot path.
+        constexpr size_t STACK_INLINE_BUF_SIZE = 1024;
+        byte stackBuf[STACK_INLINE_BUF_SIZE]{};
+        kj::Array<byte> heapBuf;
+        kj::ArrayPtr<byte> buf;
+        if (s <= STACK_INLINE_BUF_SIZE) {
+          buf = kj::ArrayPtr<byte>(stackBuf, s);
+        } else {
+          heapBuf = kj::heapArray<byte>(s);
+          buf = heapBuf.asPtr();
+        }
+        KJ_IF_SOME(n, requestBody.tryReadSync(buf, s)) {
+          metadata.setInlineBody(buf.first(n));
+          maybeRequestBody = kj::none;
+        } else {
+          maybeRequestBody = requestBody;
+        }
       } else {
         maybeRequestBody = requestBody;
       }
@@ -1353,6 +1373,63 @@ public:
 };
 
 
+namespace {
+
+// Zero-copy `kj::AsyncInputStream` over a request body carried inline in `HttpRequest.inlineBody`.
+// Borrows directly from the incoming `RequestContext` message, which remains alive for the entire
+// `CapnpToKjHttpServiceAdapter::request()` coroutine.
+class InlineRequestBodyStream final: public kj::AsyncInputStream {
+public:
+  InlineRequestBodyStream(kj::ArrayPtr<const byte> body, kj::Maybe<uint64_t> advertisedLength)
+      : remaining(body), advertisedRemaining(advertisedLength) {}
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return advertisedRemaining;
+  }
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    return consumeInto(buffer.begin(), buffer.size());
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return consumeInto(buffer, maxBytes);
+  }
+
+  kj::Promise<uint64_t> pumpTo(
+      kj::AsyncOutputStream& output, uint64_t amount = kj::maxValue) override {
+    size_t n = kj::min(amount, remaining.size());
+    if (n == 0) return uint64_t(0);
+    auto slice = remaining.first(n);
+    advance(n);
+    if (output.tryWriteSync(slice)) {
+      return uint64_t(n);
+    }
+    return output.write(slice).then([n]() { return uint64_t(n); });
+  }
+
+private:
+  size_t consumeInto(void* buffer, size_t maxBytes) {
+    size_t n = kj::min(maxBytes, remaining.size());
+    if (n > 0) {
+      memcpy(buffer, remaining.begin(), n);
+      advance(n);
+    }
+    return n;
+  }
+
+  void advance(size_t n) {
+    remaining = remaining.slice(n, remaining.size());
+    KJ_IF_SOME(r, advertisedRemaining) {
+      r = r >= n ? r - n : 0;
+    }
+  }
+
+  kj::ArrayPtr<const byte> remaining;
+  kj::Maybe<uint64_t> advertisedRemaining;
+};
+
+}  // namespace
+
 class HttpOverCapnpFactory::CapnpToKjHttpServiceAdapter final: public capnp::HttpService::Server {
 public:
   CapnpToKjHttpServiceAdapter(HttpOverCapnpFactory& factory, kj::Own<kj::HttpService> inner)
@@ -1367,12 +1444,19 @@ public:
     bool hasBody = true;
     if (bodySize.isFixed()) {
       auto size = bodySize.getFixed();
-      expectedSize = bodySize.getFixed();
+      expectedSize = size;
       hasBody = size > 0;
     }
 
     kj::Own<kj::AsyncInputStream> requestBody;
-    if (hasBody) {
+    if (metadata.hasInlineBody()) {
+      auto inlineBody = metadata.getInlineBody();
+      KJ_IF_SOME(declared, expectedSize) {
+        KJ_REQUIRE(inlineBody.size() <= declared,
+            "inline request body exceeds declared fixed bodySize", inlineBody.size(), declared);
+      }
+      requestBody = kj::heap<InlineRequestBodyStream>(inlineBody, expectedSize);
+    } else if (hasBody) {
       auto results = context.getResults(MessageSize {8, 2});
       auto pipe = kj::newOneWayPipe(expectedSize);
       auto requestBodyCap = factory.streamFactory.kjToCapnp(kj::mv(pipe.out));
