@@ -2625,5 +2625,216 @@ KJ_TEST("HTTP-over-Cap'n-Proto Connect reports the outcome of startTls") {
   listenTask.wait(waitScope);
 }
 
+KJ_TEST("HTTP-over-Cap'n-Proto Connect delivers reply when handler returns immediately") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory streamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  auto reasonHeader = tableBuilder.add("X-Reason");
+  HttpOverCapnpFactory factory(streamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  auto table = tableBuilder.build();
+
+  class DelayedConnectService final: public kj::HttpService {
+  public:
+    using Action = kj::Function<kj::Promise<void>(kj::HttpService::ConnectResponse&)>;
+    explicit DelayedConnectService(Action action): action(kj::mv(action)) {}
+
+    kj::Promise<void> request(
+        kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, kj::HttpService::Response&) override {
+      KJ_UNIMPLEMENTED("request() not used in connect test");
+    }
+
+    kj::Promise<void> connect(
+        kj::StringPtr, const kj::HttpHeaders&, kj::AsyncIoStream&,
+        kj::HttpService::ConnectResponse& response, kj::HttpConnectSettings) override {
+      co_await kj::yield();
+      co_await action(response);
+    }
+
+  private:
+    Action action;
+  };
+
+  // Pre-response reject() with a 0-byte body after a co_await, returning immediately.
+  {
+    auto service = factory.capnpToKj(factory.kjToCapnp(kj::heap<DelayedConnectService>(
+        [&table, reasonHeader](kj::HttpService::ConnectResponse& response) -> kj::Promise<void> {
+      kj::HttpHeaders respHeaders(*table);
+      respHeaders.setPtr(reasonHeader, "unavailable");
+      response.reject(503, "Service Unavailable", respHeaders, uint64_t(0));
+      return kj::READY_NOW;
+    })));
+    auto client = kj::newHttpClient(*service);
+
+    auto req = client->connect("example.org:443"_kj, kj::HttpHeaders(*table), {});
+    auto status = req.status.wait(waitScope);
+    KJ_EXPECT(status.statusCode == 503);
+    KJ_EXPECT(status.statusText == "Service Unavailable");
+    KJ_EXPECT(KJ_ASSERT_NONNULL(status.headers->get(reasonHeader)) == "unavailable");
+    auto errorBody = KJ_ASSERT_NONNULL(kj::mv(status.errorBody));
+    KJ_EXPECT(errorBody->readAllText().wait(waitScope) == "");
+  }
+
+  // Same 0-byte reject(), exercising KjToCapnpHttpServiceAdapter::connect() directly so the
+  // connect() promise itself is awaited to completion.
+  {
+    auto service = factory.capnpToKj(factory.kjToCapnp(kj::heap<DelayedConnectService>(
+        [&table](kj::HttpService::ConnectResponse& response) -> kj::Promise<void> {
+      response.reject(500, "Internal Server Error", kj::HttpHeaders(*table), uint64_t(0));
+      return kj::READY_NOW;
+    })));
+
+    struct RecordingConnectResponse final: public kj::HttpService::ConnectResponse {
+      bool rejected = false;
+      uint statusCode = 0;
+      kj::Maybe<uint64_t> expectedBodySize;
+      kj::Maybe<kj::Own<kj::AsyncInputStream>> errorBody;
+
+      void accept(uint, kj::StringPtr, const kj::HttpHeaders&) override {
+        KJ_FAIL_ASSERT("expected reject(), not accept()");
+      }
+
+      kj::Own<kj::AsyncOutputStream> reject(
+          uint code, kj::StringPtr, const kj::HttpHeaders&,
+          kj::Maybe<uint64_t> expectedSize) override {
+        rejected = true;
+        statusCode = code;
+        expectedBodySize = expectedSize;
+        auto pipe = kj::newOneWayPipe(expectedSize);
+        errorBody = kj::mv(pipe.in);
+        return kj::mv(pipe.out);
+      }
+    };
+
+    auto pipe = kj::newTwoWayPipe();
+    RecordingConnectResponse response;
+    service->connect("example.org:443"_kj, kj::HttpHeaders(*table), *pipe.ends[0], response, {})
+        .wait(waitScope);
+    KJ_ASSERT(response.rejected);
+    KJ_EXPECT(response.statusCode == 500);
+    KJ_EXPECT(response.expectedBodySize == uint64_t(0));
+    KJ_EXPECT(KJ_ASSERT_NONNULL(response.errorBody)->readAllText().wait(waitScope) == "");
+  }
+
+  // reject() with a non-empty body after a co_await, returning right after write(): the error
+  // body must still receive clean EOF.
+  {
+    auto service = factory.capnpToKj(factory.kjToCapnp(kj::heap<DelayedConnectService>(
+        [&table](kj::HttpService::ConnectResponse& response) -> kj::Promise<void> {
+      auto body = response.reject(
+          500, "Internal Server Error", kj::HttpHeaders(*table), uint64_t(5));
+      return body->write("Error"_kjb).attach(kj::mv(body));
+    })));
+    auto client = kj::newHttpClient(*service);
+
+    auto req = client->connect("example.org:443"_kj, kj::HttpHeaders(*table), {});
+    auto status = req.status.wait(waitScope);
+    KJ_EXPECT(status.statusCode == 500);
+    auto errorBody = KJ_ASSERT_NONNULL(kj::mv(status.errorBody));
+    KJ_EXPECT(errorBody->readAllText().wait(waitScope) == "Error");
+  }
+
+  // accept() after a co_await, returning immediately.
+  {
+    auto service = factory.capnpToKj(factory.kjToCapnp(kj::heap<DelayedConnectService>(
+        [&table](kj::HttpService::ConnectResponse& response) -> kj::Promise<void> {
+      response.accept(200, "OK", kj::HttpHeaders(*table));
+      return kj::READY_NOW;
+    })));
+    auto client = kj::newHttpClient(*service);
+
+    auto req = client->connect("example.org:443"_kj, kj::HttpHeaders(*table), {});
+    auto status = req.status.wait(waitScope);
+    KJ_EXPECT(status.statusCode == 200);
+    KJ_EXPECT(status.statusText == "OK");
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto Connect client context revocation and delivery") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory streamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory factory(streamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  auto table = tableBuilder.build();
+
+  // A peer that sends startError() without awaiting it before returning from connect(): the
+  // client yields once before revoking ConnectClientRequestContext so the queued call runs.
+  {
+    class FireAndForgetRejectServer final: public capnp::HttpService::Server {
+    public:
+      kj::Promise<void> connect(ConnectContext context) override {
+        auto req = context.getParams().getContext().startErrorRequest();
+        auto resp = req.initResponse();
+        resp.setStatusCode(503);
+        resp.setStatusText("Service Unavailable");
+        resp.getBodySize().setFixed(0);
+        req.send().ignoreResult().detach([](kj::Exception&&) {});
+        return kj::READY_NOW;
+      }
+    };
+
+    auto service = factory.capnpToKj(kj::heap<FireAndForgetRejectServer>());
+    auto client = kj::newHttpClient(*service);
+
+    auto req = client->connect("example.org:443"_kj, kj::HttpHeaders(*table), {});
+    auto status = req.status.wait(waitScope);
+    KJ_EXPECT(status.statusCode == 503);
+    KJ_EXPECT(status.statusText == "Service Unavailable");
+  }
+
+  // If the client cancels connect() before any response is sent, ConnectClientRequestContext is
+  // revoked with DISCONNECTED rather than FAILED.
+  {
+    kj::Maybe<capnp::HttpService::ConnectClientRequestContext::Client> savedContext;
+    auto started = kj::newPromiseAndFulfiller<void>();
+
+    class HangingConnectServer final: public capnp::HttpService::Server {
+    public:
+      HangingConnectServer(
+          kj::Maybe<capnp::HttpService::ConnectClientRequestContext::Client>& savedContext,
+          kj::Own<kj::PromiseFulfiller<void>> started)
+          : savedContext(savedContext), started(kj::mv(started)) {}
+
+      kj::Promise<void> connect(ConnectContext context) override {
+        savedContext = context.getParams().getContext();
+        started->fulfill();
+        return kj::NEVER_DONE;
+      }
+
+    private:
+      kj::Maybe<capnp::HttpService::ConnectClientRequestContext::Client>& savedContext;
+      kj::Own<kj::PromiseFulfiller<void>> started;
+    };
+
+    auto service = factory.capnpToKj(
+        kj::heap<HangingConnectServer>(savedContext, kj::mv(started.fulfiller)));
+    auto pipe = kj::newTwoWayPipe();
+
+    struct DummyConnectResponse final: public kj::HttpService::ConnectResponse {
+      void accept(uint, kj::StringPtr, const kj::HttpHeaders&) override { KJ_UNREACHABLE; }
+      kj::Own<kj::AsyncOutputStream> reject(
+          uint, kj::StringPtr, const kj::HttpHeaders&, kj::Maybe<uint64_t>) override {
+        KJ_UNREACHABLE;
+      }
+    };
+    DummyConnectResponse response;
+
+    auto connectPromise = service->connect(
+        "example.org:443"_kj, kj::HttpHeaders(*table), *pipe.ends[0], response, {});
+    started.promise.wait(waitScope);
+
+    // Cancel the client connect() call.
+    connectPromise = nullptr;
+
+    auto req = KJ_ASSERT_NONNULL(savedContext).startConnectRequest();
+    req.initResponse().setStatusCode(200);
+    KJ_EXPECT_THROW(DISCONNECTED, req.send().wait(waitScope));
+  }
+}
+
 }  // namespace
 }  // namespace capnp
