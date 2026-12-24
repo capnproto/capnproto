@@ -92,10 +92,11 @@ public:
 
 private:
   alignas(8) volatile uint64_t limit;
-  // Current limit, decremented each time catRead() is called. We modify this variable using atomics
-  // with "relaxed" thread safety to make TSAN happy (on ARM & x86 this is no different from a
-  // regular read/write of the variable). See the class comment for why this is OK (previously we
-  // used a regular volatile variable - this is just to make ASAN happy).
+  // Current limit, decremented each time canRead() is called, except that kj::maxValue means
+  // unlimited and is never decremented. We modify this variable using atomics with "relaxed"
+  // thread safety to make TSAN happy (on ARM & x86 this is no different from a regular read/write
+  // of the variable). See the class comment for why this is OK (previously we used a regular
+  // volatile variable - this is just to make ASAN happy).
   //
   // alignas(8) is the default on 64-bit systems, but needed on 32-bit to avoid an expensive
   // unaligned atomic operation.
@@ -142,7 +143,7 @@ public:
   // Assuming that `start` is in-bounds for this segment (probably checked using `checkOffset()`),
   // check that `start + size` is also in-bounds, and hence the whole area in-between is valid.
 
-  KJ_ALWAYS_INLINE(bool amplifiedRead(WordCount virtualAmount));
+  KJ_ALWAYS_INLINE(bool amplifiedRead(WordCount64 virtualAmount));
   // Indicates that the reader should pretend that `virtualAmount` additional data was read even
   // though no actual pointer was traversed. This is used e.g. when reading a struct list pointer
   // where the element sizes are zero -- the sender could set the list size arbitrarily high and
@@ -343,6 +344,7 @@ private:
   class LocalCapTable final: public CapTableBuilder {
   public:
     kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override;
+    uint size() override;
     uint injectCap(kj::Rc<ClientHook> cap) override;
     void dropCap(uint index) override;
 
@@ -387,6 +389,10 @@ inline bool ReadLimiter::canRead(WordCount64 amount, Arena* arena) {
   // Be careful not to store an underflowed value into `limit`, even if multiple threads are
   // decrementing it.
   uint64_t current = readLimit();
+  if (KJ_UNLIKELY(current == kj::maxValue)) {
+    // Unlimited (BuilderArena or ReaderOptions with traversalLimitInWords == kj::maxValue).
+    return true;
+  }
   if (KJ_UNLIKELY(unbound(amount / WORDS) > current)) {
     arena->reportReadLimitReached();
     return false;
@@ -424,7 +430,7 @@ inline bool SegmentReader::checkObject(const word* start, WordCountN<31> size) {
       readLimiter->canRead(size, arena);
 }
 
-inline bool SegmentReader::amplifiedRead(WordCount virtualAmount) {
+inline bool SegmentReader::amplifiedRead(WordCount64 virtualAmount) {
   return readLimiter->canRead(virtualAmount, arena);
 }
 
