@@ -2061,6 +2061,19 @@ public:
 
   inline const HttpHeaders& getHeaders() const { return headers; }
 
+  Maybe<size_t> tryReadSync(ArrayPtr<byte> buffer, size_t minBytes) {
+    // Only consume parser read-ahead if it can satisfy the entire minimum without I/O.
+    KJ_REQUIRE(onMessageDone != kj::none);
+    if (leftover.size() < minBytes) return kj::none;
+
+    auto amount = kj::min(buffer.size(), leftover.size());
+    if (amount > 0) {
+      buffer.write(leftover.first(amount).asBytes());
+      leftover = leftover.slice(amount, leftover.size());
+    }
+    return amount;
+  }
+
   Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) {
     // Read message body data.
 
@@ -2490,6 +2503,21 @@ public:
 
   Maybe<uint64_t> tryGetLength() override {
     return length;
+  }
+
+  Maybe<size_t> tryReadSync(ArrayPtr<byte> buffer, size_t minBytes) override {
+    // Preserve the distinction between EOF and a lost connection.
+    if (alreadyDone()) return HttpEntityBodyReader::tryReadSync(buffer, minBytes);
+    if (!clean) return kj::none;
+
+    // Content-Length can satisfy a short read at EOF. Never consume a pipelined message.
+    KJ_IF_SOME(amount, getInner().tryReadSync(
+        buffer.first(kj::min(buffer.size(), length)), kj::min(minBytes, length))) {
+      length -= amount;
+      if (length == 0) doneReading();
+      return amount;
+    }
+    return kj::none;
   }
 
   Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
