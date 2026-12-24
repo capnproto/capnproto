@@ -21,6 +21,9 @@
 
 #include "http-over-capnp.h"
 #include <capnp/message.h>
+#include <capnp/rpc-twoparty.h>
+#include <capnp/rpc.capnp.h>
+#include <capnp/serialize.h>
 #include <kj/test.h>
 
 #ifndef TEST_PEER_OPTIMIZATION_LEVEL
@@ -2623,6 +2626,168 @@ KJ_TEST("HTTP-over-Cap'n-Proto Connect reports the outcome of startTls") {
   request.connection->shutdownWrite();
   expectEnd(*request.connection).wait(waitScope);
   listenTask.wait(waitScope);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto sets Return.releaseParamCaps = true over RPC") {
+  // End-to-end over TwoPartyVatNetwork, counting RPC messages on the wire via an AsyncIoStream
+  // wrapper that records every framed rpc::Message sent by the server.
+  struct WireStats {
+    uint serverReturnsWithReleaseParamCaps = 0;
+    uint serverReturnsWithNoFinishNeeded = 0;
+    uint serverReleases = 0;
+    uint clientFinishes = 0;
+  };
+
+  class RecordingStream final: public kj::AsyncIoStream {
+  public:
+    RecordingStream(kj::Own<kj::AsyncIoStream> inner, kj::Vector<byte>& writeBuf)
+        : inner(kj::mv(inner)), writeBuf(writeBuf) {}
+
+    kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+      return inner->tryRead(buffer, minBytes, maxBytes);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+      writeBuf.addAll(buffer);
+      return inner->write(buffer);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+      for (auto p: pieces) writeBuf.addAll(p);
+      return inner->write(pieces);
+    }
+    kj::Promise<void> whenWriteDisconnected() override {
+      return inner->whenWriteDisconnected();
+    }
+    void shutdownWrite() override { inner->shutdownWrite(); }
+
+  private:
+    kj::Own<kj::AsyncIoStream> inner;
+    kj::Vector<byte>& writeBuf;
+  };
+
+  auto parseStats = [](kj::ArrayPtr<const byte> serverBytes,
+                       kj::ArrayPtr<const byte> clientBytes) -> WireStats {
+    WireStats stats;
+    {
+      kj::ArrayInputStream in(serverBytes);
+      while (in.tryGetReadBuffer().size() > 0) {
+        capnp::InputStreamMessageReader reader(in);
+        auto msg = reader.getRoot<rpc::Message>();
+        if (msg.isReturn()) {
+          auto ret = msg.getReturn();
+          if (ret.isResults()) {
+            if (ret.getReleaseParamCaps()) ++stats.serverReturnsWithReleaseParamCaps;
+            if (ret.getNoFinishNeeded()) ++stats.serverReturnsWithNoFinishNeeded;
+          }
+        } else if (msg.isRelease()) {
+          ++stats.serverReleases;
+        }
+      }
+    }
+    {
+      kj::ArrayInputStream in(clientBytes);
+      while (in.tryGetReadBuffer().size() > 0) {
+        capnp::InputStreamMessageReader reader(in);
+        auto msg = reader.getRoot<rpc::Message>();
+        if (msg.isFinish()) {
+          ++stats.clientFinishes;
+        }
+      }
+    }
+    return stats;
+  };
+
+  class EchoBodyService final: public kj::HttpService {
+  public:
+    EchoBodyService(const kj::HttpHeaderTable& table): table(table) {}
+
+    kj::Promise<void> request(
+        kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& requestBody, Response& response) override {
+      auto body = co_await requestBody.readAllText();
+      kj::String reply = body.size() > 0 ? kj::mv(body) : kj::str("hello");
+      auto out = response.send(200, "OK", kj::HttpHeaders(table), reply.size());
+      co_await out->write(reply.asBytes());
+    }
+
+  private:
+    const kj::HttpHeaderTable& table;
+  };
+
+  auto runCase = [&](HttpOverCapnpFactory::OptimizationLevel level,
+                     kj::HttpMethod method, kj::StringPtr reqBody) -> WireStats {
+    kj::EventLoop eventLoop;
+    kj::WaitScope waitScope(eventLoop);
+
+    ByteStreamFactory clientStreams;
+    ByteStreamFactory serverStreams;
+    kj::HttpHeaderTable::Builder tableBuilder;
+    HttpOverCapnpFactory clientFactory(clientStreams, tableBuilder, level);
+    HttpOverCapnpFactory serverFactory(serverStreams, tableBuilder, level);
+    auto headerTable = tableBuilder.build();
+
+    auto pipe = kj::newTwoWayPipe();
+    kj::Vector<byte> clientBytes;
+    kj::Vector<byte> serverBytes;
+    RecordingStream clientStream(kj::mv(pipe.ends[0]), clientBytes);
+    RecordingStream serverStream(kj::mv(pipe.ends[1]), serverBytes);
+
+    TwoPartyVatNetwork serverNetwork(serverStream, rpc::twoparty::Side::SERVER);
+    auto serverRpc = makeRpcServer(serverNetwork,
+        serverFactory.kjToCapnp(kj::heap<EchoBodyService>(*headerTable)));
+
+    TwoPartyClient clientRpc(clientStream);
+    auto httpCap = clientRpc.bootstrap().castAs<capnp::HttpService>();
+    // Settle bootstrap before recording per-request wire traffic.
+    httpCap.whenResolved().wait(waitScope);
+    waitScope.poll();
+    clientBytes.clear();
+    serverBytes.clear();
+
+    auto kjService = clientFactory.capnpToKj(kj::mv(httpCap));
+    auto kjClient = kj::newHttpClient(*kjService);
+
+    kj::HttpHeaders headers(*headerTable);
+    auto req = kjClient->request(method, "/test", headers,
+        reqBody.size() > 0 ? kj::Maybe<uint64_t>(reqBody.size()) : kj::Maybe<uint64_t>(uint64_t(0)));
+    if (reqBody.size() > 0) {
+      req.body->write(reqBody.asBytes()).wait(waitScope);
+    }
+    req.body = nullptr;
+    auto resp = req.response.wait(waitScope);
+    KJ_EXPECT(resp.statusCode == 200);
+    auto respBody = resp.body->readAllText().wait(waitScope);
+    KJ_EXPECT(respBody == (reqBody.size() > 0 ? reqBody : "hello"_kj));
+    waitScope.poll();
+
+    return parseStats(serverBytes, clientBytes);
+  };
+
+  // LEVEL_3 GET (returned response, no request body): 1 Return with both releaseParamCaps and
+  // noFinishNeeded, 0 server Releases, 0 client Finishes.
+  {
+    auto stats = runCase(HttpOverCapnpFactory::LEVEL_3, kj::HttpMethod::GET, ""_kj);
+    KJ_EXPECT(stats.serverReturnsWithReleaseParamCaps == 1);
+    KJ_EXPECT(stats.serverReturnsWithNoFinishNeeded == 1);
+    KJ_EXPECT(stats.serverReleases == 0);
+    KJ_EXPECT(stats.clientFinishes == 0);
+  }
+
+  // LEVEL_3 POST (with request body, so Return.results contains requestBody ByteStream):
+  // request() Return still releases ClientRequestContext inline with 0 server Releases.
+  {
+    auto stats = runCase(HttpOverCapnpFactory::LEVEL_3, kj::HttpMethod::POST, "payload"_kj);
+    KJ_EXPECT(stats.serverReturnsWithReleaseParamCaps == 1);
+    KJ_EXPECT(stats.serverReleases == 0);
+  }
+
+  // LEVEL_2 GET (streamed via startResponse()): request() Return still releases
+  // ClientRequestContext inline with 0 server Releases (server sends 1 Release for the
+  // startResponse() body ByteStream, or 0 for ClientRequestContext; verify releaseParamCaps == 1).
+  {
+    auto stats = runCase(HttpOverCapnpFactory::LEVEL_2, kj::HttpMethod::GET, ""_kj);
+    KJ_EXPECT(stats.serverReturnsWithReleaseParamCaps == 1);
+    KJ_EXPECT(stats.serverReleases == 1);  // only the response body ByteStream, not ClientRequestContext
+  }
 }
 
 }  // namespace
