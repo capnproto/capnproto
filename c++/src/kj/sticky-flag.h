@@ -40,6 +40,8 @@ class StickyFlag {
   // Resolves successfully when signal() is called. Resolves with an exception
   // either when reject() is called or when the StickyFlag is destructed
   // without a resolution.
+  //
+  // The returned promise can safely outlive the StickyFlag.
 
   bool signal();
   // Returns true if this call signaled the event, or false if it was already
