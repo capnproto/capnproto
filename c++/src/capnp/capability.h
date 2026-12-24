@@ -678,6 +678,9 @@ public:
   explicit ReaderCapabilityTable(kj::Array<kj::Maybe<kj::Rc<ClientHook>>> table);
   KJ_DISALLOW_COPY_AND_MOVE(ReaderCapabilityTable);
 
+  inline kj::ArrayPtr<kj::Maybe<kj::Rc<ClientHook>>> getTable() { return table; }
+  inline kj::ArrayPtr<const kj::Maybe<kj::Rc<ClientHook>>> getTable() const { return table; }
+
   template <typename T>
   T imbue(T reader);
   // Return a reader equivalent to `reader` except that when reading capability-valued fields,
