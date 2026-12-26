@@ -21,10 +21,11 @@ project("Cap'n Proto Samples" CXX)
 
 find_package(CapnProto CONFIG REQUIRED)
 
-capnp_generate_cpp(addressbookSources addressbookHeaders addressbook.capnp)
-add_executable(addressbook addressbook.c++ ${addressbookSources})
-target_link_libraries(addressbook PRIVATE CapnProto::capnp)
-target_include_directories(addressbook PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+add_library(addressbook-schema STATIC addressbook.capnp)
+capnp_generate_cpp(TARGET addressbook-schema)
+target_link_libraries(addressbook-schema PUBLIC CapnProto::capnp)
+add_executable(addressbook addressbook.c++)
+target_link_libraries(addressbook PRIVATE addressbook-schema)
 
 # Don't build the rpc sample if find_package() found an installation of Cap'n Proto lite.
 if(TARGET CapnProto::capnp-rpc)
