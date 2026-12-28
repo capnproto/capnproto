@@ -1353,6 +1353,97 @@ public:
 };
 
 
+namespace {
+
+// Zero-copy `kj::AsyncInputStream` over a request body carried inline in `HttpRequest.inlineBody`.
+// Neither this stream nor the Data reader owns the bytes. The RPC call owns the parameter message;
+// the adapter must keep the parameters available until the handler and any pending pump are done.
+//
+// When `advertisedLength` is set (fixed-length body) and exceeds `body.size()`, reading or pumping
+// past the available bytes throws `DISCONNECTED`, matching `kj::newOneWayPipe(expectedSize)`'s
+// premature-EOF behavior.
+class InlineRequestBodyStream final: public kj::AsyncInputStream {
+public:
+  InlineRequestBodyStream(kj::ArrayPtr<const byte> body, kj::Maybe<uint64_t> advertisedLength)
+      : remaining(body), advertisedRemaining(advertisedLength) {}
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return advertisedRemaining;
+  }
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    // Leave the prefix available for smaller reads if this probe would hit premature EOF.
+    KJ_IF_SOME(r, advertisedRemaining) {
+      if (remaining.size() < kj::min(r, uint64_t(minBytes))) return kj::none;
+    }
+    return consumeInto(buffer.begin(), minBytes, buffer.size());
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return kj::evalNow([&]() { return consumeInto(buffer, minBytes, maxBytes); });
+  }
+
+  kj::Promise<uint64_t> pumpTo(
+      kj::AsyncOutputStream& output, uint64_t amount = kj::maxValue) override {
+    // A handler may return with a pump still pending. Cancel it before RPC dispatch frees
+    // the parameters, since the write borrows the slice and the pump updates this stream.
+    return canceler.wrap(pump(output, amount));
+  }
+
+private:
+  // Deliver any available prefix before reporting a short fixed-length body.
+  kj::Promise<uint64_t> pump(kj::AsyncOutputStream& output, uint64_t amount) {
+    // For unknown lengths the available bytes are the entire body, so only a fixed
+    // length can leave the pump short of the requested amount.
+    uint64_t requested = kj::min(amount, advertisedRemaining.orDefault(remaining.size()));
+    auto slice = remaining.first(kj::min(requested, remaining.size()));
+    if (slice.size() > 0) {
+      if (!output.tryWriteSync(slice)) co_await output.write(slice);
+      advance(slice.size());
+    }
+    if (slice.size() < requested) {
+      kj::throwException(KJ_EXCEPTION(DISCONNECTED, "inline request body ended prematurely"));
+    }
+    co_return slice.size();
+  }
+  // Copies up to `maxBytes` into `buffer`, clamped to `advertisedRemaining` if known. Throws
+  // `DISCONNECTED` when EOF is reached before `advertisedRemaining` is exhausted (i.e. fewer than
+  // `minBytes` were available).
+  size_t consumeInto(void* buffer, size_t minBytes, size_t maxBytes) {
+    KJ_IF_SOME(r, advertisedRemaining) {
+      if (r == 0) return 0;
+      minBytes = static_cast<size_t>(kj::min(uint64_t(minBytes), r));
+      maxBytes = static_cast<size_t>(kj::min(uint64_t(maxBytes), r));
+    }
+    size_t n = kj::min(maxBytes, remaining.size());
+    if (n > 0) {
+      kj::arrayPtr(reinterpret_cast<byte*>(buffer), n).copyFrom(remaining.first(n));
+      advance(n);
+    }
+    KJ_IF_SOME(r, advertisedRemaining) {
+      if (r > 0 && n < minBytes) {
+        kj::throwException(KJ_EXCEPTION(DISCONNECTED,
+            "inline request body ended prematurely"));
+      }
+    }
+    return n;
+  }
+
+  void advance(size_t n) {
+    remaining = remaining.slice(n, remaining.size());
+    KJ_IF_SOME(r, advertisedRemaining) {
+      KJ_ASSERT(r >= n);
+      r -= n;
+    }
+  }
+
+  kj::ArrayPtr<const byte> remaining;
+  kj::Maybe<uint64_t> advertisedRemaining;
+  kj::Canceler canceler;
+};
+
+}  // namespace
+
 class HttpOverCapnpFactory::CapnpToKjHttpServiceAdapter final: public capnp::HttpService::Server {
 public:
   CapnpToKjHttpServiceAdapter(HttpOverCapnpFactory& factory, kj::Own<kj::HttpService> inner)
@@ -1367,12 +1458,24 @@ public:
     bool hasBody = true;
     if (bodySize.isFixed()) {
       auto size = bodySize.getFixed();
-      expectedSize = bodySize.getFixed();
+      expectedSize = size;
       hasBody = size > 0;
     }
 
     kj::Own<kj::AsyncInputStream> requestBody;
-    if (hasBody) {
+    if (metadata.hasInlineBody()) {
+      auto inlineBody = metadata.getInlineBody();
+      KJ_IF_SOME(declared, expectedSize) {
+        KJ_REQUIRE(inlineBody.size() <= declared,
+            "inline request body exceeds declared fixed bodySize", inlineBody.size(), declared);
+      }
+      // Do not call context.releaseParams() here or while the handler is running: it frees the
+      // message even if the call context itself is still alive. RPC dispatch retains the params
+      // until this call completes. Awaiting inner->request() below keeps the stream scoped to
+      // the call; on cancellation the handler's pending write is torn down before its borrowed
+      // input buffer goes away.
+      requestBody = kj::heap<InlineRequestBodyStream>(inlineBody, expectedSize);
+    } else if (hasBody) {
       auto results = context.getResults(MessageSize {8, 2});
       auto pipe = kj::newOneWayPipe(expectedSize);
       auto requestBodyCap = factory.streamFactory.kjToCapnp(kj::mv(pipe.out));

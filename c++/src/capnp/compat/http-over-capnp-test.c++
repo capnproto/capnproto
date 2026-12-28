@@ -21,6 +21,7 @@
 
 #include "http-over-capnp.h"
 #include <capnp/message.h>
+#include <capnp/rpc-twoparty.h>
 #include <kj/test.h>
 
 #ifndef TEST_PEER_OPTIMIZATION_LEVEL
@@ -1803,6 +1804,529 @@ KJ_TEST("HTTP-over-Cap'n-Proto does not send inline bodies below LEVEL_3 or abov
     auto body = test.readStreamedBody();
     test.done.wait(test.waitScope);
     KJ_EXPECT(body.wait(test.waitScope) == big);
+  }
+}
+
+namespace {
+
+class CustomBodyHandlerService final: public kj::HttpService {
+public:
+  using Fn = kj::Function<kj::Promise<void>(kj::AsyncInputStream&)>;
+
+  CustomBodyHandlerService(const kj::HttpHeaderTable& table, Fn fn)
+      : table(table), fn(kj::mv(fn)) {}
+
+  kj::Promise<void> request(
+      kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, Response& response) override {
+    co_await fn(requestBody);
+    response.send(204, "No Content", kj::HttpHeaders(table));
+  }
+
+private:
+  const kj::HttpHeaderTable& table;
+  Fn fn;
+};
+
+// The test handler sends a bodyless 204; no response stream is needed.
+class NoopClientCtx final: public capnp::HttpService::ClientRequestContext::Server {
+public:
+  kj::Promise<void> startResponse(StartResponseContext context) override {
+    return kj::READY_NOW;
+  }
+};
+
+class CollectingOutputStream final: public kj::AsyncOutputStream {
+public:
+  explicit CollectingOutputStream(bool allowSyncWrite): allowSyncWrite(allowSyncWrite) {}
+
+  bool tryWriteSync(kj::ArrayPtr<const byte> buffer) override {
+    if (!allowSyncWrite) return false;
+    data.addAll(buffer);
+    return true;
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    data.addAll(buffer);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    for (auto piece: pieces) data.addAll(piece);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+
+  kj::String text() const { return kj::str(data.asPtr().asChars()); }
+
+private:
+  bool allowSyncWrite;
+  kj::Vector<byte> data;
+};
+
+}  // namespace
+
+// Keep these as named coroutines. GCC instantiates KJ's allocator selection before a coroutine
+// lambda's closure type is complete.
+
+// Exercise both sink paths and check that premature EOF is reported after the available prefix.
+kj::Promise<void> expectTruncatedInlinePump(
+    kj::AsyncInputStream& body, bool allowSyncWrite, kj::StringPtr delivered) {
+  CollectingOutputStream sink(allowSyncWrite);
+  bool threw = false;
+  KJ_TRY {
+    co_await body.pumpTo(sink);
+  } KJ_CATCH(e) {
+    threw = true;
+    KJ_EXPECT(e.getType() == kj::Exception::Type::DISCONNECTED);
+    KJ_EXPECT(e.getDescription().contains("ended prematurely"), e.getDescription());
+  }
+  KJ_EXPECT(threw);
+  KJ_EXPECT(sink.text() == delivered);
+}
+
+// Pump an unknown-length inline body to both sync and async sinks and verify clean EOF.
+kj::Promise<void> expectUnknownLengthInlinePump(
+    kj::AsyncInputStream& body, bool allowSyncWrite, kj::StringPtr expected) {
+  KJ_EXPECT(body.tryGetLength() == kj::none);
+  CollectingOutputStream sink(allowSyncWrite);
+  KJ_EXPECT((co_await body.pumpTo(sink)) == expected.size());
+  KJ_EXPECT(sink.text() == expected);
+  KJ_EXPECT((co_await body.pumpTo(sink)) == 0);
+}
+
+// Pump strictly within the available prefix of a truncated fixed-length inline body (must succeed),
+// then verify that pumping past the prefix throws DISCONNECTED.
+kj::Promise<void> expectBoundedTruncatedInlinePump(
+    kj::AsyncInputStream& body, bool allowSyncWrite) {
+  CollectingOutputStream sink(allowSyncWrite);
+  KJ_EXPECT((co_await body.pumpTo(sink, 2)) == 2);
+  KJ_EXPECT(sink.text() == "ab");
+  KJ_EXPECT(body.tryGetLength() == uint64_t(8));
+  KJ_EXPECT((co_await body.pumpTo(sink, 1)) == 1);
+  KJ_EXPECT(sink.text() == "abc");
+  KJ_EXPECT(body.tryGetLength() == uint64_t(7));
+
+  bool threw = false;
+  KJ_TRY {
+    co_await body.pumpTo(sink, 1);
+  } KJ_CATCH(e) {
+    threw = true;
+    KJ_EXPECT(e.getType() == kj::Exception::Type::DISCONNECTED);
+    KJ_EXPECT(e.getDescription().contains("ended prematurely"), e.getDescription());
+  }
+  KJ_EXPECT(threw);
+}
+
+// Interleave reads and pumps on the same stream to verify that each operation advances the cursor.
+kj::Promise<void> expectPartialInlineReadsAndPumps(kj::AsyncInputStream& body) {
+  byte chunk[3]{};
+  KJ_EXPECT(body.tryGetLength() == uint64_t(10));
+  auto n = co_await body.tryRead(chunk, 1, 3);
+  KJ_EXPECT(n == 3);
+  KJ_EXPECT(kj::str(kj::arrayPtr(chunk, 3).asChars()) == "012");
+  KJ_EXPECT(body.tryGetLength() == uint64_t(7));
+
+  CollectingOutputStream syncSink(/*allowSyncWrite=*/true);
+  auto pumped1 = co_await body.pumpTo(syncSink, 4);
+  KJ_EXPECT(pumped1 == 4);
+  KJ_EXPECT(syncSink.text() == "3456");
+  KJ_EXPECT(body.tryGetLength() == uint64_t(3));
+
+  CollectingOutputStream asyncSink(/*allowSyncWrite=*/false);
+  auto pumped2 = co_await body.pumpTo(asyncSink);
+  KJ_EXPECT(pumped2 == 3);
+  KJ_EXPECT(asyncSink.text() == "789");
+  KJ_EXPECT(body.tryGetLength() == uint64_t(0));
+  KJ_EXPECT((co_await body.pumpTo(asyncSink)) == 0);
+}
+
+// Hold the actual slice passed to write(), not a copy. Check it when the write completes or
+// is canceled, which is the last point at which the output is entitled to read the buffer.
+class DeferredBodySink final: public kj::AsyncOutputStream {
+public:
+  kj::PromiseFulfillerPair<void> readGate = kj::newPromiseAndFulfiller<void>();
+  kj::PromiseFulfillerPair<void> writeGate = kj::newPromiseAndFulfiller<void>();
+  bool reading = false;
+  bool writing = false;
+  bool checked = false;
+  bool completed = false;
+
+  // Bypass the client adapter so these tests exercise the receiver independently of rollout.
+  auto start(capnp::HttpService::Client client, kj::WaitScope& ws) {
+    auto req = client.requestRequest();
+    auto meta = req.initRequest();
+    meta.setMethod(capnp::HttpMethod::POST);
+    meta.setUrl("/");
+    meta.getBodySize().setFixed(6);
+    meta.setInlineBody("abcdef"_kjb);
+    req.setContext(kj::heap<NoopClientCtx>());
+    auto call = req.send();
+    KJ_ASSERT(!call.poll(ws) && reading && !writing);
+    return call;
+  }
+
+  // Suspend before accessing the stream. On disconnect, check the unread prefix during unwind.
+  kj::Promise<void> consume(kj::AsyncInputStream& body) {
+    reading = true;
+    KJ_DEFER({
+      if (!writing) {
+        byte prefix[3]{};
+        KJ_EXPECT(body.tryReadSync(kj::arrayPtr(prefix), 3) == size_t(3));
+        KJ_EXPECT(kj::arrayPtr(prefix) == "abc"_kjb);
+        checked = true;
+      }
+    });
+    co_await readGate.promise;
+    auto count = co_await body.pumpTo(*this);
+    KJ_EXPECT(count == 6);
+  }
+
+  // The coroutine frame retains only the view while the RPC call owns the message.
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    writing = true;
+    KJ_DEFER({
+      KJ_EXPECT(buffer == "abcdef"_kjb);
+      checked = true;
+    });
+    co_await writeGate.promise;
+    completed = true;
+  }
+
+  // InlineRequestBodyStream pumps a single contiguous slice.
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    KJ_UNREACHABLE;
+  }
+
+  // Only the caller can cancel the pending write in these tests.
+  kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+};
+
+KJ_TEST("HTTP-over-Cap'n-Proto keeps inline request bytes alive through suspension and cancellation") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  ByteStreamFactory streams;
+  kj::HttpHeaderTable::Builder builder;
+  HttpOverCapnpFactory factory(streams, builder, HttpOverCapnpFactory::LEVEL_2);
+  auto table = builder.build();
+
+  // Exercise both LocalCallContext's message builder and RpcCallContext's incoming message.
+  for (bool remote: {false, true}) {
+    for (bool cancel: {false, true}) {
+      KJ_CONTEXT(remote, cancel);
+      DeferredBodySink sink;
+      auto server = factory.kjToCapnp(kj::heap<CustomBodyHandlerService>(*table,
+          [&](kj::AsyncInputStream& body) { return sink.consume(body); }));
+      auto run = [&](capnp::HttpService::Client client) {
+        auto call = sink.start(kj::mv(client), ws);
+        sink.readGate.fulfiller->fulfill();
+        KJ_ASSERT(!call.poll(ws) && sink.writing && !sink.checked);
+        if (!cancel) {
+          sink.writeGate.fulfiller->fulfill();
+          call.wait(ws);
+        }
+        // Otherwise drop both the response promise and its pipeline with the write pending.
+      };
+      if (remote) {
+        auto pipe = kj::newTwoWayPipe();
+        TwoPartyClient serverRpc(*pipe.ends[1], kj::mv(server), rpc::twoparty::Side::SERVER);
+        TwoPartyClient clientRpc(*pipe.ends[0]);
+        run(clientRpc.bootstrap().castAs<capnp::HttpService>());
+        ws.poll();  // Deliver Finish before tearing down the connection.
+        KJ_EXPECT(sink.checked);
+      } else {
+        run(kj::mv(server));
+        ws.poll();
+        KJ_EXPECT(sink.checked);
+      }
+      KJ_EXPECT(sink.completed == !cancel);
+    }
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto cancels an inline body pump left running by the handler") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  ByteStreamFactory streams;
+  kj::HttpHeaderTable::Builder builder;
+  HttpOverCapnpFactory factory(streams, builder, HttpOverCapnpFactory::LEVEL_2);
+  auto table = builder.build();
+  DeferredBodySink sink;
+  kj::Promise<uint64_t> pump = nullptr;
+  auto server = factory.kjToCapnp(kj::heap<CustomBodyHandlerService>(*table,
+      [&](kj::AsyncInputStream& body) {
+    sink.reading = true;
+    return sink.readGate.promise.then([&]() {
+      // Deliberately outlive the handler without allowing the pending write to complete.
+      pump = body.pumpTo(sink);
+      KJ_ASSERT(sink.writing && !sink.checked);
+    });
+  }));
+  auto call = sink.start(kj::mv(server), ws);
+  sink.readGate.fulfiller->fulfill();
+  call.wait(ws);
+  KJ_EXPECT(sink.checked && !sink.completed);
+  KJ_EXPECT_THROW(DISCONNECTED, pump.wait(ws));
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto retains an unread inline body during client disconnect") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  ByteStreamFactory streams;
+  kj::HttpHeaderTable::Builder builder;
+  HttpOverCapnpFactory factory(streams, builder, HttpOverCapnpFactory::LEVEL_2);
+  auto table = builder.build();
+  DeferredBodySink sink;
+  auto server = factory.kjToCapnp(kj::heap<CustomBodyHandlerService>(*table,
+      [&](kj::AsyncInputStream& body) { return sink.consume(body); }));
+  auto pipe = kj::newTwoWayPipe();
+  TwoPartyClient serverRpc(*pipe.ends[1], kj::mv(server), rpc::twoparty::Side::SERVER);
+  auto clientRpc = kj::heap<TwoPartyClient>(*pipe.ends[0]);
+  auto call = sink.start(clientRpc->bootstrap().castAs<capnp::HttpService>(), ws);
+  // Keep the call live so cancellation comes from transport EOF, not a Finish message.
+  clientRpc = nullptr;
+  pipe.ends[0] = nullptr;
+  ws.poll();
+  KJ_EXPECT(sink.checked);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto forwards an inline request body over a streamed hop") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  ByteStreamFactory streams;
+  kj::HttpHeaderTable::Builder builder;
+  HttpOverCapnpFactory factory(streams, builder, HttpOverCapnpFactory::LEVEL_2);
+  auto table = builder.build();
+
+  for (auto delivered: {"foobar"_kjb, "foo"_kjb}) {
+    KJ_CONTEXT(delivered.size());
+    // The intermediary streams the available bytes before seeing premature EOF. The last
+    // server can respond after reading just the prefix, without waiting for the missing bytes.
+    auto received = kj::heapArray<byte>(delivered.size());
+    auto origin = factory.kjToCapnp(kj::heap<CustomBodyHandlerService>(*table,
+        [&](kj::AsyncInputStream& body) {
+      KJ_EXPECT(body.tryGetLength() == uint64_t(6));
+      return body.read(received.asPtr());
+    }));
+    auto proxy = factory.kjToCapnp(factory.capnpToKj(kj::mv(origin)));
+    auto req = proxy.requestRequest();
+    auto meta = req.initRequest();
+    meta.setMethod(capnp::HttpMethod::POST);
+    meta.setUrl("/");
+    meta.getBodySize().setFixed(6);
+    meta.setInlineBody(delivered);
+    req.setContext(kj::heap<NoopClientCtx>());
+    auto result = req.send().wait(ws);
+    KJ_EXPECT(!result.hasRequestBody());
+    KJ_EXPECT(received.asPtr() == delivered);
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 returns an inline POST body without a callback") {
+  class EchoService final: public kj::HttpService {
+  public:
+    // Echo the request so the result verifies both directions of the transfer.
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
+        const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response) override {
+      KJ_EXPECT(method == kj::HttpMethod::POST);
+      auto out = response.send(200, "OK", headers, body.tryGetLength());
+      co_await body.pumpTo(*out);
+    }
+  };
+
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  ByteStreamFactory streams;
+  kj::HttpHeaderTable::Builder builder;
+  HttpOverCapnpFactory factory(streams, builder, HttpOverCapnpFactory::LEVEL_3);
+  auto table = builder.build();
+  auto server = factory.kjToCapnp(kj::heap<EchoService>());
+  auto recorder = kj::heap<RecordingClientRequestContext>(streams);
+  auto& recorded = *recorder;
+  capnp::HttpService::ClientRequestContext::Client context = kj::mv(recorder);
+
+  auto req = server.requestRequest();
+  auto meta = req.initRequest();
+  meta.setMethod(capnp::HttpMethod::POST);
+  meta.setUrl("/");
+  meta.getBodySize().setFixed(6);
+  meta.setInlineBody("abcdef"_kjb);
+  meta.setMaxResponseForm(capnp::HttpRequest::RESPONSE_FORM_RETURNED);
+  req.setContext(context);
+  auto result = req.send().wait(ws);
+  ws.poll();  // Deliver any queued startResponse() before checking the recorder.
+  KJ_EXPECT(!recorded.started);
+  KJ_EXPECT(!result.hasRequestBody());
+  KJ_ASSERT(result.hasResponse());
+  KJ_EXPECT(result.getResponse().getStatusCode() == 200);
+  KJ_EXPECT(result.getResponse().getInlineBody() == "abcdef"_kjb);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto InlineRequestBodyStream semantics and edge cases") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory serverStreams;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory::HeaderIdBundle headerIds(tableBuilder);
+  HttpOverCapnpFactory l2ServerFactory(
+      serverStreams, headerIds.clone(), HttpOverCapnpFactory::LEVEL_2);
+  auto table = tableBuilder.build();
+
+
+  auto runCustom = [&](kj::Function<void(capnp::HttpRequest::Builder)> fillRequest,
+                       CustomBodyHandlerService::Fn handler) {
+    auto server = l2ServerFactory.kjToCapnp(
+        kj::heap<CustomBodyHandlerService>(*table, kj::mv(handler)));
+    auto req = server.requestRequest();
+    auto meta = req.initRequest();
+    meta.setMethod(capnp::HttpMethod::POST);
+    meta.setUrl("/test");
+    fillRequest(meta);
+    req.setContext(kj::heap<NoopClientCtx>());
+    return req.send();
+  };
+
+  // 1. Truncated fixed-length inlineBody (partial and empty) throws DISCONNECTED on readAllText(),
+  //    asynchronous reads past the prefix, and pumpTo() (sync and async sinks).
+  for (kj::StringPtr delivered: { "abc"_kj, ""_kj }) {
+    KJ_CONTEXT(delivered);
+
+    // readAllText() rejects with premature EOF.
+    {
+      auto promise = runCustom(
+          [delivered](capnp::HttpRequest::Builder meta) {
+            meta.getBodySize().setFixed(10);
+            meta.setInlineBody(delivered.asBytes());
+          },
+          [](kj::AsyncInputStream& body) -> kj::Promise<void> {
+            KJ_EXPECT(body.tryGetLength() == uint64_t(10));
+            return body.readAllText().ignoreResult();
+          });
+      KJ_EXPECT_THROW_MESSAGE("ended prematurely", promise.wait(waitScope));
+    }
+
+    // A failed synchronous probe must leave the prefix available for smaller reads.
+    {
+      auto promise = runCustom(
+          [delivered](capnp::HttpRequest::Builder meta) {
+            meta.getBodySize().setFixed(10);
+            meta.setInlineBody(delivered.asBytes());
+          },
+          [delivered](kj::AsyncInputStream& body) -> kj::Promise<void> {
+            byte buf[16]{};
+            KJ_EXPECT(body.tryReadSync(kj::arrayPtr(buf), 10) == kj::none);
+            KJ_EXPECT(body.tryGetLength() == uint64_t(10));
+            if (delivered.size() > 0) {
+              auto n = KJ_ASSERT_NONNULL(body.tryReadSync(kj::arrayPtr(buf), 1));
+              KJ_EXPECT(n == delivered.size());
+              KJ_EXPECT(kj::str(kj::arrayPtr(buf, n).asChars()) == delivered);
+              KJ_EXPECT(body.tryGetLength() == uint64_t(10 - delivered.size()));
+            }
+            KJ_EXPECT(body.tryReadSync(kj::arrayPtr(buf), 1) == kj::none);
+            return kj::READY_NOW;
+          });
+      auto res = promise.wait(waitScope);
+      KJ_EXPECT(!res.hasRequestBody());
+    }
+
+    // pumpTo() rejects with premature EOF on both sync-write and async-write sinks.
+    for (bool allowSyncWrite: { true, false }) {
+      KJ_CONTEXT(allowSyncWrite);
+      auto promise = runCustom(
+          [delivered](capnp::HttpRequest::Builder meta) {
+            meta.getBodySize().setFixed(10);
+            meta.setInlineBody(delivered.asBytes());
+          },
+          [allowSyncWrite, delivered](kj::AsyncInputStream& body) {
+            return expectTruncatedInlinePump(body, allowSyncWrite, delivered);
+          });
+      promise.wait(waitScope);
+    }
+  }
+
+  // 2. Oversized inlineBody (> declared fixed size, including fixed == 0) is rejected.
+  for (uint64_t declared: { uint64_t(2), uint64_t(0) }) {
+    KJ_CONTEXT(declared);
+    auto promise = runCustom(
+        [declared](capnp::HttpRequest::Builder meta) {
+          meta.getBodySize().setFixed(declared);
+          meta.setInlineBody("abcd"_kjb);
+        },
+        [](kj::AsyncInputStream&) -> kj::Promise<void> { return kj::READY_NOW; });
+    KJ_EXPECT_THROW_MESSAGE("inline request body exceeds declared fixed bodySize",
+        promise.wait(waitScope));
+  }
+
+  // 3. fixed == 0 with empty inlineBody succeeds cleanly.
+  {
+    auto promise = runCustom(
+        [](capnp::HttpRequest::Builder meta) {
+          meta.getBodySize().setFixed(0);
+          meta.setInlineBody(""_kjb);
+        },
+        [](kj::AsyncInputStream& body) {
+          KJ_EXPECT(body.tryGetLength() == uint64_t(0));
+          return body.readAllText().then([](kj::String text) { KJ_EXPECT(text == ""); });
+        });
+    auto res = promise.wait(waitScope);
+    KJ_EXPECT(!res.hasRequestBody());
+  }
+
+  // 4. unknown bodySize with inlineBody succeeds cleanly via readAllText() and pumpTo()
+  //    (sync and async sinks) with tryGetLength() == none.
+  {
+    auto promise = runCustom(
+        [](capnp::HttpRequest::Builder meta) {
+          meta.getBodySize().setUnknown();
+          meta.setInlineBody("chunked-inline"_kjb);
+        },
+        [](kj::AsyncInputStream& body) {
+          KJ_EXPECT(body.tryGetLength() == kj::none);
+          return body.readAllText().then([](kj::String text) { KJ_EXPECT(text == "chunked-inline"); });
+        });
+    auto res = promise.wait(waitScope);
+    KJ_EXPECT(!res.hasRequestBody());
+
+    for (bool allowSyncWrite: { true, false }) {
+      KJ_CONTEXT(allowSyncWrite);
+      auto pumpPromise = runCustom(
+          [](capnp::HttpRequest::Builder meta) {
+            meta.getBodySize().setUnknown();
+            meta.setInlineBody("chunked-inline"_kjb);
+          },
+          [allowSyncWrite](kj::AsyncInputStream& body) {
+            return expectUnknownLengthInlinePump(body, allowSyncWrite, "chunked-inline");
+          });
+      pumpPromise.wait(waitScope);
+    }
+  }
+
+  // 5. Partial multi-chunk tryRead() and bounded pumpTo() (sync and async sinks).
+  {
+    auto promise = runCustom(
+        [](capnp::HttpRequest::Builder meta) {
+          meta.getBodySize().setFixed(10);
+          meta.setInlineBody("0123456789"_kjb);
+        },
+        expectPartialInlineReadsAndPumps);
+    promise.wait(waitScope);
+  }
+
+  // 6. Bounded pumpTo() within the available prefix of a truncated fixed-length inlineBody
+  //    succeeds without throwing until a read/pump crosses the prefix.
+  for (bool allowSyncWrite: { true, false }) {
+    KJ_CONTEXT(allowSyncWrite);
+    auto promise = runCustom(
+        [](capnp::HttpRequest::Builder meta) {
+          meta.getBodySize().setFixed(10);
+          meta.setInlineBody("abc"_kjb);
+        },
+        [allowSyncWrite](kj::AsyncInputStream& body) {
+          return expectBoundedTruncatedInlinePump(body, allowSyncWrite);
+        });
+    promise.wait(waitScope);
   }
 }
 
