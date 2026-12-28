@@ -1341,6 +1341,83 @@ KJ_TEST("HTTP-over-Cap'n-Proto LEVEL_3 logs nothing if the write of buffered byt
   test.waitScope.poll();
 }
 
+KJ_TEST("HTTP and CONNECT contexts expose an adapter's extension only until revocation") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  ByteStreamFactory streamFactory;
+  kj::HttpHeaderTable::Builder builder;
+  HttpOverCapnpFactory factory(streamFactory, builder, HttpOverCapnpFactory::LEVEL_2);
+  auto table = builder.build();
+  kj::HttpHeaders headers(*table);
+
+  // Reuse an unrelated interface so the test needs no extra schema.
+  struct Extension final: public capnp::WebSocket::Server {
+    uint calls = 0;
+
+    kj::Promise<void> close(CloseContext context) override {
+      KJ_EXPECT(context.getParams().getCode() == 1000);
+      ++calls;
+      return kj::READY_NOW;
+    }
+  } extension;
+
+  struct Peer final: public capnp::HttpService::Server {
+    capnp::WebSocket::Client retained = nullptr;
+
+    // Keep a copy so the test can call it after the request ends.
+    kj::Promise<void> callExtension(Capability::Client callback) {
+      retained = callback.castAs<capnp::WebSocket>();
+      auto call = retained.closeRequest();
+      call.setCode(1000);
+      return call.send().ignoreResult();
+    }
+
+    kj::Promise<void> request(RequestContext context) override {
+      auto callback = context.getParams().getContext();
+      co_await callExtension(callback);
+      auto req = callback.startResponseRequest();
+      auto response = req.initResponse();
+      response.setStatusCode(204);
+      response.getBodySize().setFixed(0);
+      co_await req.send();
+    }
+
+    kj::Promise<void> connect(ConnectContext context) override {
+      auto callback = context.getParams().getContext();
+      co_await callExtension(callback);
+      auto req = callback.startConnectRequest();
+      req.initResponse().setStatusCode(200);
+      co_await req.send();
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
+  };
+
+  auto peer = kj::heap<Peer>();
+  auto& retained = peer->retained;
+  capnp::HttpService::Client rpc(kj::mv(peer));
+  auto service = factory.capnpToKj(rpc, {.contextExtension = extension});
+  auto client = kj::newHttpClient(*service);
+  {
+    auto response = client->request(kj::HttpMethod::GET, "/", headers).response.wait(waitScope);
+    KJ_EXPECT(response.statusCode == 204);
+    KJ_EXPECT(extension.calls == 1);
+  }
+  KJ_EXPECT_THROW(DISCONNECTED, retained.closeRequest().send().wait(waitScope));
+  {
+    auto tunnel = client->connect("example.org:443", headers, {});
+    KJ_EXPECT(tunnel.status.wait(waitScope).statusCode == 200);
+    KJ_EXPECT(extension.calls == 2);
+  }
+  KJ_EXPECT_THROW_MESSAGE("capability was revoked", retained.closeRequest().send().wait(waitScope));
+
+  // A second adapter for the same peer must not inherit the extension.
+  auto plain = factory.capnpToKj(rpc);
+  auto plainClient = kj::newHttpClient(*plain);
+  KJ_EXPECT_THROW(UNIMPLEMENTED,
+      plainClient->request(kj::HttpMethod::GET, "/", headers).response.wait(waitScope));
+  KJ_EXPECT(extension.calls == 2);
+}
+
 class AnnouncementRecordingServer final: public capnp::HttpService::Server {
   // Records the `maxResponseForm` of the request it gets, and answers 204.
 

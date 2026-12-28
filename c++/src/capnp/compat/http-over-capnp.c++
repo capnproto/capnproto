@@ -389,14 +389,35 @@ kj::Promise<void> writeInlineBody(
   return write.attach(kj::mv(bodyStream), kj::mv(body)).eagerlyEvaluate(nullptr);
 }
 
+// Keep extension calls on the same revocable capability as the standard callbacks.
+template <typename Context>
+class ExtensibleContext: public Context::Server {
+public:
+  explicit ExtensibleContext(kj::Maybe<Capability::Server&> extension): extension(extension) {}
+
+  // Return the original dispatch result, including streaming and cancellation flags.
+  Capability::Server::DispatchCallResult dispatchCall(uint64_t interfaceId, uint16_t methodId,
+      CallContext<AnyPointer, AnyPointer> context) override {
+    if (interfaceId != capnp::typeId<Context>()) {
+      KJ_IF_SOME(server, extension) {
+        return server.dispatchCall(interfaceId, methodId, context);
+      }
+    }
+    return Context::Server::dispatchCall(interfaceId, methodId, context);
+  }
+
+private:
+  kj::Maybe<Capability::Server&> extension;
+};
+
 }  // namespace
 
 class HttpOverCapnpFactory::ClientRequestContextImpl final
-    : public capnp::HttpService::ClientRequestContext::Server {
+    : public ExtensibleContext<capnp::HttpService::ClientRequestContext> {
 public:
   ClientRequestContextImpl(HttpOverCapnpFactory& factory,
-                           kj::HttpService::Response& kjResponse)
-      : factory(factory), kjResponse(kjResponse) {}
+      kj::HttpService::Response& kjResponse, CapnpToKjOptions options)
+      : ExtensibleContext(options.contextExtension), factory(factory), kjResponse(kjResponse) {}
 
   ~ClientRequestContextImpl() noexcept(false) {
     KJ_IF_SOME(ws, maybeWebSocket) {
@@ -579,11 +600,11 @@ private:
 };
 
 class HttpOverCapnpFactory::ConnectClientRequestContextImpl final
-    : public capnp::HttpService::ConnectClientRequestContext::Server {
+    : public ExtensibleContext<capnp::HttpService::ConnectClientRequestContext> {
 public:
   ConnectClientRequestContextImpl(HttpOverCapnpFactory& factory,
-      kj::HttpService::ConnectResponse& connResponse)
-      : factory(factory), connResponse(connResponse) {}
+      kj::HttpService::ConnectResponse& connResponse, CapnpToKjOptions options)
+      : ExtensibleContext(options.contextExtension), factory(factory), connResponse(connResponse) {}
 
   kj::Promise<void> startConnect(StartConnectContext context) override {
     KJ_REQUIRE(!sent, "already called startConnect() or startError()");
@@ -630,8 +651,9 @@ private:
 
 class HttpOverCapnpFactory::KjToCapnpHttpServiceAdapter final: public kj::HttpService {
 public:
-  KjToCapnpHttpServiceAdapter(HttpOverCapnpFactory& factory, capnp::HttpService::Client inner)
-      : factory(factory), inner(kj::mv(inner)) {}
+  KjToCapnpHttpServiceAdapter(HttpOverCapnpFactory& factory, capnp::HttpService::Client inner,
+      CapnpToKjOptions options)
+      : factory(factory), inner(kj::mv(inner)), options(options) {}
 
   kj::Promise<void> request(
       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -686,7 +708,7 @@ public:
       maybeRequestBody = requestBody;
     }
 
-    ClientRequestContextImpl context(factory, kjResponse);
+    ClientRequestContextImpl context(factory, kjResponse, options);
     RevocableServer<capnp::HttpService::ClientRequestContext> revocableContext(context);
     KJ_DEFER({
       if (!context.hasSentResponse()) {
@@ -821,7 +843,7 @@ public:
             ? ConnectSettings::StartTlsSupport::YES
             : ConnectSettings::StartTlsSupport::NO);
 
-    ConnectClientRequestContextImpl context(factory, tunnel);
+    ConnectClientRequestContextImpl context(factory, tunnel, options);
     RevocableServer<capnp::HttpService::ConnectClientRequestContext> revocableContext(context);
 
     auto builder = capnp::Request<
@@ -873,10 +895,12 @@ public:
 private:
   HttpOverCapnpFactory& factory;
   capnp::HttpService::Client inner;
+  CapnpToKjOptions options;
 };
 
-kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(capnp::HttpService::Client rpcService) {
-  return kj::heap<KjToCapnpHttpServiceAdapter>(*this, kj::mv(rpcService));
+kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(
+    capnp::HttpService::Client rpcService, CapnpToKjOptions options) {
+  return kj::heap<KjToCapnpHttpServiceAdapter>(*this, kj::mv(rpcService), options);
 }
 
 // =======================================================================================

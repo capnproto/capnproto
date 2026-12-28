@@ -111,7 +111,16 @@ public:
   // this option, you will need to roll back to an older version of Cap'n Proto for now, until you
   // can update all code in production to pass LEVEL_2 here.
 
-  kj::Own<kj::HttpService> capnpToKj(capnp::HttpService::Client rpcService);
+  struct CapnpToKjOptions {
+    kj::Maybe<Capability::Server&> contextExtension;
+    // Additional interfaces the peer may call on each HTTP and CONNECT request context.
+    // The standard context interface takes precedence. Calls are dispatched directly, not
+    // through a client for this server, and are revoked with the individual request context.
+    // The server is shared by all requests and must outlive the adapter and outstanding calls.
+  };
+
+  kj::Own<kj::HttpService> capnpToKj(
+      capnp::HttpService::Client rpcService, CapnpToKjOptions options = {});
   capnp::HttpService::Client kjToCapnp(kj::Own<kj::HttpService> service);
 
   kj::HttpHeaders capnpToKj(capnp::List<capnp::HttpHeader>::Reader capnpHeaders) const;
