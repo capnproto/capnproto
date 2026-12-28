@@ -91,6 +91,25 @@ interface HttpService {
     #
     # Client -> Server WebSocket frames will be sent via method calls on `upSocket`, while
     # Server -> Client will be sent as calls to `downSocket`.
+
+    startRawWebSocket @2 (headers :List(HttpHeader), up :ByteStream,
+                          compression :WebSocketCompressionParameters)
+                      -> (down :ByteStream);
+    # Like `startWebSocket`, but carries raw RFC 6455 WebSocket bytes over a pair of `ByteStream`s
+    # instead of per-message RPCs. This lets pass-through proxies pump raw bytes without parsing
+    # frames, buffering whole messages, imposing a message-size cap, or decompressing/recompressing
+    # `permessage-deflate` frames.
+    #
+    # `up` (required, non-null) carries masked client -> server frames; `down` (returned non-null)
+    # carries unmasked server -> client frames.
+    #
+    # `compression` explicitly specifies the negotiated RFC 7692 `permessage-deflate` parameters
+    # for the tunnel (or null if uncompressed). Sending the agreed parameters explicitly ensures
+    # both peers use the same tunnel configuration regardless of build flags or parser versions.
+    #
+    # Explicit `ByteStream.end()` on `down` signals a server write half-close (preserving the
+    # reverse `up` direction), whereas dropping `down` without `end()` (and without a complete
+    # Close frame) signals an abnormal abort.
   }
 
   interface ConnectClientRequestContext {
@@ -150,6 +169,34 @@ interface WebSocket {
   # Send a close frame.
 }
 
+struct WebSocketCompressionParameters {
+  # RFC 7692 `permessage-deflate` parameters for a raw WebSocket `ByteStream` tunnel, expressed
+  # from the server's perspective (matching `kj::CompressionParameters` on the server side; the
+  # client side swaps inbound and outbound directions).
+
+  serverNoContextTakeover @0 :Bool;
+  clientNoContextTakeover @1 :Bool;
+  serverMaxWindowBits @2 :UInt8 = 0;  # 0 means unspecified (default 15); otherwise 8..15.
+  clientMaxWindowBits @3 :UInt8 = 0;  # 0 means unspecified (default 15); otherwise 8..15.
+}
+
+enum RawWebSocketSupport {
+  # Level of raw ByteStream WebSocket support advertised by a client in `HttpRequest`.
+
+  none @0;
+  # Client does not support `ClientRequestContext.startRawWebSocket()` (or has no
+  # `kj::EntropySource` configured for masking fallback frames). Server must use
+  # `startWebSocket()`.
+
+  uncompressed @1;
+  # Client supports `startRawWebSocket()` without compression (for example, built without zlib).
+  # Server may use `startRawWebSocket()` only with a null `compression` parameter, and must fall
+  # back to `startWebSocket()` if `permessage-deflate` was negotiated.
+
+  permessageDeflate @2;
+  # Client supports `startRawWebSocket()` both uncompressed and with `permessage-deflate`.
+}
+
 struct HttpRequest {
   # Standard HTTP request metadata.
 
@@ -183,6 +230,14 @@ struct HttpRequest {
   const responseFormReturned :UInt8 = 2;
   # The results of `request()` may also carry the whole response, in which case the server makes
   # no call to `context`.
+
+  rawWebSocketSupport @7 :RawWebSocketSupport;
+  # Level of `ClientRequestContext.startRawWebSocket()` support offered by the client. A client
+  # that does not set this field gets `none`, so servers fall back to `startWebSocket()`.
+  #
+  # An intermediary that copies `HttpRequest` into a request of its own while implementing
+  # `ClientRequestContext` itself must implement `startRawWebSocket()` at the advertised level, or
+  # lower this field.
 }
 
 struct HttpResponse {
