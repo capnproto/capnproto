@@ -73,7 +73,7 @@ private:
 #define KJ_TEST(description) \
   /* Make sure the linker fails if tests are not in anonymous namespaces. */ \
   extern int KJ_CONCAT(YouMustWrapTestsInAnonymousNamespace, __COUNTER__) KJ_UNUSED; \
-  class KJ_UNIQUE_NAME(TestCase): public ::kj::TestCase { \
+  class KJ_UNIQUE_NAME(TestCase) final: public ::kj::TestCase { \
   public: \
     KJ_UNIQUE_NAME(TestCase)(): ::kj::TestCase(__FILE__, __LINE__, description) {} \
     void run() override; \
