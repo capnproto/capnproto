@@ -584,6 +584,21 @@ TEST(Packed, RoundTripHugeStringEvenSegmentCountLazy) {
   EXPECT_TRUE(reader.getRoot<TestAllTypes>().getTextField() == huge);
 }
 
+TEST(Packed, ComputeUnpackedSizeRejectsTruncated) {
+  // A tag byte is followed by one data byte per set bit. A final tag
+  // missing exactly one data byte is invalid packed data.
+  byte truncated1[] = {0x01};
+  KJ_EXPECT_THROW_MESSAGE("invalid packed data",
+                          computeUnpackedSizeInWords(kj::arrayPtr(truncated1)));
+
+  byte truncated2[] = {0x03, 0x42};
+  KJ_EXPECT_THROW_MESSAGE("invalid packed data",
+                          computeUnpackedSizeInWords(kj::arrayPtr(truncated2)));
+
+  byte valid[] = {0x01, 0x42};
+  EXPECT_EQ(1u, computeUnpackedSizeInWords(kj::arrayPtr(valid)));
+}
+
 // TODO(test):  Test error cases.
 
 }  // namespace
