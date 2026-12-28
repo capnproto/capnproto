@@ -1042,7 +1042,9 @@ public:
                      uint64_t expectedSize, kj::Maybe<kj::Own<ReturnedResponse>> returned)
       : factory(factory), returned(kj::mv(returned)),
         state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none }),
-        idleTask(kj::evalLast([this]() { startStreaming(); }).eagerlyEvaluate(nullptr)) {}
+        idleTask(nullptr) {
+    idleTask = kj::evalLast([this]() { startStreaming(); }).eagerlyEvaluate(nullptr);
+  }
 
   ~InlineResponseBody() noexcept(false) {
     KJ_SWITCH_ONEOF(state) {
@@ -1163,7 +1165,7 @@ private:
       KJ_CASE_ONEOF(pending, Pending) {
         // Compare each piece with what is left of the allowance: a sum of the sizes could wrap.
         uint64_t allowance = pending.expectedSize - pending.buffered.size();
-        for (auto piece: pieces) {
+        for (const auto& piece: pieces) {
           KJ_REQUIRE(piece.size() <= allowance,
               "response body is longer than the size passed to send()");
           allowance -= piece.size();
@@ -1175,7 +1177,7 @@ private:
         KJ_UNREACHABLE;
       }
       KJ_CASE_ONEOF(done, Done) {
-        for (auto piece: pieces) {
+        for (const auto& piece: pieces) {
           KJ_REQUIRE(piece.size() == 0,
               "response body is longer than the size passed to send()");
         }
