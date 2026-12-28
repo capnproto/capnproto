@@ -10,6 +10,12 @@
 #  If you are not using the RPC features you can use 'CapnProto::capnp' in the
 #  target_link_libraries call
 #
+# Alternatively, compile the .capnp sources of a target and expose the generated
+# headers to its build-tree consumers:
+#   add_library(foo STATIC schema.capnp)
+#   capnp_generate_cpp(TARGET foo)
+#   target_link_libraries(foo PUBLIC CapnProto::capnp)
+#
 # Configuration variables (optional):
 #   CAPNPC_OUTPUT_DIR
 #       Directory to place compiled schema sources (default: CMAKE_CURRENT_BINARY_DIR).
@@ -24,6 +30,26 @@
 # TODO: convert to cmake_parse_arguments
 
 function(CAPNP_GENERATE_CPP SOURCES HEADERS)
+  if(ARGC EQUAL 2 AND SOURCES STREQUAL "TARGET")
+    set(target "${HEADERS}")
+    get_target_property(schemas "${target}" SOURCES)
+    list(FILTER schemas INCLUDE REGEX "[.]capnp$")
+    if(NOT schemas)
+      message(FATAL_ERROR "Target '${target}' has no .capnp sources.")
+    endif()
+
+    capnp_generate_cpp(generated_sources generated_headers ${schemas})
+    target_sources("${target}" PRIVATE ${generated_sources} ${generated_headers})
+    if(DEFINED CAPNPC_OUTPUT_DIR)
+      get_filename_component(include_dir "${CAPNPC_OUTPUT_DIR}" ABSOLUTE
+                             BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+    else()
+      set(include_dir "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+    target_include_directories("${target}" PUBLIC "$<BUILD_INTERFACE:${include_dir}>")
+    return()
+  endif()
+
   if(NOT ARGN)
     message(SEND_ERROR "CAPNP_GENERATE_CPP() called without any source files.")
   endif()
