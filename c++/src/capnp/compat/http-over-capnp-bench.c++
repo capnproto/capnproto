@@ -441,4 +441,121 @@ static void bm_Http_OverCapnpFullRPC(benchmark::State &state) {
 
 BENCHMARK(bm_Http_OverCapnpFullRPC);
 
+namespace {
+
+// Both cases have the same fixed length and backing storage. Only the synchronous probe differs,
+// so the streaming control needs neither a producer task nor a pipe on the sender side.
+class PostBody final: public kj::AsyncInputStream {
+public:
+  PostBody(kj::ArrayPtr<const kj::byte> data, bool synchronous)
+      : remaining(data), synchronous(synchronous) {}
+
+  // Keep the length known even when the caller must use the asynchronous read API.
+  kj::Maybe<uint64_t> tryGetLength() override { return remaining.size(); }
+
+  // Decline the probe without consuming any of the streaming control's bytes.
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<kj::byte> buffer, size_t minBytes) override {
+    if (!synchronous) return kj::none;
+    return consume(buffer);
+  }
+
+  // Complete immediately to avoid injecting artificial I/O latency into the control.
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return consume(kj::arrayPtr(static_cast<kj::byte*>(buffer), maxBytes));
+  }
+
+private:
+  kj::ArrayPtr<const kj::byte> remaining;
+  bool synchronous;
+
+  // Both read APIs can fill the entire buffer unless they reach EOF.
+  size_t consume(kj::ArrayPtr<kj::byte> buffer) {
+    auto n = kj::min(buffer.size(), remaining.size());
+    buffer.write(remaining.first(n));
+    remaining = remaining.slice(n, remaining.size());
+    return n;
+  }
+};
+
+// Wait for the entire upload before replying, but keep response-body transport out of the timing.
+class PostService final: public kj::HttpService, public kj::HttpService::Response {
+public:
+  PostService(size_t size, const kj::HttpHeaderTable& table): size(size), responseHeaders(table) {}
+
+  // Drain to EOF so a streamed upload cannot appear faster by being canceled early.
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+                            kj::AsyncInputStream& body, kj::HttpService::Response& response) override {
+    kj::NullStream sink;
+    auto received = co_await body.pumpTo(sink);
+    KJ_ASSERT(received == size);
+    response.send(204, "No Content", responseHeaders, uint64_t(0));
+  }
+
+private:
+  size_t size;
+  kj::HttpHeaders responseHeaders;
+
+  // The response has no payload, so the sender needs no accumulation buffer.
+  kj::Own<kj::AsyncOutputStream> send(kj::uint statusCode, kj::StringPtr statusText,
+      const kj::HttpHeaders& headers, kj::Maybe<uint64_t> expectedBodySize) override {
+    KJ_ASSERT(statusCode == 204);
+    return kj::heap<kj::NullStream>();
+  }
+
+  // Upgrading instead of completing a POST would invalidate the measurement.
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+    KJ_UNREACHABLE;
+  }
+};
+
+// Reuse the connection and payload across iterations, as in the GET benchmarks above.
+void bm_Http_OverCapnpPost(benchmark::State& state, bool fullRpc, bool synchronous) {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  Metrics metrics;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory::HeaderIdBundle ids(builder);
+  auto table = builder.build();
+  kj::HttpHeaders headers(*table);
+  auto payload = kj::str(kj::repeat('x', size_t(state.range(0))));
+  PostService endpoint(payload.size(), *table);
+  capnp::ByteStreamFactory serverStreams, clientStreams;
+  using Factory = capnp::HttpOverCapnpFactory;
+  Factory serverFactory(serverStreams, ids.clone(), Factory::LEVEL_2);
+  Factory clientFactory(clientStreams, kj::mv(ids), Factory::LEVEL_2);
+  auto serverCap = serverFactory.kjToCapnp(kj::attachRef(endpoint));
+
+  auto run = [&](capnp::HttpService::Client cap) {
+    auto service = clientFactory.capnpToKj(kj::mv(cap));
+    for (auto _ : state) {
+      PostBody body(payload.asBytes(), synchronous);
+      service->request(kj::HttpMethod::POST, "http://foo", headers, body, endpoint).wait(waitScope);
+    }
+    state.SetBytesProcessed(state.iterations() * state.range(0));
+  };
+
+  if (fullRpc) {
+    Metrics::StreamPair pair(metrics);
+    capnp::TwoPartyServer server(kj::mv(serverCap));
+    auto listenLoop = server.accept(pair.server);
+    capnp::TwoPartyClient client(pair.client);
+    run(client.bootstrap().castAs<capnp::HttpService>());
+  } else {
+    run(kj::mv(serverCap));
+  }
+}
+
+// Keep the 1 KiB boundary cases for comparison with the previous temporary-buffer implementation.
+void postSizes(benchmark::Benchmark* bench) {
+  constexpr auto limit = capnp::HttpOverCapnpFactory::MAX_INLINE_BODY_SIZE;
+  bench->Arg(128)->Arg(1024)->Arg(1025)->Arg(limit)->Arg(limit + 1);
+}
+
+BENCHMARK_CAPTURE(bm_Http_OverCapnpPost, LocalSync, false, true)->Apply(postSizes);
+BENCHMARK_CAPTURE(bm_Http_OverCapnpPost, LocalStreaming, false, false)->Apply(postSizes);
+BENCHMARK_CAPTURE(bm_Http_OverCapnpPost, FullRpcSync, true, true)->Apply(postSizes);
+BENCHMARK_CAPTURE(bm_Http_OverCapnpPost, FullRpcStreaming, true, false)->Apply(postSizes);
+
+}  // namespace
+
 BENCHMARK_MAIN();

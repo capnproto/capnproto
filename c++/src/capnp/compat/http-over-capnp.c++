@@ -654,6 +654,9 @@ public:
       metadata.getBodySize().setFixed(s);
       if (s == 0) {
         maybeRequestBody = kj::none;
+      } else if (s <= MAX_INLINE_BODY_SIZE &&
+                 tryInlineRequestBody(requestBody, s, metadata)) {
+        maybeRequestBody = kj::none;
       } else {
         maybeRequestBody = requestBody;
       }
@@ -851,6 +854,27 @@ public:
 
 
 private:
+  // Read directly into the outgoing message. The full read needs no temporary buffer or copy.
+  // Keep the body last in its segment so truncate() can reclaim unused space on a short or
+  // blocked read. Clearing the field alone would still send the discarded bytes as padding.
+  static bool tryInlineRequestBody(kj::AsyncInputStream& requestBody, size_t size,
+                                   capnp::HttpRequest::Builder metadata) {
+    auto body = metadata.initInlineBody(size);
+    // Only kj::none guarantees that no bytes were consumed. Propagate exceptions (including
+    // DISCONNECTED) before dispatch rather than retrying or guessing how many bytes were read.
+    KJ_IF_SOME(n, requestBody.tryReadSync(body, size)) {
+      if (n < size) {
+        auto prefix = metadata.disownInlineBody();
+        prefix.truncate(n);
+        metadata.adoptInlineBody(kj::mv(prefix));
+      }
+      return true;
+    } else {
+      metadata.disownInlineBody().truncate(0);
+      return false;
+    }
+  }
+
   HttpOverCapnpFactory& factory;
   capnp::HttpService::Client inner;
 };

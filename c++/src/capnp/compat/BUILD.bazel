@@ -169,6 +169,8 @@ cc_test(
     name = "http-over-capnp-bench",
     size = "large",
     srcs = ["http-over-capnp-bench.c++"],
+    # Smoke-test every case within the CI timeout; override for timing runs.
+    args = ["--benchmark_min_time=10x"],
     tags = ["google_benchmark"],
     deps = [
         ":http-over-capnp",

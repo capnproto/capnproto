@@ -57,6 +57,12 @@ public:
     // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
     // responses. A LEVEL_3 server may send an inline response or return one, if the request
     // advertises support for it.
+    //
+    // Clients at both levels send small, synchronously readable fixed-length request bodies in
+    // HttpRequest.inlineBody without negotiation. Upgrade all servers and forwarding intermediaries
+    // to support this field before deploying these clients, including any fallback destinations.
+    // If the synchronous read throws, the request fails before the RPC is sent, even if the
+    // server would have ignored the body.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -92,7 +98,7 @@ public:
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
-  // The largest response body that LEVEL_3 sends inline.
+  // The largest request body sent inline at either level, or response body at LEVEL_3.
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);
