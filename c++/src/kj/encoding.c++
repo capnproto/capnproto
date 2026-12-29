@@ -373,34 +373,43 @@ static Maybe<uint> tryFromOctDigit(char c) {
 
 }  // namespace
 
+static inline char toHexDigit(byte digit) {
+  // Computed, not looked up, so that loops which call it can be vectorized.
+  return digit + (digit < 10 ? '0' : 'a' - 10);
+}
+
 String encodeHex(ArrayPtr<const byte> input) {
   auto result = heapString(input.size() * 2);
-  for (auto i: kj::indices(input)) {
-    result[i*2] = HEX_DIGITS[input[i] / 16];
-    result[i*2+1] = HEX_DIGITS[input[i] % 16];
+  const byte* in = input.begin();
+  char* out = result.begin();
+  for (size_t i = 0, size = input.size(); i < size; i++) {
+    out[i*2] = toHexDigit(in[i] >> 4);
+    out[i*2+1] = toHexDigit(in[i] & 0xf);
   }
   return result;
 }
 
+static inline byte hexDigitValue(byte c) {
+  // Returns the value of a hex digit, or 0x80 for any other character. Unlike tryFromHexDigit()
+  // this has no branches once compiled, so that loops which call it can be vectorized.
+  byte digit = c - '0';
+  byte letter = (c | 0x20) - 'a';
+  return digit < 10 ? digit : letter < 6 ? letter + 10 : 0x80;
+}
+
 EncodingResult<Array<byte>> decodeHex(ArrayPtr<const char> text) {
   auto result = heapArray<byte>(text.size() / 2);
-  bool hadErrors = text.size() % 2;
-
-  for (auto i: kj::indices(result)) {
-    byte b = 0;
-    KJ_IF_SOME(d1, tryFromHexDigit(text[i*2])) {
-      b = d1 << 4;
-    } else {
-      hadErrors = true;
-    }
-    KJ_IF_SOME(d2, tryFromHexDigit(text[i*2+1])) {
-      b |= d2;
-    } else {
-      hadErrors = true;
-    }
-    result[i] = b;
+  const char* in = text.begin();
+  byte* out = result.begin();
+  byte seen = 0;  // all digits ORed together
+  for (size_t i = 0, size = result.size(); i < size; i++) {
+    byte high = hexDigitValue(in[i*2]);
+    byte low = hexDigitValue(in[i*2+1]);
+    seen |= high | low;
+    out[i] = (high << 4) | (low & 0xf);  // an invalid digit counts as zero
   }
 
+  bool hadErrors = (seen & 0x80) || text.size() % 2;
   return { kj::mv(result), hadErrors };
 }
 

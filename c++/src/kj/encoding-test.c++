@@ -298,6 +298,44 @@ KJ_TEST("hex encoding/decoding") {
   expectRes(decodeHex("1234xbf2"), bytes, true);
 }
 
+KJ_TEST("hex encoding/decoding of every byte, at every length up to 100") {
+  // Long enough to reach vectorized loops and what remains after them.
+  auto digitValue = [](byte c) -> int {
+    if ('0' <= c && c <= '9') return c - '0';
+    if ('a' <= c && c <= 'f') return c - 'a' + 10;
+    if ('A' <= c && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+
+  for (auto length: kj::zeroTo(100)) {
+    auto bytes = heapArray<byte>(length);
+    for (auto i: kj::indices(bytes)) bytes[i] = length * 7 + i * 37;
+    auto text = encodeHex(bytes);
+    KJ_ASSERT(text.size() == bytes.size() * 2);
+    for (auto i: kj::indices(bytes)) {
+      KJ_EXPECT(text[i * 2] == "0123456789abcdef"[bytes[i] >> 4]);
+      KJ_EXPECT(text[i * 2 + 1] == "0123456789abcdef"[bytes[i] & 0xf]);
+    }
+    auto decoded = decodeHex(text);
+    KJ_EXPECT(!decoded.hadErrors);
+    KJ_EXPECT(decoded.asPtr() == bytes.asPtr());
+  }
+
+  // Each character at each place: only hex digits are taken, any other counts as zero.
+  for (auto place: kj::zeroTo(70)) {
+    for (auto c: kj::zeroTo(256)) {
+      auto text = heapArray<char>(70);
+      text.asPtr().fill('7');
+      text[place] = c;
+      int value = digitValue(c);
+      auto result = decodeHex(text);
+      KJ_EXPECT(result.hadErrors == (value < 0));
+      byte digit = value < 0 ? 0 : value;
+      KJ_EXPECT(result[place / 2] == (place % 2 == 0 ? digit << 4 | 7 : 7 << 4 | digit));
+    }
+  }
+}
+
 constexpr char RFC2396_FRAGMENT_SET_DIFF[] = "#$&+,/:;=?@[\\]^{|}";
 // These are the characters reserved in RFC 2396, but not in the fragment percent encode set.
 
