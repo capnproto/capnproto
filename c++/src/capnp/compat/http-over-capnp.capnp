@@ -35,7 +35,7 @@ interface HttpService {
   #
   # The client sends the request method/url/headers. The server responds with a `ByteStream` where
   # the client can make calls to stream up the request body. `requestBody` will be null in the case
-  # that request.bodySize.fixed == 0.
+  # that `request.inlineBody` is non-null or `request.bodySize.fixed == 0`.
   #
   # The server will send a response by invoking a method on `context`.
   #
@@ -45,8 +45,8 @@ interface HttpService {
   # that does not look for a response in the results finishes the request without one.
   #
   # `request()` does not return until the server is completely done processing the request,
-  # including sending the response. The client therefore must use promise pipelining to send the
-  # request body. The client may request cancellation of the HTTP request by canceling the
+  # including sending the response. To stream a request body, the client must therefore use
+  # promise pipelining. The client may request cancellation of the HTTP request by canceling the
   # `request()` call itself.
 
   startRequest @0 (request :HttpRequest, context :ClientRequestContext)
@@ -183,6 +183,25 @@ struct HttpRequest {
   const responseFormReturned :UInt8 = 2;
   # The results of `request()` may also carry the whole response, in which case the server makes
   # no call to `context`.
+
+  inlineBody @7 :Data;
+  # If non-null, the request body. If `bodySize` is `fixed`, the server rejects requests whose
+  # `inlineBody` exceeds the declared size. If `inlineBody` is shorter, reading past its end fails
+  # with a premature EOF. If `bodySize` is `unknown`, `inlineBody` is the entire body.
+  #
+  # When `inlineBody` is non-null, the server reads the body from this field and returns a null
+  # `requestBody` stream, even if `inlineBody` is empty.
+  #
+  # The server retains the inline body in memory until `request()` completes, even after the
+  # handler reads it. The bytes count against any limit set by `RpcSystem::setFlowLimit()` for
+  # that entire time. Streamed bytes count only until the corresponding `write()` completes.
+  #
+  # Keep inline bodies small. Over the flow limit, the server stops reading all RPC messages,
+  # including returns it may need to finish writing the response. This can deadlock the call.
+  #
+  # Only send this to a server known to support it. An older server ignores it and gives the
+  # application a stream that nothing is written to. An application that reads the body then waits
+  # until the client cancels the request, and neither side reports an error.
 }
 
 struct HttpResponse {
