@@ -21,6 +21,7 @@
 
 #include "byte-stream.h"
 #include <kj/test.h>
+#include <capnp/membrane.h>
 #include <capnp/rpc-twoparty.h>
 #include <stdlib.h>
 
@@ -285,8 +286,7 @@ KJ_TEST("KJ -> ByteStream -> KJ pipe -> ByteStream -> KJ with shortening") {
 }
 
 KJ_TEST("KJ pipe -> ByteStream shortening to a broken ByteStream") {
-  // Sending getSubstream() to a broken capability drops the request synchronously, along with the
-  // SubstreamCallback that owns the PathProber. The PathProber must not touch itself afterwards.
+  // The pump must fail even though nothing is written.
   kj::EventLoop eventLoop;
   kj::WaitScope waitScope(eventLoop);
 
@@ -330,7 +330,7 @@ KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ with shortening
       rpc::twoparty::Side::SERVER);
 
   auto backWrapped = serverFactory.capnpToKj(server.bootstrap().castAs<ByteStream>());
-  auto midPumpPormise = middlePipe.in->pumpTo(*backWrapped, 3);
+  auto midPumpPormise = middlePipe.in->pumpTo(*backWrapped, 6);
 
   auto wrapped = clientFactory.capnpToKj(client.bootstrap().castAs<ByteStream>());
 
@@ -338,16 +338,26 @@ KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ with shortening
   auto disconnectPromise = wrapped->whenWriteDisconnected();
   KJ_EXPECT(!disconnectPromise.poll(waitScope));
 
-  auto buffer = "foobar"_kjb;
-  auto writePromise = wrapped->write(buffer);
+  // The first write goes over RPC. It shows the server side that the client side hosts the
+  // endpoint.
+  auto writePromise = wrapped->write("qux"_kjb);
+  KJ_EXPECT(exactPointerWriter.receivedBuffer == nullptr);
+  waitScope.poll();
+  KJ_EXPECT(exactPointerWriter.receivedBuffer == "qux"_kjb);
+  exactPointerWriter.fulfill();
+  writePromise.wait(waitScope);
+  waitScope.poll();
 
-  // The server side did a 3-byte pump. Path-shortening magic kicks in, and the first three bytes
+  auto buffer = "foobar"_kjb;
+  writePromise = wrapped->write(buffer);
+
+  // The server side did a 6-byte pump. Path-shortening magic kicks in, and the first three bytes
   // of the write on the client side go *directly* to the endpoint without a copy!
   KJ_EXPECT(exactPointerWriter.receivedBuffer.begin() == buffer.begin());
   KJ_EXPECT(exactPointerWriter.receivedBuffer.size() == 3);
   exactPointerWriter.fulfill();
 
-  KJ_EXPECT(midPumpPormise.wait(waitScope) == 3);
+  KJ_EXPECT(midPumpPormise.wait(waitScope) == 6);
 
   ExactPointerWriter exactPointerWriter2;
   midPumpPormise = middlePipe.in->pumpTo(exactPointerWriter2, 6);
@@ -515,6 +525,485 @@ KJ_TEST("KJ -> KJ pipe -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ with
   KJ_EXPECT(!writePromise3.poll(waitScope));
   exactPointerWriter.fulfill();
   writePromise3.wait(waitScope);
+}
+
+KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ ends without a reply") {
+  // sender -> relay -> destination, with a separate RPC connection for each hop. If the
+  // destination is far from the relay, every reply that the relay waits for delays the end of the
+  // stream by a round trip.
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory senderFactory;
+  ByteStreamFactory relayFactory;
+  ByteStreamFactory destinationFactory;
+
+  auto sinkPipe = kj::newOneWayPipe();
+  auto received = sinkPipe.in->readAllText().eagerlyEvaluate(nullptr);
+
+  // The relay and the destination each have their own pipe, so that the test can stop forwarding
+  // what the destination sends.
+  auto relayPipe = kj::newTwoWayPipe();
+  auto destinationPipe = kj::newTwoWayPipe();
+  auto toDestination = relayPipe.ends[1]->pumpTo(*destinationPipe.ends[1])
+      .eagerlyEvaluate(nullptr);
+  auto toRelay = destinationPipe.ends[1]->pumpTo(*relayPipe.ends[1]).eagerlyEvaluate(nullptr);
+  capnp::TwoPartyClient destination(*destinationPipe.ends[0],
+      destinationFactory.kjToCapnp(kj::mv(sinkPipe.out)),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient relayToDestination(*relayPipe.ends[0]);
+
+  auto middlePipe = kj::newOneWayPipe();
+  auto toSink = relayFactory.capnpToKj(relayToDestination.bootstrap().castAs<ByteStream>());
+  auto pump = middlePipe.in->pumpTo(*toSink)
+      .then([&](uint64_t amount) {
+    toSink = nullptr;
+    return amount;
+  }).eagerlyEvaluate(nullptr);
+
+  auto senderPipe = kj::newTwoWayPipe();
+  capnp::TwoPartyClient relay(*senderPipe.ends[1],
+      relayFactory.kjToCapnp(kj::mv(middlePipe.out)),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient sender(*senderPipe.ends[0]);
+  auto stream = senderFactory.capnpToKj(sender.bootstrap().castAs<ByteStream>());
+
+  stream->write("foo"_kjb).wait(waitScope);
+  KJ_ASSERT(!received.poll(waitScope));
+
+  // From here on, nothing the destination sends reaches the relay.
+  toRelay = nullptr;
+  stream->write("bar"_kjb).wait(waitScope);
+  stream = nullptr;
+  KJ_ASSERT(pump.poll(waitScope));
+  KJ_EXPECT(pump.wait(waitScope) == 6);
+  KJ_ASSERT(received.poll(waitScope));
+  KJ_EXPECT(received.wait(waitScope) == "foobar");
+}
+
+KJ_TEST("KJ -> ByteStream RPC -> KJ pipe -> ByteStream RPC -> KJ reports a lost destination") {
+  // If the destination goes away while nothing is being written, the relay's pump ends and the
+  // sender finds out.
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory senderFactory;
+  ByteStreamFactory relayFactory;
+  ByteStreamFactory destinationFactory;
+
+  auto sinkPipe = kj::newOneWayPipe();
+  auto destinationPipe = kj::newTwoWayPipe();
+  auto destination = kj::heap<capnp::TwoPartyClient>(*destinationPipe.ends[0],
+      destinationFactory.kjToCapnp(kj::mv(sinkPipe.out)),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient relayToDestination(*destinationPipe.ends[1]);
+
+  auto middlePipe = kj::newOneWayPipe();
+  auto toSink = relayFactory.capnpToKj(relayToDestination.bootstrap().castAs<ByteStream>());
+  auto pump = middlePipe.in->pumpTo(*toSink);
+
+  auto senderPipe = kj::newTwoWayPipe();
+  capnp::TwoPartyClient relay(*senderPipe.ends[1],
+      relayFactory.kjToCapnp(kj::mv(middlePipe.out)),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient sender(*senderPipe.ends[0]);
+  auto stream = senderFactory.capnpToKj(sender.bootstrap().castAs<ByteStream>());
+  auto disconnected = stream->whenWriteDisconnected();
+
+  auto write = stream->write("foo"_kjb);
+  expectRead(*sinkPipe.in, "foo").wait(waitScope);
+  write.wait(waitScope);
+  KJ_EXPECT(!disconnected.poll(waitScope));
+  KJ_EXPECT(!pump.poll(waitScope));
+
+  destination = nullptr;
+  destinationPipe.ends[0] = nullptr;
+
+  KJ_ASSERT(disconnected.poll(waitScope));
+  disconnected.wait(waitScope);
+  KJ_EXPECT(pump.poll(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, stream->write("bar"_kjb).wait(waitScope));
+}
+
+class PassThroughMembranePolicy final: public MembranePolicy {
+public:
+  kj::Maybe<Capability::Client> inboundCall(uint64_t interfaceId, uint16_t methodId,
+                                            Capability::Client target) override {
+    return kj::none;
+  }
+  kj::Maybe<Capability::Client> outboundCall(uint64_t interfaceId, uint16_t methodId,
+                                             Capability::Client target) override {
+    return kj::none;
+  }
+};
+
+KJ_TEST("KJ -> ByteStream RPC -> membrane -> KJ pipe -> ByteStream RPC -> KJ with shortening") {
+  // The relay is inside a membrane, and pumps a stream that came from the sender's vat back to
+  // that vat. Writes after the first one go directly to the endpoint.
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory clientFactory;
+  ByteStreamFactory serverFactory;
+  auto policy = kj::rc<PassThroughMembranePolicy>();
+
+  auto backPipe = kj::newOneWayPipe();
+  auto middlePipe = kj::newOneWayPipe();
+
+  ExactPointerWriter exactPointerWriter;
+  auto backPumpPromise = backPipe.in->pumpTo(exactPointerWriter);
+
+  auto rpcConnection = kj::newTwoWayPipe();
+  capnp::TwoPartyClient client(*rpcConnection.ends[0],
+      clientFactory.kjToCapnp(kj::mv(backPipe.out)),
+      rpc::twoparty::Side::CLIENT);
+  capnp::TwoPartyClient server(*rpcConnection.ends[1],
+      membrane(serverFactory.kjToCapnp(kj::mv(middlePipe.out)), policy.addRef()),
+      rpc::twoparty::Side::SERVER);
+
+  auto backWrapped = serverFactory.capnpToKj(
+      reverseMembrane(server.bootstrap().castAs<ByteStream>(), policy.addRef()));
+  auto midPumpPromise = middlePipe.in->pumpTo(*backWrapped);
+
+  auto wrapped = clientFactory.capnpToKj(client.bootstrap().castAs<ByteStream>());
+
+  auto writePromise = wrapped->write("foo"_kjb);
+  waitScope.poll();
+  KJ_EXPECT(exactPointerWriter.receivedBuffer == "foo"_kjb);
+  exactPointerWriter.fulfill();
+  writePromise.wait(waitScope);
+  waitScope.poll();
+
+  auto buffer = "bar"_kjb;
+  writePromise = wrapped->write(buffer);
+  KJ_EXPECT(exactPointerWriter.receivedBuffer.begin() == buffer.begin());
+  KJ_EXPECT(exactPointerWriter.receivedBuffer.size() == 3);
+  exactPointerWriter.fulfill();
+  writePromise.wait(waitScope);
+}
+
+class RecordingByteStream final: public capnp::ByteStream::Server {
+  // A ByteStream that is not implemented by ByteStreamFactory, and so never looks like a promise.
+  // Records what happens to it.
+public:
+  struct Record {
+    kj::Vector<char> bytes;
+    bool ended = false;
+    bool dropped = false;
+  };
+
+  explicit RecordingByteStream(Record& record): record(record) {}
+  ~RecordingByteStream() noexcept(false) { record.dropped = true; }
+
+protected:
+  kj::Promise<void> write(WriteContext context) override {
+    record.bytes.addAll(context.getParams().getBytes().asChars());
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> end(EndContext context) override {
+    record.ended = true;
+    return kj::READY_NOW;
+  }
+  // Doesn't implement getSubstream(), like many implementations outside of this library.
+
+private:
+  Record& record;
+};
+
+struct RelayFixture {
+  // sender -> relay -> destination, with a separate RPC connection for each hop. The relay pumps
+  // `middlePipe.in` into `toDestination`.
+
+  explicit RelayFixture(capnp::ByteStream::Client destinationCap)
+      : destinationConnection(kj::newTwoWayPipe()),
+        destination(kj::heap<capnp::TwoPartyClient>(*destinationConnection.ends[0],
+            kj::mv(destinationCap), rpc::twoparty::Side::SERVER)),
+        relayToDestination(*destinationConnection.ends[1]),
+        middlePipe(kj::newOneWayPipe()),
+        senderConnection(kj::newTwoWayPipe()),
+        relay(kj::heap<capnp::TwoPartyClient>(*senderConnection.ends[1],
+            relayFactory.kjToCapnp(kj::mv(middlePipe.out)), rpc::twoparty::Side::SERVER)),
+        sender(kj::heap<capnp::TwoPartyClient>(*senderConnection.ends[0])) {}
+
+  kj::Own<kj::AsyncOutputStream> newSender() {
+    return senderFactory.capnpToKj(sender->bootstrap().castAs<ByteStream>());
+  }
+  capnp::ByteStream::Client getDestination() {
+    return relayToDestination.bootstrap().castAs<ByteStream>();
+  }
+
+  void disconnectDestination() {
+    destination = nullptr;
+    destinationConnection.ends[0] = nullptr;
+  }
+  void disconnectSender() {
+    // `relay` holds its bootstrap capability, so it has to go too for the relay to drop the stream.
+    sender = nullptr;
+    senderConnection.ends[0] = nullptr;
+    relay = nullptr;
+  }
+
+  ByteStreamFactory senderFactory;
+  ByteStreamFactory relayFactory;
+
+  kj::TwoWayPipe destinationConnection;
+  kj::Own<capnp::TwoPartyClient> destination;
+  capnp::TwoPartyClient relayToDestination;
+  kj::OneWayPipe middlePipe;
+  kj::TwoWayPipe senderConnection;
+  kj::Own<capnp::TwoPartyClient> relay;
+  kj::Own<capnp::TwoPartyClient> sender;
+};
+
+KJ_TEST("a relayed stream that fails midway does not end cleanly") {
+  // The relay drops its output when its pump fails. The destination must not take that for the end
+  // of the stream.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  RecordingByteStream::Record record;
+  RelayFixture fixture(kj::heap<RecordingByteStream>(record));
+  auto toDestination = fixture.relayFactory.capnpToKj(fixture.getDestination());
+  auto pump = fixture.middlePipe.in->pumpTo(*toDestination);
+
+  auto stream = fixture.newSender();
+  stream->write("foo"_kjb).wait(waitScope);
+  KJ_EXPECT(!pump.poll(waitScope));
+  KJ_EXPECT(kj::StringPtr("foo").asArray() == record.bytes);
+
+  // The sender goes away without ending its stream.
+  fixture.disconnectSender();
+  KJ_ASSERT(pump.poll(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, pump.wait(waitScope));
+  toDestination = nullptr;
+  waitScope.poll();
+  KJ_EXPECT(!record.ended);
+}
+
+KJ_TEST("dropping a relayed stream midway does not end it cleanly") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  RecordingByteStream::Record record;
+  RelayFixture fixture(kj::heap<RecordingByteStream>(record));
+  auto toDestination = fixture.relayFactory.capnpToKj(fixture.getDestination());
+  auto stream = fixture.newSender();
+  {
+    auto pump = fixture.middlePipe.in->pumpTo(*toDestination);
+    stream->write("foo"_kjb).wait(waitScope);
+    KJ_EXPECT(!pump.poll(waitScope));
+  }
+  toDestination = nullptr;
+  waitScope.poll();
+  KJ_EXPECT(!record.ended);
+}
+
+KJ_TEST("abortWrite() on a stream from capnpToKj() prevents a clean end") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  RecordingByteStream::Record record;
+  ByteStreamFactory factory;
+  auto stream = factory.capnpToKj(kj::heap<RecordingByteStream>(record));
+  stream->write("foo"_kjb).wait(waitScope);
+  stream->abortWrite(KJ_EXCEPTION(FAILED, "aborted for test"));
+  KJ_EXPECT_THROW_MESSAGE("aborted for test", stream->write("bar"_kjb).wait(waitScope));
+  stream = nullptr;
+  waitScope.poll();
+  KJ_EXPECT(!record.ended);
+  KJ_EXPECT(record.dropped);
+}
+
+KJ_TEST("canceling a relay's pump stops the sender") {
+  // Otherwise, the destination could get more data after the relay gave up on the stream.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  RecordingByteStream::Record record;
+  RelayFixture fixture(kj::heap<RecordingByteStream>(record));
+  auto toDestination = fixture.relayFactory.capnpToKj(fixture.getDestination());
+  auto stream = fixture.newSender();
+  {
+    auto pump = fixture.middlePipe.in->pumpTo(*toDestination);
+    stream->write("foo"_kjb).wait(waitScope);
+    KJ_EXPECT(!pump.poll(waitScope));
+  }
+  // RPC streaming reports the failure of a write on a later one.
+  auto senderWrite = stream->write("sender"_kjb);
+  waitScope.poll();
+  KJ_EXPECT_THROW(DISCONNECTED, senderWrite
+      .then([&]() { return stream->write("sender"_kjb); }).wait(waitScope));
+  KJ_EXPECT("foo"_kj.asArray() == record.bytes);
+}
+
+KJ_TEST("end() fails on a stream that a pump from a ByteStream did not complete into") {
+  // A pump out of a KJ pipe can take the loss of the sender for EOF, so that the relay goes on to
+  // end its output.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  RecordingByteStream::Record record;
+  RelayFixture fixture(kj::heap<RecordingByteStream>(record));
+  auto toDestination = fixture.relayFactory.capnpToKjExplicitEnd(fixture.getDestination());
+  auto stream = fixture.newSender();
+  {
+    auto pump = fixture.middlePipe.in->pumpTo(*toDestination);
+    stream->write("foo"_kjb).wait(waitScope);
+    KJ_EXPECT(!pump.poll(waitScope));
+  }
+  KJ_EXPECT_THROW(DISCONNECTED, toDestination->write("bar"_kjb).wait(waitScope));
+  KJ_EXPECT_THROW(DISCONNECTED, toDestination->end().wait(waitScope));
+  KJ_EXPECT("foo"_kj.asArray() == record.bytes);
+  KJ_EXPECT(!record.ended);
+}
+
+KJ_TEST("a stream is relayed in full to a destination that doesn't implement getSubstream()") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  RecordingByteStream::Record record;
+  RelayFixture fixture(kj::heap<RecordingByteStream>(record));
+  auto toDestination = fixture.relayFactory.capnpToKjExplicitEnd(fixture.getDestination());
+  auto pump = fixture.middlePipe.in->pumpTo(*toDestination).then([&](uint64_t actual) {
+    KJ_EXPECT(actual == 9);
+    return toDestination->end();
+  });
+
+  auto stream = fixture.newSender();
+  for (auto bytes: {"foo"_kjb, "bar"_kjb, "baz"_kjb}) {
+    stream->write(bytes).wait(waitScope);
+    KJ_EXPECT(!pump.poll(waitScope));
+  }
+  KJ_EXPECT("foobarbaz"_kj.asArray() == record.bytes);
+  KJ_EXPECT(!record.ended);
+  stream = nullptr;
+  KJ_ASSERT(pump.poll(waitScope));
+  pump.wait(waitScope);
+  KJ_EXPECT("foobarbaz"_kj.asArray() == record.bytes);
+  KJ_EXPECT(record.ended);
+}
+
+KJ_TEST("a loop is not shortened to a destination that may not implement getSubstream()") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory clientFactory;
+  ByteStreamFactory serverFactory;
+  RecordingByteStream::Record record;
+
+  // client -> pipe -> client
+  auto pipe = kj::newOneWayPipe();
+  auto rpcConnection = kj::newTwoWayPipe();
+  capnp::TwoPartyClient client(*rpcConnection.ends[0],
+      kj::heap<RecordingByteStream>(record),
+      rpc::twoparty::Side::CLIENT);
+  capnp::TwoPartyClient server(*rpcConnection.ends[1],
+      serverFactory.kjToCapnp(kj::mv(pipe.out)),
+      rpc::twoparty::Side::SERVER);
+  auto stream = clientFactory.capnpToKj(client.bootstrap().castAs<ByteStream>());
+  auto destination = server.bootstrap().castAs<ByteStream>();
+  destination.whenResolved().wait(waitScope);
+  auto back = serverFactory.capnpToKjExplicitEnd(destination);
+  auto pump = pipe.in->pumpTo(*back).then([&](uint64_t actual) {
+    KJ_EXPECT(actual == 6);
+    return back->end();
+  });
+
+  stream->write("foo"_kjb).wait(waitScope);
+  KJ_EXPECT(!pump.poll(waitScope));
+  stream->write("bar"_kjb).wait(waitScope);
+  stream = nullptr;
+  KJ_ASSERT(pump.poll(waitScope));
+  pump.wait(waitScope);
+  KJ_EXPECT("foobar"_kj.asArray() == record.bytes);
+  KJ_EXPECT(record.ended);
+}
+
+KJ_TEST("a loop through two pumps in the relay is shortened after the first write") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory clientFactory;
+  ByteStreamFactory serverFactory;
+
+  auto backPipe = kj::newOneWayPipe();
+  auto pipe1 = kj::newOneWayPipe();
+  auto pipe2 = kj::newOneWayPipe();
+
+  ExactPointerWriter exactPointerWriter;
+  auto backPump = backPipe.in->pumpTo(exactPointerWriter);
+
+  auto rpcConnection = kj::newTwoWayPipe();
+  capnp::TwoPartyClient client(*rpcConnection.ends[0],
+      clientFactory.kjToCapnp(kj::mv(backPipe.out)),
+      rpc::twoparty::Side::CLIENT);
+  capnp::TwoPartyClient server(*rpcConnection.ends[1],
+      serverFactory.kjToCapnp(kj::mv(pipe1.out)),
+      rpc::twoparty::Side::SERVER);
+
+  // client -> pipe1 -> ByteStream -> pipe2 -> client
+  auto between = serverFactory.capnpToKj(serverFactory.kjToCapnp(kj::mv(pipe2.out)));
+  auto back = serverFactory.capnpToKj(server.bootstrap().castAs<ByteStream>());
+  auto pump1 = pipe1.in->pumpTo(*between);
+  auto pump2 = pipe2.in->pumpTo(*back);
+
+  auto wrapped = clientFactory.capnpToKj(client.bootstrap().castAs<ByteStream>());
+  auto writePromise = wrapped->write("foo"_kjb);
+  waitScope.poll();
+  KJ_EXPECT(exactPointerWriter.receivedBuffer == "foo"_kjb);
+  exactPointerWriter.fulfill();
+  writePromise.wait(waitScope);
+  waitScope.poll();
+
+  auto buffer = "bar"_kjb;
+  writePromise = wrapped->write(buffer);
+  KJ_EXPECT(exactPointerWriter.receivedBuffer.begin() == buffer.begin());
+  KJ_EXPECT(exactPointerWriter.receivedBuffer.size() == 3);
+  exactPointerWriter.fulfill();
+  writePromise.wait(waitScope);
+
+  wrapped = nullptr;
+  KJ_ASSERT(pump1.poll(waitScope));
+  KJ_EXPECT(pump1.wait(waitScope) == 6);
+  between = nullptr;
+  KJ_ASSERT(pump2.poll(waitScope));
+  KJ_EXPECT(pump2.wait(waitScope) == 6);
+}
+
+KJ_TEST("ByteStreamFactory::SubstreamHost::DESTINATION shortens before the first write") {
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory clientFactory;
+  ByteStreamFactory serverFactory(ByteStreamFactory::SubstreamHost::DESTINATION);
+
+  auto backPipe = kj::newOneWayPipe();
+  auto middlePipe = kj::newOneWayPipe();
+  ExactPointerWriter exactPointerWriter;
+  auto backPump = backPipe.in->pumpTo(exactPointerWriter);
+
+  auto rpcConnection = kj::newTwoWayPipe();
+  capnp::TwoPartyClient client(*rpcConnection.ends[0],
+      clientFactory.kjToCapnp(kj::mv(backPipe.out)),
+      rpc::twoparty::Side::CLIENT);
+  capnp::TwoPartyClient server(*rpcConnection.ends[1],
+      serverFactory.kjToCapnp(kj::mv(middlePipe.out)),
+      rpc::twoparty::Side::SERVER);
+
+  auto back = serverFactory.capnpToKj(server.bootstrap().castAs<ByteStream>());
+  auto pump = middlePipe.in->pumpTo(*back);
+  auto wrapped = clientFactory.capnpToKj(client.bootstrap().castAs<ByteStream>());
+  auto disconnected = wrapped->whenWriteDisconnected();
+  KJ_EXPECT(!disconnected.poll(waitScope));
+
+  auto buffer = "foo"_kjb;
+  auto writePromise = wrapped->write(buffer);
+  KJ_EXPECT(exactPointerWriter.receivedBuffer.begin() == buffer.begin());
+  exactPointerWriter.fulfill();
+  writePromise.wait(waitScope);
 }
 
 KJ_TEST("Two Substreams on one destination") {

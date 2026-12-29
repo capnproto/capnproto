@@ -1009,6 +1009,62 @@ KJ_TEST("HTTP-over-Cap'n-Proto streaming fallback preserves the end reply") {
   }
 }
 
+#if !KJ_NO_RTTI
+KJ_TEST("HTTP-over-Cap'n-Proto relayed response completes without a reply from the client") {
+  // client <-> relay <-> origin, each pair connected by RPC. If the client is far from the relay,
+  // every reply that the relay waits for delays the end of the response by a round trip.
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+
+  ByteStreamFactory clientStreams;
+  ByteStreamFactory relayStreams;
+  ByteStreamFactory originStreams;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory clientFactory(clientStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_2);
+  HttpOverCapnpFactory relayFactory(relayStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_2);
+  HttpOverCapnpFactory originFactory(originStreams, tableBuilder, HttpOverCapnpFactory::LEVEL_2);
+  auto headerTable = tableBuilder.build();
+
+  auto resume = kj::newPromiseAndFulfiller<void>();
+  auto originPipe = kj::newTwoWayPipe();
+  capnp::TwoPartyClient origin(*originPipe.ends[1],
+      originFactory.kjToCapnp(kj::heap<TwoPartBodyService>(
+          *headerTable, 6, "foo", "bar", kj::mv(resume.promise))),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient relayToOrigin(*originPipe.ends[0]);
+
+  // The client and the relay each have their own pipe, so that the test can stop forwarding what
+  // the client sends.
+  auto relayPipe = kj::newTwoWayPipe();
+  auto clientPipe = kj::newTwoWayPipe();
+  auto toClient = relayPipe.ends[1]->pumpTo(*clientPipe.ends[1]).eagerlyEvaluate(nullptr);
+  auto toRelay = clientPipe.ends[1]->pumpTo(*relayPipe.ends[1]).eagerlyEvaluate(nullptr);
+  capnp::TwoPartyClient relay(*relayPipe.ends[0],
+      relayFactory.kjToCapnp(relayFactory.capnpToKj(
+          relayToOrigin.bootstrap().castAs<capnp::HttpService>())),
+      rpc::twoparty::Side::SERVER);
+  capnp::TwoPartyClient clientToRelay(*clientPipe.ends[0]);
+
+  auto service = clientFactory.capnpToKj(
+      clientToRelay.bootstrap().castAs<capnp::HttpService>());
+  auto client = kj::newHttpClient(*service);
+  auto request = client->request(
+      kj::HttpMethod::GET, "/", kj::HttpHeaders(*headerTable), uint64_t(0));
+  auto body = request.response.then([](kj::HttpClient::Response&& response) {
+    auto text = response.body->readAllText();
+    return text.attach(kj::mv(response.body));
+  }).eagerlyEvaluate(nullptr);
+  KJ_ASSERT(!body.poll(waitScope));
+
+  // From here on, nothing the client sends reaches the relay.
+  toRelay = nullptr;
+  resume.fulfiller->fulfill();
+  KJ_ASSERT(body.poll(waitScope));
+  KJ_EXPECT(body.wait(waitScope) == "foobar");
+}
+#endif
+
 KJ_TEST("HTTP-over-Cap'n-Proto explicit close sends a buffered inline response") {
   for (auto suffix: { "bar"_kj, ""_kj }) {
     auto expected = kj::str("foo", suffix);
