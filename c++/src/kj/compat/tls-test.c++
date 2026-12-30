@@ -29,7 +29,10 @@
 
 #include "http.h"
 
+#include <openssl/bio.h>
 #include <openssl/opensslv.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
 
 #include <stdlib.h>
 
@@ -916,6 +919,144 @@ KJ_TEST("TLS client certificate verification") {
     auto id = server.peerIdentity.downcast<TlsPeerIdentity>();
     KJ_EXPECT(!id->hasCertificate());
   }
+}
+
+class SessionCachingClient {
+  // A TLS client which, unlike `TlsContext`, can offer the session of an earlier connection.
+
+public:
+  SessionCachingClient(SSL_CTX* ctx, AsyncIoStream& stream, SSL_SESSION* session)
+      : stream(stream), ssl(SSL_new(ctx)),
+        incoming(BIO_new(BIO_s_mem())), outgoing(BIO_new(BIO_s_mem())) {
+    SSL_set_bio(ssl, incoming, outgoing);
+    if (session != nullptr) {
+      KJ_ASSERT(SSL_set_session(ssl, session));
+    }
+  }
+  ~SessionCachingClient() noexcept(false) {
+    // OpenSSL doesn't resume the session of a connection that was freed without a shutdown.
+    SSL_set_shutdown(ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+    SSL_free(ssl);
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(SessionCachingClient);
+
+  Promise<void> connect() {
+    return call([this]() { return SSL_connect(ssl); });
+  }
+
+  Promise<void> read(ArrayPtr<byte> buffer) {
+    // Also processes the session tickets that a TLS 1.3 server sends after the handshake.
+    return call([this, buffer]() mutable {
+      return SSL_read(ssl, buffer.begin(), buffer.size());
+    });
+  }
+
+  SSL_SESSION* getSession() { return SSL_get1_session(ssl); }
+
+private:
+  AsyncIoStream& stream;
+  SSL* ssl;
+  BIO* incoming;
+  BIO* outgoing;
+
+  Promise<void> call(Function<int()> func) {
+    byte buffer[4096]{};
+    for (;;) {
+      int result = func();
+      int error = SSL_get_error(ssl, result);
+
+      for (int n; (n = BIO_read(outgoing, buffer, sizeof(buffer))) > 0;) {
+        co_await stream.write(arrayPtr(buffer, n));
+      }
+
+      if (result > 0) co_return;
+      KJ_REQUIRE(error == SSL_ERROR_WANT_READ, "TLS error in client", error);
+
+      size_t n = co_await stream.tryRead(buffer, 1, sizeof(buffer));
+      KJ_REQUIRE(n > 0, "server disconnected");
+      KJ_ASSERT(BIO_write(incoming, buffer, n) == static_cast<int>(n));
+    }
+  }
+};
+
+void testReconnectWithSession(long clientOptions) {
+  // Connects twice to a server that verifies clients, offering the first connection's session to
+  // the server on the second connection.
+
+  SSL_CTX* ctx = SSL_CTX_new(SSLv23_method());
+  KJ_DEFER(SSL_CTX_free(ctx));
+  SSL_CTX_set_options(ctx, clientOptions);
+
+  {
+    BIO* bio = BIO_new_mem_buf(HOST_KEY2, -1);
+    KJ_DEFER(BIO_free(bio));
+    EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+    KJ_DEFER(EVP_PKEY_free(key));
+    KJ_ASSERT(SSL_CTX_use_PrivateKey(ctx, key));
+  }
+  for (const char* pem: {VALID_CERT2, INTERMEDIATE_CERT}) {
+    BIO* bio = BIO_new_mem_buf(pem, -1);
+    KJ_DEFER(BIO_free(bio));
+    X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+    if (pem == VALID_CERT2) {
+      KJ_ASSERT(SSL_CTX_use_certificate(ctx, cert));
+      X509_free(cert);
+    } else {
+      KJ_ASSERT(SSL_CTX_add_extra_chain_cert(ctx, cert));  // takes ownership
+    }
+  }
+
+  auto serverOptions = TlsTest::defaultServer();
+  TlsCertificate caCert(CA_CERT);
+  serverOptions.useSystemTrustStore = false;
+  serverOptions.trustedCertificates = kj::arrayPtr(caCert);
+  serverOptions.verifyClients = true;
+  TlsTest test(TlsTest::defaultClient(), kj::mv(serverOptions));
+
+  SSL_SESSION* session = nullptr;
+  KJ_DEFER(SSL_SESSION_free(session));
+
+  for (auto i KJ_UNUSED: kj::zeroTo(2)) {
+    ErrorNexus e;
+    auto pipe = test.io.provider->newTwoWayPipe();
+    SessionCachingClient client(ctx, *pipe.ends[0], session);
+
+    auto clientPromise = e.wrap(client.connect());
+    auto serverPromise = e.wrap(test.tlsServer.wrapServer(
+        kj::AuthenticatedStream { kj::mv(pipe.ends[1]), kj::UnknownPeerIdentity::newInstance() }));
+    clientPromise.wait(test.io.waitScope);
+    auto server = serverPromise.wait(test.io.waitScope);
+
+    auto id = server.peerIdentity.downcast<TlsPeerIdentity>();
+    KJ_ASSERT(id->hasCertificate());
+    KJ_EXPECT(id->getCommonName() == "example.net");
+
+    byte buffer[3]{};
+    auto readPromise = client.read(buffer);
+    server.stream->write("foo"_kjb).wait(test.io.waitScope);
+    readPromise.wait(test.io.waitScope);
+    KJ_EXPECT(kj::arrayPtr(buffer) == "foo"_kjb);
+    server.stream->shutdownWrite();
+
+    SSL_SESSION_free(session);
+    session = client.getSession();
+
+#ifndef OPENSSL_IS_BORINGSSL
+    // The server didn't give the client anything to resume.
+    uint idLength = 0;
+    SSL_SESSION_get_id(session, &idLength);
+    KJ_EXPECT(idLength == 0);
+#endif
+  }
+}
+
+KJ_TEST("TLS client certificate verification of a client that reconnects with its session") {
+  testReconnectWithSession(0);
+  testReconnectWithSession(SSL_OP_NO_TICKET);
+#ifdef SSL_OP_NO_TLSv1_3
+  testReconnectWithSession(SSL_OP_NO_TLSv1_3);
+  testReconnectWithSession(SSL_OP_NO_TLSv1_3 | SSL_OP_NO_TICKET);
+#endif
 }
 
 class MockConnectionReceiver final: public ConnectionReceiver {

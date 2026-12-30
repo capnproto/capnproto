@@ -812,6 +812,19 @@ TlsContext::TlsContext(Options options) {
 
   if (options.verifyClients) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+
+#ifndef OPENSSL_IS_BORINGSSL
+    // OpenSSL refuses to resume a session when verifying clients unless the application has set a
+    // session ID context, and fails the handshake of a client that tries. We don't set one, so
+    // don't give clients any session to resume.
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
+#ifdef SSL_OP_NO_TLSv1_3
+    if (!SSL_CTX_set_num_tickets(ctx, 0)) {
+      throwOpensslError();
+    }
+#endif
+#endif
   }
 
   // honor options.minVersion
