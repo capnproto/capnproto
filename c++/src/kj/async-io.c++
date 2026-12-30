@@ -3380,17 +3380,9 @@ private:
         waiter.fulfiller.reject(kj::mv(e));
         waiters.remove(waiter);
       }
-    }).then([this, index]() -> Promise<void> {
+    }).thenSelfCancelable([this, index]() -> Promise<void> {
       if (waiters.empty()) {
-        // Don't keep accepting if there's no one waiting.
-        // HACK: We can't cancel ourselves, so detach the task so we can null out the slot.
-        //   We know that the promise we're detaching here is exactly the promise that's currently
-        //   executing and has no further `.then()`s on it, so no further callbacks will run in
-        //   detached state... we're just using `detach()` as a tricky way to have the event loop
-        //   dispose of this promise later after we've returned.
-        // TODO(cleanup): This pattern has come up several times, we need a better way to handle
-        //   it.
-        KJ_ASSERT_NONNULL(acceptTasks[index]).detach([](auto&&) {});
+        // Stop accepting on this receiver until another waiter arrives.
         acceptTasks[index] = kj::none;
         return READY_NOW;
       } else {

@@ -692,21 +692,16 @@ public:
 
     friend class SubstreamCallbackImpl;
 
-    kj::Promise<void> probeForShorterPath() {
-      return kj::evalNow([&]() -> kj::Promise<uint64_t> {
-        return pumpTo(*inner, kj::maxValue);
-      }).then([this](uint64_t actual) {
+    kj::Promise<void> probeForShorterPath(kj::CoSelfCancelable = {}) {
+      KJ_TRY {
+        co_await pumpTo(*inner, kj::maxValue);
+
         KJ_IF_SOME(currentParent, parent) {
           KJ_IF_SOME(prober, currentParent.state.tryGet<kj::Own<PathProber>>()) {
-            // Either we didn't find any shorter path at all during probing and faked an EOF
-            // to get out of the probe (see comments in tryRead(), or we DID find a shorter path,
-            // completed a pumpTo() using a substream, and that substream redirected back to us,
-            // and THEN we couldn't find any further shorter paths for subsequent pumps.
-
-            // HACK: If we overwrite the Probing state now, we'll delete ourselves and delete
-            //   this task promise, which is an error... let the event loop do it later by
-            //   detaching.
-            task.attach(kj::mv(prober)).detach([](kj::Exception&&){});
+            // The probe reached EOF without finding another shorter path. Keep the prober
+            // alive until the parent is ready. Dropping it destroys `task`, which cancels this
+            // coroutine once it finishes.
+            auto ownProber = kj::mv(prober);
             parent = kj::none;
 
             // OK, now we can change the parent state and signal it to proceed.
@@ -714,10 +709,10 @@ public:
             readyFulfiller->fulfill();
           }
         }
-      }).eagerlyEvaluate([this](kj::Exception&& exception) mutable {
+      } KJ_CATCH(exception) {
         // Something threw, so propagate the exception to break the parent.
         readyFulfiller->reject(kj::mv(exception));
-      });
+      }
     }
   };
 

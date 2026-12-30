@@ -898,8 +898,8 @@ class HttpOverCapnpFactory::ReturnedResponse final: public kj::Refcounted {
 public:
   void holdOrSend(StartResponseRequest request) {
     if (state.is<Open>()) {
-      state = Held { kj::mv(request) };
-      idleTask = kj::evalLast([this]() { sendHeld(); }).eagerlyEvaluate(nullptr);
+      state = Held { kj::mv(request),
+          kj::yieldUntilQueueEmpty().thenSelfCancelable([this]() { sendHeld(); }) };
     } else {
       dontWaitForRpc(request.send());
     }
@@ -916,13 +916,11 @@ public:
           .setResponse(response);
     }
     state = Closed();
-    idleTask = nullptr;
   }
 
   void close() {
     // Sends a held response via startResponse(), if one is waiting, and closes this slot.
     sendHeld();
-    idleTask = nullptr;
   }
 
   static void holdOrSend(kj::Maybe<kj::Own<ReturnedResponse>>& returned,
@@ -944,14 +942,12 @@ private:
   struct Open {};
   struct Held {
     StartResponseRequest request;
+    kj::Promise<void> idleTask;
+    // Sends the response if the event loop goes idle before the handler finishes.
   };
   struct Closed {};
 
   kj::OneOf<Open, Held, Closed> state = Open();
-
-  kj::Promise<void> idleTask = nullptr;
-  // Sends a held response if the event loop goes idle while still Held. Not part of `Held`, so
-  // the callback can transition `state` to `Closed` without destroying itself.
 
   void sendHeld() {
     KJ_IF_SOME(held, state.tryGet<Held>()) {
@@ -997,8 +993,8 @@ public:
   InlineResponseBody(HttpOverCapnpFactory& factory, StartResponseRequest request,
                      uint64_t expectedSize, kj::Maybe<kj::Own<ReturnedResponse>> returned)
       : factory(factory), returned(kj::mv(returned)),
-        state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none }),
-        idleTask(kj::evalLast([this]() { startStreaming(); }).eagerlyEvaluate(nullptr)) {}
+        state(Pending { kj::mv(request), expectedSize, kj::Vector<byte>(), kj::none,
+            kj::yieldUntilQueueEmpty().thenSelfCancelable([this]() { startStreaming(); }) }) {}
 
   ~InlineResponseBody() noexcept(false) {
     KJ_SWITCH_ONEOF(state) {
@@ -1087,6 +1083,8 @@ private:
     uint64_t expectedSize;
     kj::Vector<byte> buffered;
     kj::Maybe<Disconnect> earlyDisconnect;  // set if whenWriteDisconnected() was called
+    kj::Promise<void> idleTask;
+    // Starts streaming if the event loop goes idle before the body is complete.
   };
 
   struct Streaming {
@@ -1107,10 +1105,6 @@ private:
   HttpOverCapnpFactory& factory;
   kj::Maybe<kj::Own<ReturnedResponse>> returned;  // set if the response may be returned
   kj::OneOf<Pending, Streaming, Done> state;
-
-  kj::Promise<void> idleTask;
-  // Starts streaming if the body is still pending when the event loop goes idle. Not part of
-  // `Pending`, so that the task can change the state without destroying itself.
 
   void bufferPieces(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) {
     // Handles a write made while nothing is being streamed. Throws, and keeps none of the
@@ -1146,7 +1140,6 @@ private:
     auto disconnect = kj::mv(pending.earlyDisconnect);
     // The request has its own copy of the body, so this also frees the buffer.
     state = Done();
-    idleTask = nullptr;
     KJ_IF_SOME(d, disconnect) {
       d.fulfiller->fulfill(kj::NEVER_DONE);
     }

@@ -739,14 +739,17 @@ private:
     kj::Maybe<kj::Rc<PipelineHook>> pipeline;
     // Send pipelined calls here.  Becomes null as soon as a `Finish` is received.
 
-    using Running = kj::Promise<void>;
+    using Running = kj::TaskSlot;
+    using OnlyPromisePipeline = kj::Promise<void>;
     struct Finished {};
     using Redirected = kj::Promise<kj::Rc<RpcResponse>>;
     using Provide = kj::Rc<ThirdPartyExchangeValue>;
 
-    kj::OneOf<Running, Finished, Redirected, Provide> task;
-    // While the RPC is running locally, `task` is a `Promise` representing the task to execute
-    // the RPC.
+    kj::OneOf<Running, OnlyPromisePipeline, Finished, Redirected, Provide> task;
+    // While the RPC is running locally, `task` is a `TaskSlot` holding the task that executes the
+    // RPC and sends its `Return`. That task may erase this answer table entry. For a call that
+    // wants only its promise pipeline, `task` is a plain promise which keeps the call context
+    // alive until `Finish`.
     //
     // When `Finish` is received (and results are not redirected), `task` becomes `Finished`, which
     // cancels it if it's still running.
@@ -3259,15 +3262,9 @@ private:
           returnMessage.setNoFinishNeeded(true);
 
           // Tell ourselves that a finish was already received, so that `cleanupAnswerTable()`
-          // removes the answer table entry.
+          // removes the answer table entry. The entry's `task` is what is calling `sendReturn()`,
+          // which is fine: a TaskSlot is empty by the time its task's callbacks run.
           receivedFinish = true;
-
-          // HACK: The answer table's `task` is the thing which is calling `sendReturn()`. We can't
-          //   cancel ourselves. However, we know calling `sendReturn()` is the last thing it does,
-          //   so we can safely detach() it.
-          auto& answer = KJ_ASSERT_NONNULL(connectionState->answers.find(answerId));
-          auto& selfPromise = KJ_ASSERT_NONNULL(answer.task.tryGet<Answer::Running>());
-          selfPromise.detach([](kj::Exception&&) {});
         }
 
         KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() {
@@ -3929,18 +3926,15 @@ private:
         //   refcount, but both will be destroyed at the same time anyway.
         RpcCallContext& contextRef = *context;
 
-        answer.task = promiseAndPipeline.promise.then(
-            [context = kj::mv(context)]() mutable {
+        answer.task.init<Answer::Running>().start(kj::mv(promiseAndPipeline.promise))
+            .then([context = kj::mv(context)]() mutable {
               context->sendReturn();
             }, [&contextRef](kj::Exception&& exception) {
               contextRef.sendErrorReturn(kj::mv(exception));
-            }).eagerlyEvaluate([&](kj::Exception&& exception) {
-              // Handle exceptions that occur in sendReturn()/sendErrorReturn().
-              // We add this as a task since we can't call taskFailed here.
-              // If we did, we'd destroy this promise as part of disconnecting
-              // while it's executing, which would abort the process.
-              // By adding the exception as a task we can defer tearing down the
-              // connection to another turn of the event loop.
+            }).catch_([this](kj::Exception&& exception) {
+              // Handle exceptions that occur in sendReturn()/sendErrorReturn(). Adding the
+              // exception as a task tears down the connection on a later turn of the event loop,
+              // once this callback is off the stack.
               tasks.add(kj::mv(exception));
             });
       }
@@ -4211,9 +4205,9 @@ private:
       // for any `Call` messages we've received to actually be delivered, so that they can opt out
       // of cancellation if desired.
       KJ_IF_SOME(task, promiseToRelease) {
-        KJ_IF_SOME(running, task.tryGet<Answer::Running>()) {
-          tasks.add(kj::evalLast([running = kj::mv(running)]() {
-            // Just drop `running` here to cancel the call.
+        if (task.is<Answer::Running>() || task.is<Answer::OnlyPromisePipeline>()) {
+          tasks.add(kj::evalLast([task = kj::mv(task)]() {
+            // Just drop `task` here to cancel the call.
           }));
         }
       }
@@ -4575,14 +4569,14 @@ private:
     kj::ForkedPromise<kj::Rc<ClientHook>> promise =
         doAccept(connection.get<Connected>(), accept.getProvision(), kj::mv(embargoId)).fork();
 
-    // Set `answer.task` to a promise that eventually sends `Return`.
-    answer.task = promise.addBranch()
+    // Set `answer.task` to a task that eventually sends `Return`.
+    answer.task.init<Answer::Running>().start(promise.addBranch())
         .then([context = kj::mv(context)](kj::Rc<ClientHook> cap) mutable {
       context->getResults(MessageSize {4, 1}).setAs<Capability>(Capability::Client(kj::mv(cap)));
       context->sendReturn();
     }, [&contextRef](kj::Exception&& exception) {
       contextRef.sendErrorReturn(kj::mv(exception));
-    }).eagerlyEvaluate([&](kj::Exception&& exception) {
+    }).catch_([this](kj::Exception&& exception) {
       // Handle exceptions that occur in sendReturn()/sendErrorReturn().
       tasks.add(kj::mv(exception));
     });
