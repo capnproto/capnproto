@@ -1558,6 +1558,210 @@ PromiseForResult<Func, T> Promise<T>::thenSelfCancelable(Func func, ErrorFunc er
   return _::maybeReduce(kj::mv(result), false);
 }
 
+// =======================================================================================
+// TaskSlot
+
+namespace _ {  // private
+
+struct SlotIgnoreValue {
+  void operator()() const {}
+  template <typename T>
+  void operator()(T&&) const {}
+};
+
+struct SlotNoErrorHandler {};
+
+struct SlotLogExceptions {
+  void operator()(Exception&& exception) const;
+};
+
+class SlotTaskBase: public SelfCancelableTransformBase {
+  // A task in a TaskSlot: a self-cancelable event with no consumer, owned by the slot until its
+  // input is ready and by the event loop from then on.
+
+public:
+  SlotTaskBase(OwnPromiseNode&& input, TaskSlot& slot, void* continuationTracePtr,
+               SourceLocation location);
+
+protected:
+  void release();
+  // Empties the slot, if it still holds this task. The task keeps running; see
+  // SelfCancelableTransformBase::abandon(). Call only from run().
+
+private:
+  TaskSlot* slot;
+  // Null once the slot no longer holds this task.
+
+  ExceptionOr<Void> unused;
+  // A task has no result, but the base class wants a place to put one.
+
+  void getResult(ExceptionOrValue& output) override;
+
+  friend class kj::TaskSlot;
+};
+
+template <typename T, typename Callback, typename ErrorCallback, typename Final>
+class SlotTask final: public SlotTaskBase {
+public:
+  SlotTask(OwnPromiseNode&& input, TaskSlot& slot, Callback&& callback,
+           ErrorCallback&& errorCallback, Final&& final, void* continuationTracePtr,
+           SourceLocation location)
+      : SlotTaskBase(kj::mv(input), slot, continuationTracePtr, location),
+        callbacks(Callbacks { kj::mv(callback), kj::mv(errorCallback), kj::mv(final) }) {}
+
+  ~SlotTask() noexcept(false) {
+    // The callbacks may own objects that the input is using.
+    cancelInput();
+  }
+
+  void destroy() override { freePromise(this); }
+
+private:
+  struct Callbacks {
+    Maybe<Callback> callback;
+    ErrorCallback errorCallback;
+    Final final;
+  };
+
+  Maybe<Callbacks> callbacks;
+  // Present until run() has finished with them.
+
+  void run() override {
+    // Empty the slot before anything of the input's runs, so that the input's own continuations
+    // and destructors find the slot ready for reuse and cannot cancel this delivery.
+    release();
+
+    ExceptionOr<FixVoid<T>> input;
+    getInput(input);
+
+    KJ_TRY {
+      KJ_IF_SOME(c, callbacks) {
+        deliver(c, input);
+      }
+      callbacks = kj::none;
+    } KJ_CATCH(exception) {
+      // The final handler threw, or a capture's destructor did.
+      SlotLogExceptions()(kj::mv(exception));
+    }
+  }
+
+  static void deliver(Callbacks& c, ExceptionOr<FixVoid<T>>& input) {
+    // Hands the input's result to the callback that wants it, and whatever that callback throws
+    // to the final handler.
+
+    KJ_IF_SOME(exception, input.exception) {
+      if constexpr (isSameType<ErrorCallback, SlotNoErrorHandler>()) {
+        c.final(kj::mv(exception));
+      } else {
+        KJ_TRY {
+          c.errorCallback(kj::mv(exception));
+        } KJ_CATCH(secondException) {
+          c.final(kj::mv(secondException));
+        }
+      }
+    } else KJ_IF_SOME(value, input.value) {
+      KJ_TRY {
+        KJ_IF_SOME(callback, c.callback) {
+          MaybeVoidCaller<FixVoid<T>, Void>::apply(callback, kj::mv(value));
+        }
+        // Destroy the captures here so that the final handler also hears about a destructor
+        // that throws.
+        c.callback = kj::none;
+      } KJ_CATCH(exception) {
+        c.final(kj::mv(exception));
+      }
+    }
+  }
+};
+
+}  // namespace _ (private)
+
+template <typename T, typename Callback, typename ErrorCallback>
+class [[nodiscard]] TaskSlot::Chain {
+  // The task being described by a `start()` or `replace()` expression. Nothing happens to the
+  // slot until `catch_()` or `catchAndLogExceptions()` is called.
+
+public:
+  Chain(TaskSlot& slot, Promise<T>&& promise, Callback&& callback,
+        ErrorCallback&& errorCallback, SourceLocation location)
+      : slot(slot), promise(kj::mv(promise)), callback(kj::mv(callback)),
+        errorCallback(kj::mv(errorCallback)), location(location) {}
+  KJ_DISALLOW_COPY_AND_MOVE(Chain);
+
+  template <typename Func>
+  Chain<T, Func, _::SlotNoErrorHandler> then(Func func) &&
+      requires (isSameType<Callback, _::SlotIgnoreValue>()) {
+    static_assert(isSameType<_::ReturnType<Func, T>, void>(),
+        "TaskSlot callbacks must return void; nothing would wait for a returned promise.");
+    return Chain<T, Func, _::SlotNoErrorHandler>(
+        slot, kj::mv(promise), kj::mv(func), _::SlotNoErrorHandler(), location);
+  }
+
+  template <typename Func, typename ErrorFunc>
+  Chain<T, Func, ErrorFunc> then(Func func, ErrorFunc errorHandler) &&
+      requires (isSameType<Callback, _::SlotIgnoreValue>()) {
+    static_assert(isSameType<_::ReturnType<Func, T>, void>(),
+        "TaskSlot callbacks must return void; nothing would wait for a returned promise.");
+    static_assert(isSameType<_::ReturnType<ErrorFunc, Exception>, void>(),
+        "TaskSlot callbacks must return void; nothing would wait for a returned promise.");
+    return Chain<T, Func, ErrorFunc>(
+        slot, kj::mv(promise), kj::mv(func), kj::mv(errorHandler), location);
+  }
+
+  template <typename ErrorFunc>
+  void catch_(ErrorFunc final) && {
+    static_assert(isSameType<_::ReturnType<ErrorFunc, Exception>, void>(),
+        "TaskSlot callbacks must return void; nothing would wait for a returned promise.");
+
+    void* continuationTracePtr = nullptr;
+    if constexpr (!isSameType<Callback, _::SlotIgnoreValue>()) {
+      continuationTracePtr = _::GetFunctorStartAddress<_::FixVoid<T>&&>::apply(callback);
+    }
+
+    slot.install(_::PromiseDisposer::appendPromise<
+        _::SlotTask<T, Callback, ErrorCallback, ErrorFunc>>(
+            _::PromiseNode::from(kj::mv(promise)), slot, kj::mv(callback),
+            kj::mv(errorCallback), kj::mv(final), continuationTracePtr, location));
+  }
+
+  void catchAndLogExceptions() && {
+    kj::mv(*this).catch_(_::SlotLogExceptions());
+  }
+
+private:
+  TaskSlot& slot;
+  Promise<T> promise;
+  Callback callback;
+  ErrorCallback errorCallback;
+  SourceLocation location;
+};
+
+template <typename T>
+TaskSlot::Chain<T, _::SlotIgnoreValue, _::SlotNoErrorHandler> TaskSlot::start(
+    Promise<T>&& promise, SourceLocation location) {
+  requireEmpty();
+  return replace(kj::mv(promise), location);
+}
+
+inline TaskSlot::Chain<void, _::SlotIgnoreValue, _::SlotNoErrorHandler> TaskSlot::start(
+    Promise<void>&& promise, SourceLocation location) {
+  requireEmpty();
+  return replace(kj::mv(promise), location);
+}
+
+template <typename T>
+TaskSlot::Chain<T, _::SlotIgnoreValue, _::SlotNoErrorHandler> TaskSlot::replace(
+    Promise<T>&& promise, SourceLocation location) {
+  return Chain<T, _::SlotIgnoreValue, _::SlotNoErrorHandler>(
+      *this, kj::mv(promise), _::SlotIgnoreValue(), _::SlotNoErrorHandler(), location);
+}
+
+inline TaskSlot::Chain<void, _::SlotIgnoreValue, _::SlotNoErrorHandler> TaskSlot::replace(
+    Promise<void>&& promise, SourceLocation location) {
+  return Chain<void, _::SlotIgnoreValue, _::SlotNoErrorHandler>(
+      *this, kj::mv(promise), _::SlotIgnoreValue(), _::SlotNoErrorHandler(), location);
+}
+
 namespace _ {  // private
 
 template <typename T>

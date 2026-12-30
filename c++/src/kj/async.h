@@ -1142,6 +1142,86 @@ private:
 };
 
 // =======================================================================================
+// TaskSlot
+
+namespace _ {  // private
+struct SlotIgnoreValue;
+struct SlotNoErrorHandler;
+class SlotTaskBase;
+}  // namespace _ (private)
+
+class TaskSlot {
+  // Holds at most one background task, and lets that task's callbacks do as they please with the
+  // slot: start the next task in it, cancel it, or destroy it along with the object it is a
+  // member of.
+  //
+  //     readTask.start(stream.read(buffer))
+  //         .then([this](size_t n) {
+  //           handle(n);
+  //           readNext();  // Starts another task in `readTask`.
+  //         })
+  //         .catch_([this](kj::Exception&& e) { owner.remove(*this); });
+  //
+  // A task is a promise plus the callbacks that consume its result. `start()` and `replace()`
+  // each begin a description of a task, which may continue with `.then(func)` or
+  // `.then(func, errorHandler)`, and which must end with `.catch_(errorHandler)` or
+  // `.catchAndLogExceptions()`. The task enters the slot at that last call.
+  //
+  // The slot is emptied as soon as the promise is ready, before any of the promise's own
+  // continuations or destructors run and before the callbacks do. From then on the task belongs
+  // to the event loop, and nothing done to the slot affects it. Callbacks must return void.
+  //
+  // `func` receives the promise's value and `errorHandler` its exception. The final handler
+  // receives whatever those throw, including an exception from destroying `func`'s captures, and
+  // receives the promise's exception itself when `then()` was given no `errorHandler`. An
+  // exception that the final handler throws is logged.
+  //
+  // Destroying the slot cancels a task that is still in it. Moving the slot moves the task.
+
+public:
+  template <typename T, typename Callback, typename ErrorCallback>
+  class Chain;
+
+  TaskSlot() = default;
+  TaskSlot(TaskSlot&& other) noexcept;
+  TaskSlot& operator=(TaskSlot&& other);
+  ~TaskSlot() noexcept(false);
+  KJ_DISALLOW_COPY(TaskSlot);
+
+  template <typename T>
+  Chain<T, _::SlotIgnoreValue, _::SlotNoErrorHandler> start(
+      Promise<T>&& promise, SourceLocation location = {});
+  Chain<void, _::SlotIgnoreValue, _::SlotNoErrorHandler> start(
+      Promise<void>&& promise, SourceLocation location = {});
+  // Begins describing a task for an empty slot. Throws if the slot is occupied.
+
+  template <typename T>
+  Chain<T, _::SlotIgnoreValue, _::SlotNoErrorHandler> replace(
+      Promise<T>&& promise, SourceLocation location = {});
+  Chain<void, _::SlotIgnoreValue, _::SlotNoErrorHandler> replace(
+      Promise<void>&& promise, SourceLocation location = {});
+  // Begins describing a task that will take the place of whatever the slot holds. The new task
+  // is in the slot by the time the old one is canceled.
+
+  bool isPending() const { return task != nullptr; }
+  // Whether the slot holds a task.
+
+  void cancel();
+  // Cancels the task in the slot, if any.
+
+private:
+  _::SlotTaskBase* task = nullptr;
+  // Owned by the slot. The task points back at the slot for as long as the slot holds it.
+
+  void install(Own<_::SlotTaskBase, _::PromiseDisposer> newTask);
+  // Puts `newTask` in the slot, then cancels the task that was there.
+
+  void requireEmpty();
+
+  friend class _::SlotTaskBase;
+};
+
+// =======================================================================================
 // Cross-thread execution.
 
 class Executor {

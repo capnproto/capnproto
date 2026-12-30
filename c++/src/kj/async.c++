@@ -419,6 +419,84 @@ void TaskSet::destroyTasks() {
 }
 
 // =======================================================================================
+// TaskSlot
+
+TaskSlot::TaskSlot(TaskSlot&& other) noexcept: task(other.task) {
+  other.task = nullptr;
+  if (task != nullptr) task->slot = this;
+}
+
+TaskSlot& TaskSlot::operator=(TaskSlot&& other) {
+  if (this != &other) {
+    auto old = task;
+    task = other.task;
+    other.task = nullptr;
+    if (task != nullptr) task->slot = this;
+    if (old != nullptr) {
+      old->slot = nullptr;
+      old->abandon();
+    }
+  }
+  return *this;
+}
+
+TaskSlot::~TaskSlot() noexcept(false) {
+  cancel();
+}
+
+void TaskSlot::cancel() {
+  if (task != nullptr) {
+    auto old = task;
+    task = nullptr;
+    old->slot = nullptr;
+    old->abandon();
+  }
+}
+
+void TaskSlot::install(Own<_::SlotTaskBase, _::PromiseDisposer> newTask) {
+  newTask->listen();
+
+  // Take the new task before canceling the old one, so that code which runs during that
+  // cancellation sees the slot as it will be.
+  auto old = task;
+  task = newTask.disown<_::PromiseDisposer>();
+  if (old != nullptr) {
+    old->slot = nullptr;
+    old->abandon();
+  }
+}
+
+void TaskSlot::requireEmpty() {
+  KJ_REQUIRE(!isPending(),
+      "a task is already pending in this TaskSlot; use replace() to cancel it");
+}
+
+namespace _ {  // private
+
+SlotTaskBase::SlotTaskBase(OwnPromiseNode&& input, TaskSlot& slot, void* continuationTracePtr,
+                           SourceLocation location)
+    : SelfCancelableTransformBase(kj::mv(input), unused, continuationTracePtr, location),
+      slot(&slot) {}
+
+void SlotTaskBase::release() {
+  if (slot != nullptr) {
+    slot->task = nullptr;
+    slot = nullptr;
+    abandon();
+  }
+}
+
+void SlotTaskBase::getResult(ExceptionOrValue& output) {
+  KJ_UNREACHABLE;
+}
+
+void SlotLogExceptions::operator()(Exception&& exception) const {
+  KJ_LOG(ERROR, "uncaught exception in TaskSlot task", exception);
+}
+
+}  // namespace _ (private)
+
+// =======================================================================================
 
 namespace {
 

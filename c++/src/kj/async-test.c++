@@ -519,6 +519,514 @@ KJ_TEST("thenSelfCancelable() can be traced while its continuation runs") {
   KJ_EXPECT(called);
 }
 
+static_assert(sizeof(TaskSlot) == sizeof(void*), "a TaskSlot is one pointer");
+
+KJ_TEST("TaskSlot rejects a second start without disturbing the pending operation") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  auto paf = newPromiseAndFulfiller<Own<int>>();
+  Own<int> result;
+  TaskSlot task;
+  KJ_EXPECT(!task.isPending());
+  auto fail = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+  task.start(kj::mv(paf.promise)).then([&](Own<int>&& value) {
+    KJ_EXPECT(!task.isPending());
+    KJ_EXPECT(result.get() == nullptr);
+    result = kj::mv(value);
+  }, fail).catchAndLogExceptions();
+  KJ_EXPECT(task.isPending());
+  KJ_EXPECT_THROW_MESSAGE("already pending", task.start(READY_NOW).then([]() {
+    KJ_FAIL_EXPECT("second task should not run");
+  }, fail).catchAndLogExceptions());
+  paf.fulfiller->fulfill(kj::heap<int>(123));
+  KJ_EXPECT(task.isPending());
+  KJ_EXPECT(result.get() == nullptr);
+  loop.run();
+  KJ_EXPECT(!task.isPending());
+  KJ_ASSERT(result.get() != nullptr);
+  KJ_EXPECT(*result == 123);
+}
+
+KJ_TEST("TaskSlot cancellation and destruction synchronously release pending or queued work") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  for (bool ready: {false, true}) {
+    for (bool destroy: {false, true}) {
+      auto paf = newPromiseAndFulfiller<void>();
+      bool released = false;
+      bool callbackDropped = false;
+      auto task = kj::heap<TaskSlot>();
+      auto input = paf.promise.attach(kj::defer([&]() {
+        // Even cleanup that drives the loop must not dispatch the canceled event.
+        loop.run();
+        released = true;
+      }));
+      task->start(kj::mv(input)).then([guard = kj::defer([&]() { callbackDropped = true; })]() {
+        KJ_FAIL_EXPECT("canceled task succeeded");
+      }, [](Exception&& e) { KJ_FAIL_EXPECT(e); }).catchAndLogExceptions();
+      if (ready) paf.fulfiller->fulfill();
+      KJ_EXPECT(task->isPending());
+      KJ_EXPECT(!released && !callbackDropped);
+      if (destroy) {
+        task = nullptr;
+      } else {
+        task->cancel();
+        KJ_EXPECT(!task->isPending());
+        task->cancel();
+      }
+      KJ_EXPECT(released && callbackDropped);
+      KJ_EXPECT(!paf.fulfiller->isWaiting());
+      loop.run();
+    }
+  }
+}
+
+KJ_TEST("TaskSlot delivery can cancel and restart without the old task clearing its replacement") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  for (bool reject: {false, true}) {
+    auto first = newPromiseAndFulfiller<void>();
+    auto next = newPromiseAndFulfiller<void>();
+    uint deliveries = 0;
+    TaskSlot task;
+    auto restart = [&]() {
+      KJ_EXPECT(!task.isPending());
+      task.cancel();
+      ++deliveries;
+      auto fail = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+      task.start(READY_NOW).then([]() { KJ_FAIL_EXPECT("canceled replacement"); }, fail)
+          .catchAndLogExceptions();
+      task.cancel();
+      task.start(kj::mv(next.promise)).then([&]() { ++deliveries; }, fail).catchAndLogExceptions();
+    };
+    task.start(kj::mv(first.promise)).then([&]() {
+      KJ_EXPECT(!reject);
+      restart();
+    }, [&](Exception&& e) {
+      KJ_EXPECT(reject);
+      KJ_EXPECT(e.getDescription().endsWith("first failed"));
+      restart();
+    }).catchAndLogExceptions();
+    if (reject) {
+      first.fulfiller->reject(KJ_EXCEPTION(FAILED, "first failed"));
+    } else {
+      first.fulfiller->fulfill();
+    }
+    loop.run();
+    KJ_EXPECT(deliveries == 1);
+    KJ_EXPECT(task.isPending());
+    next.fulfiller->fulfill();
+    loop.run();
+    KJ_EXPECT(deliveries == 2);
+    KJ_EXPECT(!task.isPending());
+  }
+}
+
+KJ_TEST("TaskSlot retains callbacks through slot destruction and logs exceptions from delivery") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  for (bool reject: {false, true}) {
+    auto task = kj::heap<TaskSlot>();
+    bool dropped = false;
+    auto deliver = [&, guard = kj::defer([&]() { dropped = true; }), value = kj::heap<int>(42)]() {
+      task = nullptr;
+      KJ_EXPECT(!dropped);
+      KJ_EXPECT(*value == 42);
+      KJ_FAIL_ASSERT("delivery threw");
+    };
+    if (reject) {
+      task->start(Promise<void>(KJ_EXCEPTION(FAILED, "rejected"))).then([]() {
+        KJ_FAIL_EXPECT("expected rejection");
+      }, [deliver = kj::mv(deliver)](Exception&&) { deliver(); }).catchAndLogExceptions();
+    } else {
+      task->start(READY_NOW).then(kj::mv(deliver), [](Exception&& e) { KJ_FAIL_EXPECT(e); })
+          .catchAndLogExceptions();
+    }
+    KJ_ASSERT(task.get() != nullptr);
+    KJ_EXPECT(task->isPending());
+    KJ_EXPECT_LOG(ERROR, "delivery threw");
+    loop.run();
+    KJ_EXPECT(task.get() == nullptr);
+    KJ_EXPECT(dropped);
+  }
+}
+
+KJ_TEST("TaskSlot logs throwing callback cleanup without canceling a replacement") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  TaskSlot task;
+  auto fail = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+  bool delivered = false;
+  auto cleanup = kj::defer([&]() {
+    KJ_EXPECT(task.isPending());
+    KJ_FAIL_ASSERT("callback cleanup failed");
+  });
+  task.start(READY_NOW).then([&, guard = kj::mv(cleanup)]() {
+    task.start(kj::yield()).then([&]() { delivered = true; }).catch_(fail);
+  }, fail).catchAndLogExceptions();
+  KJ_EXPECT_LOG(ERROR, "callback cleanup failed");
+  loop.run();
+  KJ_EXPECT(delivered);
+  KJ_EXPECT(!task.isPending());
+}
+
+KJ_TEST("TaskSlot catch_ ignores success and hands off rejection exactly once") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  TaskSlot task;
+  uint failures = 0;
+  auto unexpected = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+  task.start(READY_NOW).catch_(unexpected);
+  KJ_EXPECT(task.isPending());
+  loop.run();
+  KJ_EXPECT(!task.isPending());
+
+  auto paf = newPromiseAndFulfiller<void>();
+  task.start(kj::mv(paf.promise)).catch_([&, value = kj::heap<int>(42)](Exception&& e) {
+    KJ_EXPECT(!task.isPending());
+    KJ_EXPECT(e.getDescription().endsWith("broken"));
+    KJ_EXPECT(*value == 42);
+    ++failures;
+    task.start(NEVER_DONE).catch_(unexpected);
+  });
+  KJ_EXPECT_THROW_MESSAGE("already pending", task.start(READY_NOW).catch_(unexpected));
+  paf.fulfiller->reject(KJ_EXCEPTION(FAILED, "broken"));
+  KJ_EXPECT(failures == 0);
+  loop.run();
+  KJ_EXPECT(failures == 1);
+  KJ_EXPECT(task.isPending());
+
+  task.replace(NEVER_DONE).catch_(unexpected);
+  KJ_EXPECT(task.isPending());
+  task.replace(Promise<void>(KJ_EXCEPTION(FAILED, "replaced failure")))
+      .catch_([&](Exception&& e) {
+        KJ_EXPECT(e.getDescription().endsWith("replaced failure"));
+        ++failures;
+      });
+  loop.run();
+  KJ_EXPECT(failures == 2);
+  KJ_EXPECT(!task.isPending());
+}
+
+KJ_TEST("TaskSlot replacement cleanup can cancel, replace or destroy the successor") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  enum class Action { CANCEL, REPLACE, DESTROY };
+  for (auto action: {Action::CANCEL, Action::REPLACE, Action::DESTROY}) {
+    auto task = kj::heap<TaskSlot>();
+    auto fail = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+    auto skipped = []() { KJ_FAIL_EXPECT("canceled delivery"); };
+    bool secondDropped = false;
+    uint calls = 0;
+    auto first = Promise<void>(READY_NOW).attach(kj::defer([&]() {
+      // The old input is already queued. Its cleanup must see the new task, not an empty slot.
+      KJ_EXPECT(task->isPending());
+      switch (action) {
+        case Action::CANCEL: task->cancel(); break;
+        case Action::REPLACE:
+          task->replace(Promise<int>(42)).then([&](int value) {
+            KJ_EXPECT(value == 42);
+            ++calls;
+          }, fail).catchAndLogExceptions();
+          break;
+        case Action::DESTROY: task = nullptr; break;
+      }
+    }));
+    task->replace(kj::mv(first)).then(skipped, fail).catchAndLogExceptions();
+    auto second = Promise<void>(READY_NOW).attach(kj::defer([&]() { secondDropped = true; }));
+    task->replace(kj::mv(second)).then(skipped).catch_(fail);
+    KJ_EXPECT(secondDropped);
+    KJ_EXPECT(calls == 0);
+    loop.run();
+    KJ_EXPECT(calls == (action == Action::REPLACE ? 1u : 0u));
+    if (task.get() != nullptr) KJ_EXPECT(!task->isPending());
+  }
+}
+
+KJ_TEST("TaskSlot replacement survives a throwing cancellation and catches delivery failure") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  TaskSlot task;
+  auto first = Promise<void>(NEVER_DONE).attach(kj::defer([]() {
+    KJ_FAIL_ASSERT("cleanup failed");
+  }));
+  task.start(kj::mv(first)).catch_([](Exception&& e) { KJ_FAIL_EXPECT(e); });
+  uint failures = 0;
+  KJ_EXPECT_THROW_MESSAGE("cleanup failed",
+      task.replace(Promise<int>(42))
+          .then([](int value) {
+            KJ_EXPECT(value == 42);
+            KJ_FAIL_ASSERT("delivery failed");
+          })
+          .catch_([&](Exception&& e) {
+            KJ_EXPECT(e.getDescription().endsWith("delivery failed"));
+            ++failures;
+          }));
+  KJ_EXPECT(task.isPending());
+  loop.run();
+  KJ_EXPECT(failures == 1);
+  KJ_EXPECT(!task.isPending());
+}
+
+KJ_TEST("TaskSlot follows moves before readiness and while queued") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  auto paf = newPromiseAndFulfiller<void>();
+  auto fail = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+  TaskSlot destination;
+  bool delivered = false;
+  bool canceled = false;
+  destination.start(Promise<void>(NEVER_DONE).attach(kj::defer([&]() {
+    KJ_EXPECT(destination.isPending());
+    canceled = true;
+  }))).then([]() { KJ_FAIL_EXPECT("replaced task ran"); }, fail).catchAndLogExceptions();
+  {
+    TaskSlot source;
+    source.start(kj::mv(paf.promise)).then([&]() {
+      KJ_EXPECT(!destination.isPending());
+      delivered = true;
+    }, fail).catchAndLogExceptions();
+    TaskSlot moved(kj::mv(source));
+    KJ_EXPECT(!source.isPending());
+    paf.fulfiller->fulfill();
+    destination = kj::mv(moved);
+    KJ_EXPECT(!moved.isPending());
+    KJ_EXPECT(canceled);
+    // Self-move-assignment must leave the pending task intact.
+    TaskSlot& self = destination;
+    destination = kj::mv(self);
+    KJ_EXPECT(destination.isPending());
+  }
+  loop.run();
+  KJ_EXPECT(delivered);
+
+  // Move-assigning an empty TaskSlot cancels the pending work with an empty slot during cleanup.
+  bool emptyCanceled = false;
+  destination.start(Promise<void>(NEVER_DONE).attach(kj::defer([&]() {
+    KJ_EXPECT(!destination.isPending());
+    emptyCanceled = true;
+  }))).then([]() { KJ_FAIL_EXPECT("canceled task ran"); }, fail).catchAndLogExceptions();
+  destination = TaskSlot();
+  KJ_EXPECT(emptyCanceled);
+  KJ_EXPECT(!destination.isPending());
+}
+
+KJ_TEST("TaskSlot then().catch_() handles input and delivery failures after handoff") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  for (bool reject: {false, true}) {
+    auto task = kj::heap<TaskSlot>();
+    auto paf = newPromiseAndFulfiller<int>();
+    uint failures = 0;
+    task->start(kj::mv(paf.promise))
+        .then([&](int value) {
+          KJ_EXPECT(!reject && value == 42);
+          KJ_EXPECT(!task->isPending());
+          task = nullptr;
+          KJ_FAIL_ASSERT("delivery failed");
+        })
+        .catch_([&](Exception&& e) {
+          ++failures;
+          if (reject) {
+            KJ_EXPECT(!task->isPending());
+            KJ_EXPECT(e.getDescription().endsWith("input failed"));
+          } else {
+            KJ_EXPECT(task.get() == nullptr);
+            KJ_EXPECT(e.getDescription().endsWith("delivery failed"));
+          }
+        });
+    if (reject) {
+      paf.fulfiller->reject(KJ_EXCEPTION(FAILED, "input failed"));
+    } else {
+      paf.fulfiller->fulfill(42);
+    }
+    loop.run();
+    KJ_EXPECT(failures == 1);
+  }
+
+  // A throwing destructor in func's captures after func succeeds is also delivered to onError.
+  {
+    TaskSlot task;
+    bool ran = false;
+    uint failures = 0;
+    auto cleanup = kj::defer([]() { KJ_FAIL_ASSERT("func capture cleanup failed"); });
+    task.start(Promise<int>(42))
+        .then([&, guard = kj::mv(cleanup)](int value) {
+          KJ_EXPECT(value == 42);
+          KJ_EXPECT(!task.isPending());
+          ran = true;
+        })
+        .catch_([&](Exception&& e) {
+          KJ_EXPECT(ran);
+          KJ_EXPECT(!task.isPending());
+          KJ_EXPECT(e.getDescription().endsWith("func capture cleanup failed"));
+          ++failures;
+        });
+    loop.run();
+    KJ_EXPECT(ran);
+    KJ_EXPECT(failures == 1);
+    KJ_EXPECT(!task.isPending());
+  }
+}
+
+KJ_TEST("TaskSlot yield can reschedule before throwing and replace pending work") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  TaskSlot task;
+  uint calls = 0;
+  auto fail = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+  task.start(kj::yield())
+      .then([&]() {
+        KJ_EXPECT(!task.isPending());
+        ++calls;
+        task.start(kj::yield()).then([&]() { ++calls; }).catch_(fail);
+        KJ_FAIL_ASSERT("exchange failed");
+      })
+      .catch_([&](Exception&& e) {
+        KJ_EXPECT(e.getDescription().endsWith("exchange failed"));
+        KJ_EXPECT(task.isPending());
+        ++calls;
+      });
+  KJ_EXPECT(calls == 0);
+  loop.run(1);
+  KJ_EXPECT(calls == 2);
+  KJ_EXPECT(task.isPending());
+  // Replacing a pending yield drops the queued callback and runs only the replacement.
+  task.replace(kj::yield()).then([&]() { calls += 10; }).catch_(fail);
+  loop.run();
+  KJ_EXPECT(calls == 12);
+  KJ_EXPECT(!task.isPending());
+}
+
+KJ_TEST("TaskSlot hands off before get runs a lazy continuation") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  auto task = kj::heap<TaskSlot>();
+  uint deliveries = 0;
+  auto input = Promise<void>(READY_NOW).then([&]() {
+    KJ_EXPECT(!task->isPending());
+    task = nullptr;
+    return 123;
+  });
+  task->start(kj::mv(input)).then([&](int&& result) {
+    KJ_EXPECT(task.get() == nullptr);
+    KJ_EXPECT(result == 123);
+    ++deliveries;
+  }, [](Exception&& e) { KJ_FAIL_EXPECT(e); }).catchAndLogExceptions();
+  loop.run();
+  KJ_EXPECT(deliveries == 1);
+}
+
+KJ_TEST("TaskSlot releases the slot before node cleanup on cancellation and completion") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  for (bool cancel: {false, true}) {
+    auto next = newPromiseAndFulfiller<void>();
+    uint failures = 0;
+    TaskSlot task;
+    auto input = Promise<void>(READY_NOW).attach(kj::defer([&]() {
+      KJ_EXPECT(!task.isPending());
+      task.start(kj::mv(next.promise)).then([]() { KJ_FAIL_EXPECT("unexpected delivery"); },
+          [](Exception&& e) { KJ_FAIL_EXPECT(e); }).catchAndLogExceptions();
+      if (!cancel) KJ_FAIL_ASSERT("node cleanup failed");
+    }));
+    task.start(kj::mv(input)).then([]() { KJ_FAIL_EXPECT("unexpected success"); },
+        [&](Exception&& e) {
+          KJ_EXPECT(e.getDescription().endsWith("node cleanup failed"));
+          KJ_EXPECT(task.isPending());
+          ++failures;
+        }).catchAndLogExceptions();
+    if (cancel) task.cancel();
+    loop.run();
+    KJ_EXPECT(failures == (cancel ? 0u : 1u));
+    KJ_EXPECT(task.isPending());
+    KJ_EXPECT(next.fulfiller->isWaiting());
+    task.cancel();
+    KJ_EXPECT(!next.fulfiller->isWaiting());
+  }
+}
+
+KJ_TEST("TaskSlot supports async trace during delivery and cancellation") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  auto fail = [](Exception&& e) { KJ_FAIL_EXPECT(e); };
+
+  {
+    TaskSlot task;
+    bool delivered = false;
+    task.start(READY_NOW).then([&]() {
+      void* space[32]{};
+      auto trace = getAsyncTrace(space);
+      KJ_EXPECT(trace.size() > 0);
+      delivered = true;
+    }, fail).catchAndLogExceptions();
+    loop.run();
+    KJ_EXPECT(delivered);
+  }
+
+  // Tracing from cancellation cleanup while an upstream ForkHub is firing must cope with the
+  // task's input being gone.
+  {
+    TaskSlot task;
+    bool traced = false;
+    auto forked = Promise<void>(READY_NOW).then([&]() {
+      task.cancel();
+    }).fork();
+    auto right = Promise<void>(NEVER_DONE).attach(kj::defer([&]() {
+      void* space[32]{};
+      auto trace = getAsyncTrace(space);
+      KJ_EXPECT(trace.size() > 0);
+      traced = true;
+    }));
+    task.start(forked.addBranch().exclusiveJoin(kj::mv(right))).then([]() {
+      KJ_FAIL_EXPECT("canceled task delivered");
+    }, fail).catchAndLogExceptions();
+    forked.addBranch().wait(waitScope);
+    KJ_EXPECT(traced);
+    KJ_EXPECT(!task.isPending());
+  }
+}
+
+KJ_TEST("TaskSlot final handler receives what either callback throws; its own throw is logged") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  for (bool reject: {false, true}) {
+    TaskSlot task;
+    uint failures = 0;
+    auto input = reject ? Promise<int>(KJ_EXCEPTION(FAILED, "input failed")) : Promise<int>(42);
+    task.start(kj::mv(input))
+        .then([&](int value) {
+          KJ_EXPECT(!reject && value == 42);
+          KJ_FAIL_ASSERT("callback failed");
+        }, [&](Exception&& e) {
+          KJ_EXPECT(reject);
+          KJ_EXPECT(e.getDescription().endsWith("input failed"));
+          KJ_FAIL_ASSERT("errorback failed");
+        })
+        .catch_([&](Exception&& e) {
+          KJ_EXPECT(!task.isPending());
+          KJ_EXPECT(e.getDescription().endsWith(reject ? "errorback failed" : "callback failed"));
+          ++failures;
+          KJ_FAIL_ASSERT("final handler failed");
+        });
+    KJ_EXPECT_LOG(ERROR, "final handler failed");
+    loop.run();
+    KJ_EXPECT(failures == 1);
+  }
+}
+
+KJ_TEST("TaskSlot catchAndLogExceptions() logs a rejection that no callback handles") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+  TaskSlot task;
+  task.start(Promise<int>(KJ_EXCEPTION(FAILED, "nobody handled this")))
+      .then([](int) { KJ_FAIL_EXPECT("unexpected success"); })
+      .catchAndLogExceptions();
+  KJ_EXPECT_LOG(ERROR, "nobody handled this");
+  loop.run();
+  KJ_EXPECT(!task.isPending());
+}
+
 TEST(Async, Chain) {
   EventLoop loop;
   WaitScope waitScope(loop);
