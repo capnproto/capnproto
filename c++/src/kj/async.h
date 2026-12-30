@@ -257,6 +257,46 @@ public:
   // actual I/O.  To solve this, use `kj::evalLater()` to yield control; this way, all other events
   // in the queue will get a chance to run before your callback is executed.
 
+  template <typename Func>
+  PromiseForResult<Func, T> thenSelfCancelable(Func func, SourceLocation location = {})
+      KJ_WARN_UNUSED_RESULT;
+  template <typename Func, typename ErrorFunc>
+  PromiseForResult<Func, T> thenSelfCancelable(Func func, ErrorFunc errorHandler,
+                                         SourceLocation location = {}) KJ_WARN_UNUSED_RESULT;
+  // Like `then()`, except that the continuation may destroy the promise which
+  // `thenSelfCancelable()` returned. It can do so by assigning to the variable that holds the
+  // promise, or by destroying the object that owns it:
+  //
+  //     readTask = readNext().thenSelfCancelable([this](Message message) {
+  //       readTask = nullptr;
+  //       handle(kj::mv(message));
+  //     });
+  //
+  // A continuation registered with `then()` would destroy itself here, which aborts the
+  // process. With `thenSelfCancelable()`, destroying the returned promise from within `func` or
+  // `errorHandler` has these effects:
+  //
+  // - The running continuation and its captures stay alive until it returns.
+  // - Everything chained onto the returned promise is canceled right away. Later continuations
+  //   never run, and their captures and attachments are destroyed before the destroying
+  //   statement completes. Keep whatever the continuation uses afterward in its own captures.
+  // - A value the continuation goes on to return is discarded, and a returned promise is
+  //   canceled. An exception it throws is logged, since no error handler is left to receive it.
+  //   The same goes for an exception from the input that had not reached a continuation yet.
+  //
+  // This applies to the two functions passed to `thenSelfCancelable()` and to nothing else in the
+  // chain. If the returned promise has been forked, destroying a branch cancels only that
+  // branch.
+  //
+  // Unlike `then()`, `thenSelfCancelable()` always evaluates the continuation as soon as the input
+  // is ready, even if nothing is waiting on the result, and takes its functors by value. The
+  // captures are destroyed when the continuation returns.
+  //
+  // A promise must not be destroyed while `wait()` or `poll()` is being called on it. That is
+  // true of every promise, but a continuation that clears the variable holding its own promise
+  // makes the mistake easy. If the continuation may reuse that variable, move the promise into
+  // a local before waiting on it.
+
   Promise<void> ignoreResult() KJ_WARN_UNUSED_RESULT { return then([](T&&) {}); }
   // Convenience method to convert the promise to a void promise by ignoring the return value.
   //

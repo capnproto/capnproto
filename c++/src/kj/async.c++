@@ -2486,6 +2486,104 @@ void TransformPromiseNodeBase::getDepResult(ExceptionOrValue& output) {
 
 // -------------------------------------------------------------------
 
+SelfCancelableTransformBase::SelfCancelableTransformBase(
+    OwnPromiseNode&& inputParam, ExceptionOrValue& resultRef, void* continuationTracePtr,
+    SourceLocation location)
+    : Event(location), input(kj::mv(inputParam)), resultRef(resultRef),
+      continuationTracePtr(continuationTracePtr) {
+  input->setSelfPointer(&input);
+}
+
+OwnPromiseNode SelfCancelableTransformBase::start(
+    Own<SelfCancelableTransformBase, PromiseDisposer> self) {
+  self->listen();
+  return OwnPromiseNode(&self.disown<PromiseDisposer>()->output);
+}
+
+void SelfCancelableTransformBase::listen() {
+  input->onReady(this);
+}
+
+void SelfCancelableTransformBase::abandon() {
+  if (state == FIRING) {
+    // The continuation is on the stack, so fire() has to destroy the event. Forget the consumer's
+    // event now, since the consumer is about to be destroyed while the continuation can still
+    // request a trace.
+    state = CANCELED;
+    output.onReadyEvent.init(nullptr);
+  } else {
+    PromiseDisposer::dispose(this);
+  }
+}
+
+void SelfCancelableTransformBase::getInput(ExceptionOrValue& output) {
+  input->get(output);
+  KJ_TRY {
+    input = nullptr;
+  } KJ_CATCH(exception) {
+    output.addException(kj::mv(exception));
+  }
+
+  KJ_IF_SOME(e, output.exception) {
+    e.addTrace(continuationTracePtr);
+  }
+}
+
+void SelfCancelableTransformBase::cancelInput() {
+  if (input.get() != nullptr) {
+    // Destroying the input can run application code which runs the event loop. If the input was
+    // already ready, this event is in the queue, so remove it first.
+    input->onReady(nullptr);
+    disarm();
+    input = nullptr;
+  }
+}
+
+void SelfCancelableTransformBase::fire() {
+  state = FIRING;
+  run();
+
+  if (state == CANCELED) {
+    // Nobody is left to receive the result. A value is simply dropped, but an exception gets
+    // logged, since no handler will ever see it.
+    KJ_IF_SOME(exception, resultRef.exception) {
+      KJ_LOG(ERROR, "canceled thenSelfCancelable() discarded an exception", exception);
+    }
+    permitSelfDestruction();
+    KJ_TRY {
+      PromiseDisposer::dispose(this);
+    } KJ_CATCH(exception) {
+      KJ_LOG(ERROR, "exception destroying canceled thenSelfCancelable() continuation", exception);
+    }
+  } else {
+    state = COMPLETE;
+    output.onReadyEvent.arm();
+  }
+}
+
+void SelfCancelableTransformBase::traceEvent(TraceBuilder& builder) {
+  if (input.get() != nullptr) {
+    input->tracePromise(builder, true);
+  }
+  builder.add(continuationTracePtr);
+  output.onReadyEvent.traceEvent(builder);
+}
+
+void SelfCancelableTransformBase::Output::destroy() {
+  self.abandon();
+}
+
+void SelfCancelableTransformBase::Output::tracePromise(
+    TraceBuilder& builder, bool stopAtNextEvent) {
+  if (stopAtNextEvent) return;
+  if (self.input.get() != nullptr) {
+    self.input->tracePromise(builder, stopAtNextEvent);
+  }
+  builder.add(self.continuationTracePtr);
+}
+
+// -------------------------------------------------------------------
+
 ForkBranchBase::ForkBranchBase(OwnForkHubBase&& hubParam): hub(kj::mv(hubParam)) {
   if (hub->tailBranch == nullptr) {
     onReadyEvent.arm();

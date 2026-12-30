@@ -211,6 +211,314 @@ TEST(Async, Then) {
   EXPECT_TRUE(done);
 }
 
+KJ_TEST("thenSelfCancelable() runs its continuation without anyone waiting on the result") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  bool called = false;
+  auto promise = Promise<int>(41).thenSelfCancelable([&](int value) {
+    called = true;
+    // A move-only result has to reach a consumer that shows up after the continuation ran.
+    return kj::heap<int>(value + 1);
+  });
+
+  KJ_EXPECT(!called);
+  loop.run(1);
+  KJ_EXPECT(called);
+  KJ_EXPECT(*promise.wait(waitScope) == 42);
+}
+
+KJ_TEST("thenSelfCancelable() flattens a promise returned by its continuation") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  auto promise = kj::yield().thenSelfCancelable([]() -> Promise<int> { return 123; });
+  KJ_EXPECT(promise.wait(waitScope) == 123);
+}
+
+KJ_TEST("thenSelfCancelable() propagates exceptions to the returned promise") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  // A rejected input skips the continuation when there is no error handler.
+  KJ_EXPECT_THROW_MESSAGE("input", Promise<int>(KJ_EXCEPTION(FAILED, "input"))
+      .thenSelfCancelable([](int) -> int { KJ_FAIL_ASSERT("unexpected success"); })
+      .wait(waitScope));
+
+  // The error handler observes the input, not the continuation.
+  KJ_EXPECT_THROW_MESSAGE("continuation", kj::yield().thenSelfCancelable([]() {
+    KJ_FAIL_REQUIRE("continuation");
+  }, [](Exception&&) {
+    KJ_FAIL_EXPECT("unexpected rejection");
+  }).wait(waitScope));
+
+  KJ_EXPECT_THROW_MESSAGE("capture", kj::yield().thenSelfCancelable(
+      [guard = kj::defer([]() { KJ_FAIL_REQUIRE("capture"); })]() {}).wait(waitScope));
+}
+
+KJ_TEST("thenSelfCancelable() error handler can recover with a plain value") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  auto promise = Promise<int>(KJ_EXCEPTION(FAILED, "input")).thenSelfCancelable(
+      [](int) -> Promise<int> { KJ_FAIL_ASSERT("unexpected success"); },
+      [value = kj::heap<int>(123)](Exception&&) { return *value; });
+  KJ_EXPECT(promise.wait(waitScope) == 123);
+}
+
+KJ_TEST("thenSelfCancelable() continuation can destroy its own promise") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  for (bool reject: {false, true}) {
+    Promise<void> promise = nullptr;
+    bool called = false;
+    bool capturesReleased = false;
+
+    auto destroySelf = [&]() {
+      promise = nullptr;
+      KJ_EXPECT(!capturesReleased);
+      called = true;
+      // With the rest of the chain gone, only the log is left to receive this.
+      KJ_FAIL_REQUIRE("thrown after cancellation");
+    };
+    KJ_EXPECT_LOG(ERROR, "thrown after cancellation");
+
+    auto input = reject ? Promise<void>(KJ_EXCEPTION(FAILED, "input")) : kj::yield();
+    promise = input.thenSelfCancelable(
+        [&, guard = kj::defer([&]() { capturesReleased = true; })]() {
+      KJ_EXPECT(!reject);
+      destroySelf();
+    }, [&](Exception&&) {
+      KJ_EXPECT(reject);
+      destroySelf();
+    }).then([]() {
+      KJ_FAIL_EXPECT("canceled continuation ran");
+    }).eagerlyEvaluate([](Exception&& e) {
+      KJ_FAIL_EXPECT("canceled error handler ran", e);
+    });
+
+    loop.run();
+    KJ_EXPECT(called);
+    KJ_EXPECT(capturesReleased);
+  }
+}
+
+KJ_TEST("thenSelfCancelable() continuation can replace its own promise and return another") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  bool replacementRan = false;
+  bool returnedPromiseCanceled = false;
+  Promise<void> promise = nullptr;
+  promise = kj::yield().thenSelfCancelable([&]() -> Promise<void> {
+    promise = kj::yield().thenSelfCancelable([&]() { replacementRan = true; });
+    return kj::yield().then([]() {
+      KJ_FAIL_EXPECT("returned promise ran after cancellation");
+    }).attach(kj::defer([&]() { returnedPromiseCanceled = true; }));
+  }).then([]() {
+    KJ_FAIL_EXPECT("canceled continuation ran");
+  }).eagerlyEvaluate(nullptr);
+
+  loop.run();
+  KJ_EXPECT(replacementRan);
+  KJ_EXPECT(returnedPromiseCanceled);
+}
+
+KJ_TEST("thenSelfCancelable() captures can replace the promise as they are destroyed") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  Promise<void> promise = nullptr;
+  bool replacementRan = false;
+  promise = kj::yield().thenSelfCancelable([guard = kj::defer([&]() {
+    promise = kj::yield().thenSelfCancelable([&]() { replacementRan = true; });
+  })]() {}).then([]() {
+    KJ_FAIL_EXPECT("canceled continuation ran");
+  }).eagerlyEvaluate(nullptr);
+
+  loop.run();
+  KJ_EXPECT(replacementRan);
+}
+
+KJ_TEST("thenSelfCancelable() logs an exception from canceled captures being destroyed") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  Promise<void> promise = nullptr;
+  KJ_EXPECT_LOG(ERROR, "capture destroyed after cancellation");
+  promise = kj::yield().thenSelfCancelable([&, guard = kj::defer([]() {
+    KJ_FAIL_REQUIRE("capture destroyed after cancellation");
+  })]() {
+    promise = nullptr;
+  });
+
+  loop.run();
+}
+
+KJ_TEST("thenSelfCancelable() logs an exception that arrives after cancellation during delivery") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  // In each case the promise is destroyed after the event has begun delivering its input but
+  // before either continuation could run, leaving nothing to receive the exception.
+  auto neverCalled = []() { KJ_FAIL_EXPECT("canceled continuation ran"); };
+  auto neverHandled = [](Exception&&) { KJ_FAIL_EXPECT("canceled error handler ran"); };
+  Promise<void> promise = nullptr;
+
+  {
+    // A lazy continuation ahead of thenSelfCancelable() destroys the promise, then throws.
+    KJ_EXPECT_LOG(ERROR, "thrown by earlier continuation");
+    promise = kj::yield().then([&]() {
+      promise = nullptr;
+      KJ_FAIL_REQUIRE("thrown by earlier continuation");
+    }).thenSelfCancelable(neverCalled, neverHandled);
+    loop.run();
+  }
+
+  {
+    // The input's attachment destroys the promise, then throws from its destructor.
+    KJ_EXPECT_LOG(ERROR, "thrown by input attachment");
+    promise = kj::yield().attach(kj::defer([&]() {
+      promise = nullptr;
+      KJ_FAIL_REQUIRE("thrown by input attachment");
+    })).thenSelfCancelable(neverCalled, neverHandled);
+    loop.run();
+  }
+
+  {
+    // The input was rejected, and its attachment destroys the promise before the error handler
+    // gets the exception.
+    KJ_EXPECT_LOG(ERROR, "input rejected");
+    promise = Promise<void>(KJ_EXCEPTION(FAILED, "input rejected")).attach(kj::defer([&]() {
+      promise = nullptr;
+    })).thenSelfCancelable(neverCalled, neverHandled);
+    loop.run();
+  }
+}
+
+KJ_TEST("thenSelfCancelable() cancellation destroys downstream attachments immediately") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  Promise<void> promise = nullptr;
+  bool attached = true;
+  bool called = false;
+  promise = kj::yield().thenSelfCancelable([&]() {
+    promise = nullptr;
+    KJ_EXPECT(!attached);
+    called = true;
+  }).attach(kj::defer([&]() { attached = false; }));
+
+  waitScope.poll();
+  KJ_EXPECT(called);
+}
+
+KJ_TEST("thenSelfCancelable() continuation does not run once its promise is destroyed") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  // The promise is destroyed either before the input is ready, or by the input's own attachment
+  // after the event has already started delivering the input.
+  for (bool beforeReady: {false, true}) {
+    auto paf = newPromiseAndFulfiller<void>();
+    bool inputDestroyed = false;
+    Promise<void> promise = nullptr;
+    promise = paf.promise.attach(kj::defer([&]() {
+      inputDestroyed = true;
+      promise = nullptr;
+    })).thenSelfCancelable([]() {
+      KJ_FAIL_EXPECT("canceled continuation ran");
+    });
+
+    if (beforeReady) {
+      promise = nullptr;
+      KJ_EXPECT(!paf.fulfiller->isWaiting());
+    } else {
+      paf.fulfiller->fulfill();
+    }
+
+    loop.run();
+    KJ_EXPECT(inputDestroyed);
+  }
+}
+
+KJ_TEST("thenSelfCancelable() cancellation disarms the event before destroying the input") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  // The input is ready, so the event is already queued when the promise is destroyed. An
+  // attachment that runs the event loop from its destructor must not find it there.
+  bool capturesReleased = false;
+  auto promise = kj::yield().attach(kj::defer([&]() {
+    loop.run();
+    KJ_EXPECT(!capturesReleased);
+  })).thenSelfCancelable([guard = kj::defer([&]() { capturesReleased = true; })]() {
+    KJ_FAIL_EXPECT("canceled continuation ran");
+  });
+
+  promise = nullptr;
+  KJ_EXPECT(capturesReleased);
+}
+
+KJ_TEST("thenSelfCancelable() continuation canceling one fork branch leaves the others") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  Promise<void> canceledBranch = nullptr;
+  auto fork = kj::yield().thenSelfCancelable([&]() {
+    canceledBranch = nullptr;
+    return 123;
+  }).fork();
+  canceledBranch = fork.addBranch().then([](int) {
+    KJ_FAIL_EXPECT("canceled branch ran");
+  }).eagerlyEvaluate(nullptr);
+
+  KJ_EXPECT(fork.addBranch().wait(waitScope) == 123);
+}
+
+KJ_TEST("thenSelfCancelable() continuation can reuse storage its promise was moved out of") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  Promise<int> slot = nullptr;
+  slot = kj::yield().thenSelfCancelable([&]() {
+    slot = Promise<int>(456);
+    return 123;
+  });
+
+  auto promise = kj::mv(slot);
+  KJ_EXPECT(promise.wait(waitScope) == 123);
+  KJ_EXPECT(slot.wait(waitScope) == 456);
+}
+
+KJ_TEST("thenSelfCancelable() can be traced while its continuation runs") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  auto countLines = [](StringPtr trace) {
+    uint lines = 0;
+    for (char c: trace) lines += c == '\n';
+    return lines;
+  };
+
+  Promise<void> promise = nullptr;
+  bool called = false;
+  promise = kj::yield().thenSelfCancelable([&]() {
+    // The input is gone by now, leaving this continuation and the one that follows it.
+    KJ_EXPECT(countLines(promise.trace()) == 2);
+    KJ_EXPECT(countLines(getAsyncTrace()) == 2);
+
+    // The event trace must stop at this continuation once its consumer is destroyed.
+    promise = nullptr;
+    KJ_EXPECT(countLines(getAsyncTrace()) == 1);
+    called = true;
+  }).then([]() {}).eagerlyEvaluate(nullptr);
+
+  loop.run();
+  KJ_EXPECT(called);
+}
+
 TEST(Async, Chain) {
   EventLoop loop;
   WaitScope waitScope(loop);

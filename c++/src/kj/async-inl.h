@@ -728,6 +728,163 @@ private:
 
 // -------------------------------------------------------------------
 
+class SelfCancelableTransformBase: public PromiseArenaMember, protected Event {
+  // An event that transforms the result of a PromiseNode as soon as it is ready, and that
+  // tolerates being canceled from within the transformation (implements `thenSelfCancelable()`).
+  //
+  // The consumer does not own this object directly. It owns `output`, a PromiseNode embedded in
+  // this object, and destroying `output` is what destroys the event. That indirection lets the
+  // event postpone its own destruction: if `output` is destroyed while fire() is on the stack,
+  // the event merely notes the cancellation and destroys itself when fire() is done.
+  //
+  // `output` reports no arena, so a node appended to it starts a new arena rather than joining
+  // the event's. A canceling continuation can therefore free everything downstream while the
+  // event, which holds that continuation, stays allocated.
+
+public:
+  SelfCancelableTransformBase(OwnPromiseNode&& input, ExceptionOrValue& resultRef,
+                         void* continuationTracePtr, SourceLocation location);
+
+  static OwnPromiseNode start(Own<SelfCancelableTransformBase, PromiseDisposer> self);
+  // Begins waiting for the input. Returns the output node, which now owns `self`.
+
+protected:
+  void listen();
+  // Begins waiting for the input.
+
+  void abandon();
+  // Called when nobody wants the result any longer. Destroys the event, unless fire() is on the
+  // stack, in which case fire() destroys the event before it returns.
+
+  void getInput(ExceptionOrValue& output);
+  // Takes the input's result and destroys the input. Call only from run().
+
+  void cancelInput();
+  // Destroys the input if it has not been consumed, making sure the event can no longer fire.
+  // The subclass destructor must call this, because the input may refer to objects that the
+  // subclass owns.
+
+  bool isCanceled() const { return state == CANCELED; }
+
+private:
+  class Output final: public PromiseNode {
+  public:
+    explicit Output(SelfCancelableTransformBase& self): self(self) {}
+
+    void destroy() override;
+    void onReady(Event* event) noexcept override { onReadyEvent.init(event); }
+    void get(ExceptionOrValue& output) noexcept override { self.getResult(output); }
+    void tracePromise(TraceBuilder& builder, bool stopAtNextEvent) override;
+
+    SelfCancelableTransformBase& self;
+    OnReadyEvent onReadyEvent;
+  };
+
+  enum State {
+    WAITING,
+    // fire() has not been called. Destroying `output` destroys the event.
+
+    FIRING,
+    // fire() is on the stack and `output` still exists.
+
+    CANCELED,
+    // `output` was destroyed during fire(), which destroys the event before returning.
+
+    COMPLETE
+    // The result is available to `output`. Destroying `output` destroys the event.
+  };
+
+  Output output{*this};
+  OwnPromiseNode input;
+  ExceptionOrValue& resultRef;
+  void* continuationTracePtr;
+  State state = WAITING;
+
+  virtual void run() = 0;
+  // Applies the transformation to the input and stores the result in `resultRef`. Must not
+  // throw. `output` may be destroyed at any point during the call.
+
+  virtual void getResult(ExceptionOrValue& output) = 0;
+  // Moves the stored result to `output`.
+
+  void fire() override;
+  void traceEvent(TraceBuilder& builder) override;
+};
+
+template <typename DepT, typename Func, typename ErrorFunc>
+class SelfCancelableTransform final: public SelfCancelableTransformBase {
+public:
+  SelfCancelableTransform(OwnPromiseNode&& input, Func&& func, ErrorFunc&& errorHandler,
+                     void* continuationTracePtr, SourceLocation location)
+      : SelfCancelableTransformBase(kj::mv(input), result, continuationTracePtr, location),
+        continuations(Continuations { kj::mv(func), kj::mv(errorHandler) }) {}
+
+  ~SelfCancelableTransform() noexcept(false) {
+    // As with TransformPromiseNode, the continuations may own objects that the input is using.
+    cancelInput();
+  }
+
+  void destroy() override { freePromise(this); }
+
+private:
+  typedef FixVoid<ReturnType<Func, DepT>> T;
+
+  struct Continuations {
+    Func func;
+    ErrorFunc errorHandler;
+  };
+
+  Maybe<Continuations> continuations;
+  // Present until run() has finished with them.
+
+  ExceptionOr<T> result;
+
+  void run() override {
+    KJ_TRY {
+      ExceptionOr<FixVoid<DepT>> depResult;
+      getInput(depResult);
+
+      // Getting the input's result runs any lazy continuations ahead of this one, and
+      // destroying the input runs its attachments' destructors. Either can cancel us.
+      if (isCanceled()) {
+        // Neither continuation runs, so pass any exception along for fire() to report.
+        KJ_IF_SOME(depException, depResult.exception) {
+          result.addException(kj::mv(depException));
+        }
+      } else KJ_IF_SOME(c, continuations) {
+        KJ_IF_SOME(depException, depResult.exception) {
+          if constexpr (isSameType<ErrorFunc, PropagateException>()) {
+            result.addException(kj::mv(depException));
+          } else {
+            result = ExceptionOr<T>(
+                MaybeVoidCaller<Exception, FixVoid<ReturnType<ErrorFunc, Exception>>>::apply(
+                    c.errorHandler, kj::mv(depException)));
+          }
+        } else KJ_IF_SOME(depValue, depResult.value) {
+          result = ExceptionOr<T>(
+              MaybeVoidCaller<FixVoid<DepT>, T>::apply(c.func, kj::mv(depValue)));
+        }
+      }
+    } KJ_CATCH(exception) {
+      result.addException(kj::mv(exception));
+    }
+
+    // Destroy the captures before returning to fire(), so that a capture's destructor has the
+    // same freedom to destroy `output` as the continuation itself.
+    KJ_TRY {
+      continuations = kj::none;
+    } KJ_CATCH(exception) {
+      result.addException(kj::mv(exception));
+    }
+  }
+
+  void getResult(ExceptionOrValue& output) override {
+    output.as<T>() = kj::mv(result);
+  }
+};
+
+// -------------------------------------------------------------------
+
 class ForkHubBase;
 using OwnForkHubBase = Own<ForkHubBase, ForkHubBase>;
 
@@ -1375,6 +1532,27 @@ PromiseForResult<Func, T> Promise<T>::then(Func&& func, ErrorFunc&& errorHandler
       _::PromiseDisposer::appendPromise<_::TransformPromiseNode<T, Func, ErrorFunc>>(
           kj::mv(node), kj::fwd<Func>(func), kj::fwd<ErrorFunc>(errorHandler),
           continuationTracePtr);
+  auto result = _::PromiseNode::to<_::ChainPromises<_::ReturnType<Func, T>>>(
+      _::maybeChain(kj::mv(intermediate), implicitCast<ResultT*>(nullptr), location));
+  return _::maybeReduce(kj::mv(result), false);
+}
+
+template <typename T>
+template <typename Func>
+PromiseForResult<Func, T> Promise<T>::thenSelfCancelable(Func func, SourceLocation location) {
+  return thenSelfCancelable(kj::mv(func), _::PropagateException(), location);
+}
+
+template <typename T>
+template <typename Func, typename ErrorFunc>
+PromiseForResult<Func, T> Promise<T>::thenSelfCancelable(Func func, ErrorFunc errorHandler,
+                                                    SourceLocation location) {
+  typedef _::FixVoid<_::ReturnType<Func, T>> ResultT;
+
+  void* continuationTracePtr = _::GetFunctorStartAddress<_::FixVoid<T>&&>::apply(func);
+  _::OwnPromiseNode intermediate = _::SelfCancelableTransformBase::start(
+      _::PromiseDisposer::appendPromise<_::SelfCancelableTransform<T, Func, ErrorFunc>>(
+          kj::mv(node), kj::mv(func), kj::mv(errorHandler), continuationTracePtr, location));
   auto result = _::PromiseNode::to<_::ChainPromises<_::ReturnType<Func, T>>>(
       _::maybeChain(kj::mv(intermediate), implicitCast<ResultT*>(nullptr), location));
   return _::maybeReduce(kj::mv(result), false);
