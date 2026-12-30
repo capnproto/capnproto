@@ -2546,7 +2546,8 @@ PromiseCrossThreadFulfillerPair<T> Executor::newPromiseAndCrossThreadFulfiller()
 
 namespace kj::_ {
 
-template <typename T, typename Allocator, bool unwindAware> class Coroutine;
+template <typename T, typename Allocator, bool unwindAware, bool selfCancelable = false>
+class Coroutine;
 
 template <typename T>
 concept NoWaitScope = !isSameType<Decay<T>, WaitScope>();
@@ -2627,6 +2628,10 @@ template <typename... Args>
 inline constexpr bool isUnwindAwareCoroutine =
     (isSameType<Decay<Args>, CoUnwindAware>() || ...);
 
+template <typename... Args>
+inline constexpr bool isSelfCancelableCoroutine =
+    (isSameType<Decay<Args>, CoSelfCancelable>() || ...);
+
 struct DefaultCoroutineAllocator: public CoroutineAllocator {
   // Default coroutine allocator.
   // Used when now allocator parameter is specified in coroutine declaration.
@@ -2675,7 +2680,7 @@ struct coroutine_traits<kj::Promise<T>, Args...> {
   // WaitScope member coroutines.
 
   using promise_type = kj::_::Coroutine<T, kj::_::CoroutineAllocator::AllocatorType<Args...>,
-      kj::_::isUnwindAwareCoroutine<Args...>>;
+      kj::_::isUnwindAwareCoroutine<Args...>, kj::_::isSelfCancelableCoroutine<Args...>>;
   // The C++ standard calls this the "promise type". This makes sense when thinking of coroutines
   // returning `std::future<T>`, since the coroutine implementation would be a wrapper around
   // a `std::promise<T>`. It's extremely confusing from a KJ perspective, however, so I call it
@@ -2793,6 +2798,70 @@ private:
   // to point to a DisposalResults on the stack so unhandled_exception() will have some place to
   // store unwind exceptions. We can't store them in this Coroutine, because we'll be destroyed once
   // coroutine.destroy() has returned. Our disposer then rethrows as needed.
+
+  friend class SelfCancelableCoroutineState;
+};
+
+class SelfCancelableCoroutineState {
+  // What a coroutine needs to remember in order to survive the destruction of its own promise.
+  // See SelfCancelableCoroutine.
+
+public:
+  void setResult(ExceptionOrValue& result) { this->result = &result; }
+
+  void beforeFire() { state = RUNNING; }
+
+  void afterFire(CoroutineBase& coroutine);
+  // Destroys the coroutine frame, and this object with it, if the promise was destroyed while
+  // the coroutine ran.
+
+  bool deferDestroy(CoroutineBase& coroutine);
+  // Called when the promise is destroyed. Returns true if the coroutine is running, in which
+  // case afterFire() will destroy the frame.
+
+private:
+  enum State {
+    SUSPENDED,
+    // fire() is not on the stack. Destroying the promise destroys the frame.
+
+    RUNNING,
+    // fire() is on the stack and the promise still exists.
+
+    CANCELED
+    // The promise was destroyed during fire(), which destroys the frame before returning.
+  };
+
+  State state = SUSPENDED;
+  ExceptionOrValue* result = nullptr;
+};
+
+template <typename Base>
+class SelfCancelableCoroutine: public Base {
+  // Base of coroutines that take a `kj::CoSelfCancelable` parameter, layered over whichever base
+  // the coroutine would otherwise have. If the coroutine's promise is destroyed while the coroutine
+  // is running on the event loop, this notes the cancellation and destroys the coroutine frame once
+  // the coroutine next suspends or finishes.
+
+public:
+  using Base::Base;
+
+  void destroy() override {
+    if (!selfCancel.deferDestroy(*this)) Base::destroy();
+  }
+
+protected:
+  void fire() override {
+    selfCancel.beforeFire();
+    Base::fire();
+    selfCancel.afterFire(*this);
+  }
+
+  void setResult(ExceptionOrValue& result) { selfCancel.setResult(result); }
+  // Tells the base where the coroutine's result lives. The implementation object's constructor
+  // must call this.
+
+private:
+  SelfCancelableCoroutineState selfCancel;
 };
 
 class UnwindAwareCoroutineBase: public CoroutineBase {
@@ -2817,13 +2886,19 @@ private:
   uint uncaughtCountAtEntry = UnwindDetector::uncaughtExceptionCount();
 };
 
-template <bool unwindAware>
+template <bool unwindAware, bool selfCancelable = false>
 struct CoroutineBaseFor_ { using Type = CoroutineBase; };
 template <>
-struct CoroutineBaseFor_<true> { using Type = UnwindAwareCoroutineBase; };
+struct CoroutineBaseFor_<true, false> { using Type = UnwindAwareCoroutineBase; };
+template <>
+struct CoroutineBaseFor_<false, true> { using Type = SelfCancelableCoroutine<CoroutineBase>; };
+template <>
+struct CoroutineBaseFor_<true, true> {
+  using Type = SelfCancelableCoroutine<UnwindAwareCoroutineBase>;
+};
 
-template <bool unwindAware>
-using CoroutineBaseFor = typename CoroutineBaseFor_<unwindAware>::Type;
+template <bool unwindAware, bool selfCancelable = false>
+using CoroutineBaseFor = typename CoroutineBaseFor_<unwindAware, selfCancelable>::Type;
 
 template <bool unwindAware>
 struct InvocationFor_ { using Type = CoInvocation; };
@@ -2854,9 +2929,10 @@ class PromiseAwaiter;
 template <typename T>
 class ForkedPromiseAwaiter;
 
-template <typename T, typename Allocator, bool unwindAware>
-class Coroutine final: public CoroutineBaseFor<unwindAware>,
-                       public CoroutineMixin<Coroutine<T, Allocator, unwindAware>, T> {
+template <typename T, typename Allocator, bool unwindAware, bool selfCancelable>
+class Coroutine final
+    : public CoroutineBaseFor<unwindAware, selfCancelable>,
+      public CoroutineMixin<Coroutine<T, Allocator, unwindAware, selfCancelable>, T> {
   // The standard calls this the `promise_type` object. We can call this the "coroutine
   // implementation object" since the word promise means different things in KJ and std styles. This
   // is where we implement how a `kj::Promise<T>` is returned from a coroutine, and how that promise
@@ -2866,12 +2942,14 @@ class Coroutine final: public CoroutineBaseFor<unwindAware>,
   // without any overhead. See `CoroutineAllocator` for more details.
 
 public:
-  using Handle = stdcoro::coroutine_handle<Coroutine<T, Allocator, unwindAware>>;
+  using Handle = stdcoro::coroutine_handle<Coroutine<T, Allocator, unwindAware, selfCancelable>>;
 
   Coroutine(SourceLocation location = {}): Coroutine(Handle::from_promise(*this), location) {}
 
   Coroutine(stdcoro::coroutine_handle<> handle, SourceLocation location = {})
-      : CoroutineBaseFor<unwindAware>(handle, location) {}
+      : CoroutineBaseFor<unwindAware, selfCancelable>(handle, location) {
+    if constexpr (selfCancelable) this->setResult(result);
+  }
 
   Promise<T> get_return_object() {
     // Called after coroutine frame construction and before initial_suspend() to create the

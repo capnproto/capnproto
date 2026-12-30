@@ -759,6 +759,25 @@ struct CoUnwindAware {};
 // parameter of this type to coroutines which use CoUnwindAwareInvocation::isUnwinding() or
 // scopeOutcome().
 
+struct CoSelfCancelable {};
+// Opts a coroutine in to surviving the destruction of its own promise. Add a defaulted parameter
+// of this type to a coroutine whose body may destroy the promise the coroutine returned, for
+// instance by destroying the object which holds it:
+//
+//     kj::Promise<void> Connection::run(kj::CoSelfCancelable = {}) {
+//       co_await stream.whenClosed();
+//       server.remove(*this);  // Destroys `*this`, including the promise for run().
+//     }
+//
+// Normally that is illegal. In a self-cancelable coroutine, a promise destroyed from within the
+// body cancels the coroutine at its next `co_await` or `co_return` instead of immediately. The body
+// keeps running until then, its locals are destroyed at that point, a value it returns is
+// discarded, and an exception it throws is logged. The body must not use anything that was
+// destroyed along with the promise.
+//
+// This covers code running in the coroutine body on the event loop. It does not cover the part
+// of the body before the first `co_await`, which runs in the caller, before the promise exists.
+
 namespace _ {
 class CoroutineBase;
 class UnwindAwareCoroutineBase;

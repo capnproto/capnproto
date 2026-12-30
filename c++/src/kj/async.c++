@@ -3397,6 +3397,38 @@ void UnwindAwareCoroutineBase::fire() {
   CoroutineBase::fire();
 }
 
+void SelfCancelableCoroutineState::afterFire(CoroutineBase& coroutine) {
+  if (state == CANCELED) {
+    // The coroutine is suspended again, at a `co_await` or at its end, so its frame can be
+    // destroyed now. Nobody is left to receive an exception it may have ended with.
+    KJ_IF_SOME(exception, result->exception) {
+      KJ_LOG(ERROR, "canceled self-cancelable coroutine discarded an exception", exception);
+    }
+    coroutine.permitSelfDestruction();
+    KJ_TRY {
+      coroutine.CoroutineBase::destroy();
+    } KJ_CATCH(exception) {
+      KJ_LOG(ERROR, "exception destroying canceled self-cancelable coroutine", exception);
+    }
+  } else {
+    state = SUSPENDED;
+  }
+}
+
+bool SelfCancelableCoroutineState::deferDestroy(CoroutineBase& coroutine) {
+  if (state != RUNNING) return false;
+
+  // The coroutine body is on the stack, so afterFire() has to destroy the frame. Forget the
+  // consumer's event, since the consumer is about to be destroyed.
+  state = CANCELED;
+  coroutine.onReadyEvent.init(nullptr);
+
+  // An awaiter only skips suspension for a coroutine that has suspended before. Make the next
+  // `co_await` suspend even if the promise it awaits is ready.
+  coroutine.hasSuspendedAtLeastOnce = false;
+  return true;
+}
+
 void CoroutineBase::traceEvent(TraceBuilder& builder) {
   KJ_IF_SOME(promise, promiseNodeForTrace) {
     promise->tracePromise(builder, true);

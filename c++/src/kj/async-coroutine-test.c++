@@ -1398,5 +1398,185 @@ KJ_TEST("KJ_DEFER sees failure before an outer coroutine scope catches the excep
 }
 #endif  // !(__GNUC__ && !__clang__)
 
+// =======================================================================================
+// CoSelfCancelable
+
+struct SelfCancelableTestState {
+  Maybe<Promise<void>> task;
+  Vector<StringPtr> log;
+
+  String joined() { return strArray(log, ","); }
+};
+
+KJ_TEST("CoSelfCancelable defers a coroutine's self-cancellation to its next co_await") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  for (bool nextIsReady: {false, true}) {
+    SelfCancelableTestState state;
+    auto start = newPromiseAndFulfiller<void>();
+    auto next = newPromiseAndFulfiller<void>();
+    if (nextIsReady) next.fulfiller->fulfill();
+
+    state.task = [](SelfCancelableTestState& state, Promise<void> start, Promise<void> next,
+                    CoSelfCancelable = {}) -> Promise<void> {
+      KJ_DEFER(state.log.add("unwound"));
+      co_await start;
+      state.task = kj::none;
+      state.log.add("still running");
+      co_await next;
+      state.log.add("resumed");
+    }(state, kj::mv(start.promise), kj::mv(next.promise));
+
+    start.fulfiller->fulfill();
+    KJ_EXPECT(state.log.empty());
+    loop.run();
+    KJ_EXPECT(state.joined() == "still running,unwound", state.joined());
+    KJ_EXPECT(!next.fulfiller->isWaiting());
+  }
+}
+
+KJ_TEST("CoSelfCancelable discards the result of a coroutine that canceled itself") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  for (bool fail: {false, true}) {
+    SelfCancelableTestState state;
+    state.task = [](SelfCancelableTestState& state, bool fail,
+                    CoSelfCancelable = {}) -> Promise<int> {
+      KJ_DEFER(state.log.add("unwound"));
+      co_await yield();
+      state.task = kj::none;
+      state.log.add("still running");
+      if (fail) KJ_FAIL_ASSERT("thrown after cancellation");
+      co_return 123;
+    }(state, fail).then([](int) {
+      KJ_FAIL_EXPECT("continuation of a canceled coroutine ran");
+    });
+
+    if (fail) {
+      KJ_EXPECT_LOG(ERROR, "thrown after cancellation");
+      loop.run();
+    } else {
+      loop.run();
+    }
+    KJ_EXPECT(state.joined() == "still running,unwound", state.joined());
+  }
+}
+
+KJ_TEST("CoSelfCancelable coroutine behaves normally when nothing destroys its promise") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  auto coro = [](CoSelfCancelable = {}) -> Promise<int> {
+    co_await yield();
+    int value = co_await Promise<int>(100);
+    co_await yield();
+    co_return value + 23;
+  };
+  KJ_EXPECT(coro().wait(waitScope) == 123);
+
+  // Cancellation while suspended is as immediate as for any coroutine.
+  SelfCancelableTestState state;
+  state.task = [](SelfCancelableTestState& state, CoSelfCancelable = {}) -> Promise<void> {
+    KJ_DEFER(state.log.add("unwound"));
+    co_await Promise<void>(NEVER_DONE);
+  }(state);
+  loop.run();
+  KJ_EXPECT(state.log.empty());
+  state.task = kj::none;
+  KJ_EXPECT(state.joined() == "unwound", state.joined());
+}
+
+KJ_TEST("CoSelfCancelable coroutine can cancel an ordinary coroutine that is awaiting it") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  SelfCancelableTestState state;
+  auto inner = [](SelfCancelableTestState& state, CoSelfCancelable = {}) -> Promise<void> {
+    KJ_DEFER(state.log.add("inner unwound"));
+    co_await yield();
+    state.task = kj::none;
+    state.log.add("inner still running");
+  };
+  state.task = [](SelfCancelableTestState& state, Promise<void> inner) -> Promise<void> {
+    KJ_DEFER(state.log.add("outer unwound"));
+    co_await inner;
+    state.log.add("outer resumed");
+  }(state, inner(state));
+
+  loop.run();
+  KJ_EXPECT(state.joined() == "outer unwound,inner still running,inner unwound", state.joined());
+}
+
+KJ_TEST("CoSelfCancelable coroutine in a TaskSlot can replace itself or destroy the slot") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  struct Owner {
+    TaskSlot task;
+    Vector<StringPtr> log;
+  };
+
+  for (bool destroy: {false, true}) {
+    auto owner = kj::heap<Owner>();
+    Vector<StringPtr> log;
+
+    auto run = [](Own<Owner>& owner, Vector<StringPtr>& log, bool destroy,
+                  CoSelfCancelable = {}) -> Promise<void> {
+      KJ_DEFER(log.add("unwound"));
+      co_await yield();
+      if (destroy) {
+        owner = nullptr;
+      } else {
+        owner->task.replace(yield()).then([&log]() { log.add("successor ran"); })
+            .catchAndLogExceptions();
+      }
+      log.add("still running");
+      co_await yield();
+      log.add("resumed");
+    };
+    owner->task.start(run(owner, log, destroy))
+        .then([]() { KJ_FAIL_EXPECT("canceled task delivered"); })
+        .catchAndLogExceptions();
+
+    loop.run();
+    auto expected = destroy ? "still running,unwound"_kj
+                            : "still running,unwound,successor ran"_kj;
+    KJ_EXPECT(strArray(log, ",") == expected, strArray(log, ","));
+  }
+}
+
+#if !(__GNUC__ && !__clang__)
+KJ_TEST("CoSelfCancelable combines with CoUnwindAware") {
+  EventLoop loop;
+  WaitScope waitScope(loop);
+
+  for (bool fail: {false, true}) {
+    SelfCancelableTestState state;
+    state.task = [](SelfCancelableTestState& state, bool fail, CoSelfCancelable = {},
+                    CoUnwindAware = {}) -> Promise<void> {
+      auto invocation = KJ_CO_MAGIC CURRENT_INVOCATION;
+      KJ_DEFER(state.log.add(describe(invocation.scopeOutcome())));
+      co_await yield();
+      state.task = kj::none;
+      state.log.add("still running");
+      if (fail) KJ_FAIL_ASSERT("thrown after cancellation");
+      co_await yield();
+      state.log.add("resumed");
+    }(state, fail);
+
+    if (fail) {
+      KJ_EXPECT_LOG(ERROR, "thrown after cancellation");
+      loop.run();
+      KJ_EXPECT(state.joined() == "still running,FAILURE", state.joined());
+    } else {
+      loop.run();
+      KJ_EXPECT(state.joined() == "still running,CANCELED", state.joined());
+    }
+  }
+}
+#endif  // !(__GNUC__ && !__clang__)
+
 }  // namespace
 }  // namespace kj
