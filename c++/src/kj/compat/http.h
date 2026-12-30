@@ -1007,6 +1007,19 @@ public:
   // the body. This will trigger use of the `Content-Length` connection header. Otherwise,
   // `Transfer-Encoding: chunked` will be used.
 
+  virtual kj::Promise<Response> requestWithBody(
+      HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+      kj::Own<kj::AsyncInputStream> body);
+  // Like request(), but takes the body as a stream to read from rather than returning one to write
+  // to. This lets an implementation send a body that is already available along with the request,
+  // which request() can't do because the caller only writes the body after request() returns.
+  //
+  // `body->tryGetLength()` takes the place of `expectedBodySize`. The body may still be read after
+  // the response has started, until the response body is dropped.
+  //
+  // The default implementation calls request() and pumps `body` to the stream it returns. If the
+  // body fails or ends early before the response starts, the returned promise rejects.
+
   struct WebSocketResponse {
     WebSocketResponse(uint statusCode, kj::StringPtr statusText, const HttpHeaders* headers,
                       kj::OneOf<kj::Own<kj::AsyncInputStream>, kj::Own<WebSocket>> webSocketOrBody)
