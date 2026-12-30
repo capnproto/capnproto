@@ -710,6 +710,24 @@ public:
 
     rpcRequest.setContext(revocableContext.getClient());
 
+    auto size = metadata.getBodySize();
+    if (maybeRequestBody != kj::none && size.isFixed() &&
+        size.getFixed() <= MAX_INLINE_BODY_SIZE) {
+      // Allocate last so truncate() can reclaim the space if we end up streaming.
+      auto buffer = metadata.initInlineBody(size.getFixed());
+      KJ_IF_SOME(n, requestBody.tryReadSync(buffer, buffer.size())) {
+        // A forwarding server would stream the prefix and could leave the next hop waiting
+        // for the rest. Fail before sending anything instead.
+        if (n < buffer.size()) {
+          kj::throwException(KJ_EXCEPTION(DISCONNECTED,
+              "request body ended before its declared size", n, buffer.size()));
+        }
+        maybeRequestBody = kj::none;
+      } else {
+        metadata.disownInlineBody().truncate(0);
+      }
+    }
+
     auto pipeline = rpcRequest.send();
 
     // Make sure the request message isn't pinned into memory through the co_await below.

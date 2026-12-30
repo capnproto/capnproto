@@ -2091,7 +2091,7 @@ KJ_TEST("HTTP-over-Cap'n-Proto retains an unread inline body during client disco
   KJ_EXPECT(sink.checked);
 }
 
-KJ_TEST("HTTP-over-Cap'n-Proto forwards an inline request body over a streamed hop") {
+KJ_TEST("HTTP-over-Cap'n-Proto forwards an inline request body") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
   ByteStreamFactory streams;
@@ -2101,8 +2101,9 @@ KJ_TEST("HTTP-over-Cap'n-Proto forwards an inline request body over a streamed h
 
   for (auto delivered: {"foobar"_kjb, "foo"_kjb}) {
     KJ_CONTEXT(delivered.size());
-    // The intermediary streams the available bytes before seeing premature EOF. The last
-    // server can respond after reading just the prefix, without waiting for the missing bytes.
+    // The intermediary forwards a complete body inline. It streams what there is of a truncated
+    // one before seeing premature EOF, so the last server can respond after reading just the
+    // prefix, without waiting for the missing bytes.
     auto received = kj::heapArray<byte>(delivered.size());
     auto origin = factory.kjToCapnp(kj::heap<CustomBodyHandlerService>(*table,
         [&](kj::AsyncInputStream& body) {
@@ -2328,6 +2329,413 @@ KJ_TEST("HTTP-over-Cap'n-Proto InlineRequestBodyStream semantics and edge cases"
         });
     promise.wait(waitScope);
   }
+}
+
+class RecordingHttpService final: public capnp::HttpService::Server {
+  // Records the order in which its calls arrive, and how the body of the last request arrived:
+  // inside request(), or through the stream that request() returned. Responds 200 with no body
+  // once it has the whole request body. Of a request whose URL does not start with a slash, it
+  // only records the place among the calls.
+
+public:
+  explicit RecordingHttpService(ByteStreamFactory& streamFactory): streamFactory(streamFactory) {}
+
+  kj::Vector<kj::String> calls;
+  // The URL of each request.
+
+  bool received = false;
+  kj::Maybe<uint64_t> declaredSize;
+  kj::Maybe<kj::String> inlineBody;
+  kj::Maybe<kj::String> streamedBody;
+
+  kj::Vector<kj::String> inlineBodies;
+  kj::Vector<kj::String> streamedBodies;
+  // Of all requests, as "<url>=<body>": those that arrived inside request(), in the order in
+  // which the requests arrived, and those that arrived through the stream.
+
+  kj::Promise<void> request(RequestContext context) override {
+    auto request = context.getParams().getRequest();
+    calls.add(kj::str(request.getUrl()));
+    if (!request.getUrl().startsWith("/")) {
+      auto response = context.getParams().getContext().startResponseRequest();
+      response.getResponse().setStatusCode(200);
+      response.getResponse().getBodySize().setFixed(0);
+      co_await response.send();
+      co_return;
+    }
+    received = true;
+    declaredSize = kj::none;
+    if (request.getBodySize().isFixed()) {
+      declaredSize = request.getBodySize().getFixed();
+    }
+    inlineBody = kj::none;
+    streamedBody = kj::none;
+    if (request.hasInlineBody()) {
+      inlineBody = kj::str(request.getInlineBody().asChars());
+      inlineBodies.add(kj::str(request.getUrl(), "=", request.getInlineBody().asChars()));
+    } else if (declaredSize.orDefault(1) != 0) {
+      auto pipe = kj::newOneWayPipe();
+      auto cap = streamFactory.kjToCapnp(kj::mv(pipe.out));
+      PipelineBuilder<RequestResults> pipeline;
+      pipeline.setRequestBody(kj::cp(cap));
+      context.setPipeline(pipeline.build());
+      context.getResults().setRequestBody(kj::mv(cap));
+      auto url = kj::str(request.getUrl());
+      auto body = co_await pipe.in->readAllText();
+      streamedBodies.add(kj::str(url, "=", body));
+      streamedBody = kj::mv(body);
+    }
+
+    auto response = context.getParams().getContext().startResponseRequest();
+    response.getResponse().setStatusCode(200);
+    response.getResponse().getBodySize().setFixed(0);
+    co_await response.send();
+  }
+
+private:
+  ByteStreamFactory& streamFactory;
+};
+
+class ScriptedBody final: public kj::AsyncInputStream {
+  // A request body of a declared length whose synchronous reads do what the test tells them to.
+  // Reads that wait work, except on a stream that fails.
+
+public:
+  enum SyncRead { READY, NEVER, FAILS };
+
+  ScriptedBody(uint64_t declaredLength, kj::StringPtr content, SyncRead syncRead)
+      : declaredLength(declaredLength), content(content.asBytes()), syncRead(syncRead) {}
+
+  uint asyncReads = 0;
+
+  kj::Maybe<size_t> tryReadSync(kj::ArrayPtr<byte> buffer, size_t minBytes) override {
+    switch (syncRead) {
+      case READY: return readNow(buffer);
+      case NEVER: return kj::none;
+      case FAILS: break;
+    }
+    KJ_FAIL_REQUIRE("the body's stream failed");
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    ++asyncReads;
+    if (syncRead == FAILS) {
+      return KJ_EXCEPTION(FAILED, "the body's stream failed");
+    }
+    return readNow(kj::arrayPtr(reinterpret_cast<byte*>(buffer), maxBytes));
+  }
+
+  kj::Maybe<uint64_t> tryGetLength() override {
+    return declaredLength;
+  }
+
+private:
+  uint64_t declaredLength;
+  kj::ArrayPtr<const byte> content;  // what has not been read yet
+  SyncRead syncRead;
+
+  size_t readNow(kj::ArrayPtr<byte> buffer) {
+    size_t n = kj::min(buffer.size(), content.size());
+    buffer.write(content.first(n));
+    content = content.slice(n, content.size());
+    return n;
+  }
+};
+
+class DiscardingResponse final: public kj::HttpService::Response {
+public:
+  kj::Own<kj::AsyncOutputStream> send(
+      uint statusCode, kj::StringPtr statusText, const kj::HttpHeaders& headers,
+      kj::Maybe<uint64_t> expectedBodySize) override {
+    return kj::heap<kj::NullStream>();
+  }
+
+  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+    KJ_UNIMPLEMENTED("test");
+  }
+};
+
+struct SentRequestTest {
+  // Requests made on capnpToKj() itself to a RecordingHttpService, each with the body stream
+  // that the test gives it.
+
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope;
+  ByteStreamFactory streamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory factory;
+  kj::Own<kj::HttpHeaderTable> headerTable;
+  kj::HttpHeaders headers;
+  RecordingHttpService* recorded = nullptr;
+  // Keeps `recorded` alive.
+  capnp::HttpService::Client server = nullptr;
+  kj::Own<kj::HttpService> service;
+  kj::NullStream noBody;
+  DiscardingResponse response;
+  kj::Vector<kj::Promise<void>> marks;
+
+  SentRequestTest()
+      : waitScope(eventLoop),
+        factory(streamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL),
+        headerTable(tableBuilder.build()), headers(*headerTable) {
+    auto recording = kj::heap<RecordingHttpService>(streamFactory);
+    recorded = recording;
+    server = kj::mv(recording);
+    service = factory.capnpToKj(server);
+  }
+
+  kj::Promise<void> post(kj::StringPtr url, kj::AsyncInputStream& body) {
+    return service->request(kj::HttpMethod::POST, url, headers, body, response);
+  }
+
+  kj::Promise<void> get(kj::StringPtr url) {
+    return service->request(kj::HttpMethod::GET, url, headers, noBody, response);
+  }
+
+  void mark(kj::StringPtr name) {
+    // Makes a call on the server itself, now. The server receives calls in the order in which
+    // they were made, so order() shows which requests had been sent by this point.
+
+    auto req = server.requestRequest();
+    auto httpReq = req.initRequest();
+    httpReq.setMethod(capnp::HttpMethod::GET);
+    httpReq.setUrl(name);
+    httpReq.getBodySize().setFixed(0);
+    req.setContext(kj::heap<RecordingClientRequestContext>(streamFactory));
+    marks.add(req.send().ignoreResult().eagerlyEvaluate(nullptr));
+  }
+
+  kj::String order() {
+    // The URLs of the requests and the names of the marks, in the order in which their calls
+    // were made.
+
+    for (auto& mark: marks) {
+      mark.wait(waitScope);
+    }
+    marks.clear();
+    return kj::strArray(recorded->calls, " ");
+  }
+};
+
+KJ_TEST("HTTP-over-Cap'n-Proto client sends a request body that is readable at once without "
+        "waiting") {
+  SentRequestTest test;
+  auto pipe = kj::newOneWayPipe(uint64_t(6));
+  auto write = pipe.out->write("foobar"_kjb).eagerlyEvaluate(nullptr);
+  auto done = test.post("/", *pipe.in);
+  test.mark("sent");
+
+  done.wait(test.waitScope);
+  write.wait(test.waitScope);
+  KJ_EXPECT(test.recorded->declaredSize == uint64_t(6));
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+  KJ_EXPECT(test.recorded->streamedBody == kj::none);
+  KJ_EXPECT(test.order() == "/ sent");
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client streams a request body that is not readable at once") {
+  // The request is sent as it is made, so a call made after it can't overtake it.
+  {
+    SentRequestTest test;
+    auto pipe = kj::newOneWayPipe(uint64_t(6));
+    auto done = test.post("/", *pipe.in);
+    test.mark("sent");
+    auto write = pipe.out->write("foobar"_kjb).eagerlyEvaluate(nullptr);
+
+    done.wait(test.waitScope);
+    write.wait(test.waitScope);
+    KJ_EXPECT(test.recorded->declaredSize == uint64_t(6));
+    KJ_EXPECT(test.recorded->inlineBody == kj::none);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->streamedBody) == "foobar");
+    KJ_EXPECT(test.order() == "/ sent");
+  }
+
+  // Only part of the body is there. None of it may be lost.
+  {
+    SentRequestTest test;
+    auto pipe = kj::newOneWayPipe(uint64_t(6));
+    auto first = pipe.out->write("foo"_kjb).eagerlyEvaluate(nullptr);
+    auto done = test.post("/", *pipe.in);
+    test.mark("sent");
+    first.wait(test.waitScope);
+    auto rest = pipe.out->write("bar"_kjb).eagerlyEvaluate(nullptr);
+
+    done.wait(test.waitScope);
+    rest.wait(test.waitScope);
+    KJ_EXPECT(test.recorded->inlineBody == kj::none);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->streamedBody) == "foobar");
+    KJ_EXPECT(test.order() == "/ sent");
+  }
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client only sends request bodies up to the size limit inline") {
+  constexpr auto LIMIT = HttpOverCapnpFactory::MAX_INLINE_BODY_SIZE;
+  for (auto size: {LIMIT, LIMIT + 1}) {
+    KJ_CONTEXT(size);
+    SentRequestTest test;
+    auto content = kj::str(kj::repeat('x', size));
+    ScriptedBody body(size, content, ScriptedBody::READY);
+    test.post("/", body).wait(test.waitScope);
+
+    auto& expected = size == LIMIT ? test.recorded->inlineBody : test.recorded->streamedBody;
+    auto& other = size == LIMIT ? test.recorded->streamedBody : test.recorded->inlineBody;
+    KJ_EXPECT(KJ_ASSERT_NONNULL(expected) == content);
+    KJ_EXPECT(other == kj::none);
+  }
+
+  // A body of unknown size is streamed, even if all of it is there.
+  SentRequestTest test;
+  auto pipe = kj::newOneWayPipe();
+  auto write = pipe.out->write("foobar"_kjb).then([&]() { pipe.out = nullptr; })
+      .eagerlyEvaluate(nullptr);
+  test.post("/", *pipe.in).wait(test.waitScope);
+  write.wait(test.waitScope);
+  KJ_EXPECT(test.recorded->declaredSize == kj::none);
+  KJ_EXPECT(test.recorded->inlineBody == kj::none);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->streamedBody) == "foobar");
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client fails a request whose body ends early without sending it") {
+  SentRequestTest test;
+  ScriptedBody body(6, "foo", ScriptedBody::READY);
+  auto done = test.post("/a", body);
+  test.mark("sent");
+
+  KJ_EXPECT_THROW(DISCONNECTED, done.wait(test.waitScope));
+  KJ_EXPECT(body.asyncReads == 0);
+  KJ_EXPECT(test.order() == "sent");
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client sends nothing for a request body whose stream has failed") {
+  SentRequestTest test;
+  ScriptedBody body(6, "foobar", ScriptedBody::FAILS);
+  auto done = test.post("/", body);
+  test.mark("sent");
+
+  KJ_EXPECT_THROW(FAILED, done.wait(test.waitScope));
+  KJ_EXPECT(test.order() == "sent");
+  KJ_EXPECT(body.asyncReads == 0);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client sends a body inline if all of it arrived with the head") {
+  SentRequestTest test;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  kj::HttpServer http(timer, *test.headerTable, *test.service);
+  auto pipe = kj::newTwoWayPipe();
+  auto listenTask = http.listenHttp(kj::mv(pipe.ends[0])).eagerlyEvaluate(nullptr);
+  auto& connection = *pipe.ends[1];
+
+  auto send = [&](kj::StringPtr text) {
+    return connection.write(text.asBytes()).eagerlyEvaluate(nullptr);
+  };
+  auto expectResponse = [&]() {
+    auto expected = "HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n"_kj;
+    auto received = kj::heapArray<char>(expected.size());
+    connection.read(received.asBytes()).wait(test.waitScope);
+    KJ_EXPECT(received == expected.asArray(), received);
+  };
+
+  // All of the body arrives with the head, as most small requests do, and so does the next request,
+  // which must not be taken for more of the body.
+  auto whole = send("POST /a HTTP/1.1\r\nContent-Length: 6\r\n\r\nfoobar"
+                    "POST /b HTTP/1.1\r\nContent-Length: 3\r\n\r\nbaz"_kj);
+  expectResponse();
+  expectResponse();
+  whole.wait(test.waitScope);
+  KJ_EXPECT(kj::strArray(test.recorded->inlineBodies, " ") == "/a=foobar /b=baz");
+  KJ_EXPECT(test.recorded->streamedBodies.empty());
+  test.recorded->inlineBodies.clear();
+
+  // Half of the body arrives with the head, so the request is sent without it and it is streamed.
+  auto first = send("POST /c HTTP/1.1\r\nContent-Length: 6\r\n\r\nfoo"_kj);
+  first.wait(test.waitScope);
+  test.waitScope.poll();
+  auto rest = send("bar"_kj);
+  expectResponse();
+  rest.wait(test.waitScope);
+  KJ_EXPECT(test.recorded->inlineBodies.empty());
+  KJ_EXPECT(kj::strArray(test.recorded->streamedBodies, " ") == "/c=foobar");
+
+  // All of the body arrives with the head, but it does not fit in the server's buffer, so it has
+  // not all been read with it.
+  auto big = kj::str(kj::repeat('x', 8000));
+  auto request = kj::str("POST /d HTTP/1.1\r\nContent-Length: 8000\r\n\r\n", big);
+  auto large = send(request);
+  expectResponse();
+  large.wait(test.waitScope);
+  KJ_EXPECT(test.recorded->inlineBodies.empty());
+  KJ_EXPECT(test.recorded->streamedBodies.back() == kj::str("/d=", big));
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto intermediary forwards a complete inline request body inline") {
+  SentRequestTest test;
+  auto proxy = test.factory.kjToCapnp(kj::mv(test.service));
+  auto req = proxy.requestRequest();
+  auto meta = req.initRequest();
+  meta.setMethod(capnp::HttpMethod::POST);
+  meta.setUrl("/");
+  meta.getBodySize().setFixed(6);
+  meta.setInlineBody("foobar"_kjb);
+  req.setContext(kj::heap<NoopClientCtx>());
+  req.send().wait(test.waitScope);
+
+  KJ_EXPECT(test.recorded->declaredSize == uint64_t(6));
+  KJ_EXPECT(KJ_ASSERT_NONNULL(test.recorded->inlineBody) == "foobar");
+  KJ_EXPECT(test.recorded->streamedBody == kj::none);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client sends no space for a request body that it streams") {
+  // The body is read straight into the call. When that fails, the space has to be given back:
+  // clearing the field alone would still send it.
+  kj::EventLoop eventLoop;
+  kj::WaitScope waitScope(eventLoop);
+  ByteStreamFactory streamFactory;
+  kj::HttpHeaderTable::Builder tableBuilder;
+  HttpOverCapnpFactory factory(streamFactory, tableBuilder, TEST_PEER_OPTIMIZATION_LEVEL);
+  auto headerTable = tableBuilder.build();
+  kj::HttpHeaders headers(*headerTable);
+
+  auto pipe = kj::newTwoWayPipe();
+  TwoPartyClient rpc(*pipe.ends[0]);
+  auto service = factory.capnpToKj(rpc.bootstrap().castAs<capnp::HttpService>());
+
+  // The Bootstrap message is already queued.
+  auto sizeBefore = rpc.getCurrentQueueSize();
+  auto countBefore = rpc.getCurrentQueueCount();
+
+  constexpr auto limit = HttpOverCapnpFactory::MAX_INLINE_BODY_SIZE;
+  ScriptedBody body(limit, "", ScriptedBody::NEVER);
+  DiscardingResponse response;
+  auto done = service->request(kj::HttpMethod::POST, "/", headers, body, response);
+
+  KJ_ASSERT(rpc.getCurrentQueueCount() == countBefore + 1);
+  auto callSize = rpc.getCurrentQueueSize() - sizeBefore;
+  KJ_EXPECT(callSize < limit, callSize);
+}
+
+KJ_TEST("HTTP-over-Cap'n-Proto client sends the body of HttpClient::requestWithBody() inline") {
+  SentRequestTest test;
+  auto client = kj::newHttpClient(*test.service);
+  auto expectOk = [&](kj::Promise<kj::HttpClient::Response> promise) {
+    KJ_EXPECT(promise.wait(test.waitScope).statusCode == 200);
+  };
+
+  auto a = client->requestWithBody(kj::HttpMethod::POST, "/a", test.headers,
+      kj::heap<ScriptedBody>(6, "foobar", ScriptedBody::READY));
+  // request() only takes the body once it has started the request, so this one is streamed.
+  auto b = client->request(kj::HttpMethod::POST, "/b", test.headers, uint64_t(6));
+  auto write = b.body->write("foobar"_kjb).eagerlyEvaluate(nullptr);
+  auto c = client->requestWithBody(kj::HttpMethod::POST, "/c", test.headers,
+      kj::heap<ScriptedBody>(6, "foobar", ScriptedBody::NEVER));
+  test.mark("sent");
+
+  expectOk(kj::mv(a));
+  expectOk(kj::mv(b.response));
+  expectOk(kj::mv(c));
+  write.wait(test.waitScope);
+  KJ_EXPECT(kj::strArray(test.recorded->inlineBodies, " ") == "/a=foobar");
+  KJ_EXPECT(test.recorded->streamedBodies.size() == 2);
+  KJ_EXPECT(test.order() == "/a /b /c sent");
 }
 
 KJ_TEST("HTTP-over-Cap'n-Proto 205 bug with HttpClientAdapter") {
