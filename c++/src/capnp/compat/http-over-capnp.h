@@ -25,6 +25,7 @@
 #include <capnp/compat/http-over-capnp.capnp.h>
 #include <kj/compat/http.h>
 #include <kj/function.h>
+#include <kj/list.h>
 #include <kj/map.h>
 #include "byte-stream.h"
 
@@ -57,6 +58,14 @@ public:
     // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
     // responses. A LEVEL_3 server may send an inline response or return one, if the request
     // advertises support for it.
+    //
+    // Clients at both levels also send small fixed-size request bodies in
+    // `HttpRequest.inlineBody`, so every server they can reach has to understand that field first,
+    // and can't be rolled back past that point while clients are sending it. An older server
+    // ignores the field, and a handler that reads the body then hangs until the client cancels.
+    // Updated servers accept inline request bodies at both levels. A server that calls
+    // `RpcSystem::setFlowLimit()` must leave room for them, since they count against the limit until
+    // `request()` completes. See `HttpRequest.inlineBody`.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -92,7 +101,7 @@ public:
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
-  // The largest response body that LEVEL_3 sends inline.
+  // The largest body that is sent inline, in a request or in a response (LEVEL_3).
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);
@@ -120,6 +129,21 @@ public:
   // connected the same way, so a pump between the returned WebSocket and another one that
   // HttpOverCapnpFactory made shortens the path.
 
+  void flushHeldRequests() {
+    // Send all waiting requests in order now, streaming any body that still isn't ready.
+    //
+    // If a small fixed-size request body can't be read synchronously when the request is made, the
+    // request waits one turn of the event loop for it. Later requests made through this factory
+    // wait behind it, and connect() sends the waiting requests first, so those stay in order.
+    //
+    // Other RPCs don't know about the waiting requests and will overtake them. If you mix requests
+    // with other RPCs to the same peer and need them to stay in order, call this immediately before
+    // each of those RPCs, e.g. before a call on the capability that provided the HttpService. This
+    // applies to every client, since there is no option to turn the waiting off.
+
+    if (!heldRequests.empty()) sendHeldRequests();
+  }
+
 private:
   class InlineResponseBody;
   class ReturnedResponse;
@@ -131,6 +155,24 @@ private:
   kj::Array<kj::HttpHeaderId> nameCapnpToKj;
   kj::Array<kj::StringPtr> valueCapnpToKj;
   kj::HashMap<kj::StringPtr, capnp::CommonHeaderValue> valueKjToCapnp;
+
+  struct HeldRequest {
+    // A request that is waiting a turn of the event loop before it makes its call.
+
+    kj::Function<void()> send;
+    // Makes the call. Called once, after the request has been removed from `heldRequests`.
+
+    kj::Maybe<kj::Exception> failure = kj::none;
+    // Set if sendHeldRequests() called `send` and it threw.
+
+    kj::ListLink<HeldRequest> link = {};
+  };
+
+  kj::List<HeldRequest, &HeldRequest::link> heldRequests;
+  // In the order in which the requests were made. While it is not empty, a new request waits as
+  // well.
+
+  void sendHeldRequests();
 
   class CapnpToKjWebSocketAdapter;
   class KjToCapnpWebSocketAdapter;

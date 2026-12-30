@@ -710,7 +710,60 @@ public:
 
     rpcRequest.setContext(revocableContext.getClient());
 
-    auto pipeline = rpcRequest.send();
+    auto tryInline = [&]() {
+      auto buffer = metadata.getInlineBody();
+      KJ_IF_SOME(n, requestBody.tryReadSync(buffer, buffer.size())) {
+        // A forwarding server would stream the prefix and could leave the next hop waiting
+        // for the rest. Fail before sending anything instead.
+        if (n < buffer.size()) {
+          kj::throwException(KJ_EXCEPTION(DISCONNECTED,
+              "request body ended before its declared size", n, buffer.size()));
+        }
+        maybeRequestBody = kj::none;
+        return true;
+      }
+      return false;
+    };
+    auto size = metadata.getBodySize();
+    bool retry = false;
+    if (maybeRequestBody != kj::none && size.isFixed() &&
+        size.getFixed() <= MAX_INLINE_BODY_SIZE) {
+      // Allocate last so truncate() can reclaim the space if we end up streaming.
+      metadata.initInlineBody(size.getFixed());
+      retry = !tryInline();
+    }
+
+    kj::Maybe<RemotePromise<capnp::HttpService::RequestResults>> deferredCall;
+    if (retry || !factory.heldRequests.empty()) {
+      // HttpClient callers often write the body immediately after starting the request.
+      // Give them one turn. Later requests must wait behind this one, even bodyless ones.
+      auto sendNow = [&]() {
+        if (retry && !tryInline()) {
+          metadata.disownInlineBody().truncate(0);
+        }
+        deferredCall = rpcRequest.send();
+      };
+      HeldRequest pending { .send = sendNow };
+      auto& queue = factory.heldRequests;
+      queue.add(pending);
+      KJ_DEFER({
+        if (pending.link.isLinked()) queue.remove(pending);
+      });
+      // Keep this the first co_await so yield() always suspends. Requests resume in order
+      // unless flushHeldRequests() has already sent them in that same order.
+      co_await kj::yield();
+      if (pending.link.isLinked()) {
+        KJ_ASSERT(&queue.front() == &pending);
+        queue.remove(pending);
+        sendNow();
+      }
+      KJ_IF_SOME(e, pending.failure) {
+        kj::throwException(kj::mv(e));
+      }
+    }
+
+    auto pipeline = deferredCall == kj::none
+        ? rpcRequest.send() : kj::mv(KJ_ASSERT_NONNULL(deferredCall));
 
     // Make sure the request message isn't pinned into memory through the co_await below.
     { auto drop = kj::mv(rpcRequest); }
@@ -789,6 +842,9 @@ public:
   kj::Promise<void> connect(
       kj::StringPtr host, const kj::HttpHeaders& headers, kj::AsyncIoStream& connection,
       ConnectResponse& tunnel, kj::HttpConnectSettings settings) override {
+    // Sent after the requests that were made before it.
+    factory.flushHeldRequests();
+
     auto rpcRequest = inner.connectRequest();
     auto downPipe = kj::newOneWayPipe();
     rpcRequest.setHost(host);
@@ -854,6 +910,15 @@ private:
   HttpOverCapnpFactory& factory;
   capnp::HttpService::Client inner;
 };
+
+void HttpOverCapnpFactory::sendHeldRequests() {
+  while (!heldRequests.empty()) {
+    auto& held = heldRequests.front();
+    heldRequests.remove(held);
+    // Report failures to the request itself, never to the caller of flushHeldRequests().
+    held.failure = kj::runCatchingExceptions([&]() { held.send(); });
+  }
+}
 
 kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(capnp::HttpService::Client rpcService) {
   return kj::heap<KjToCapnpHttpServiceAdapter>(*this, kj::mv(rpcService));
