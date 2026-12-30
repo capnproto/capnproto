@@ -2062,11 +2062,11 @@ KJ_TEST("HttpClient response body tryReadSync") {
 
   byte buf[8]{};
 
-  // The body has not been fully consumed, so the reader's state machine refuses a synchronous
-  // read regardless of the transport.
-  KJ_EXPECT(response.body->tryReadSync(arrayPtr(buf), 1) == kj::none);
+  // At most three bytes are buffered. A failed probe must leave the asynchronous read intact.
+  KJ_EXPECT(response.body->tryReadSync(arrayPtr(buf), 4) == kj::none);
+  KJ_EXPECT(buf[0] == 0);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(response.body->tryGetLength()) == 6);
 
-  // Read the full 6-byte body asynchronously.
   KJ_EXPECT(response.body->tryRead(buf, 3, 3).wait(waitScope) == 3);
   KJ_EXPECT(arrayPtr(buf).first(3) == "foo"_kjb);
   auto writeRest = pipe.ends[1]->write("bar"_kjb);
@@ -2727,6 +2727,52 @@ KJ_TEST("HttpClient <-> HttpServer") {
 }
 
 // -----------------------------------------------------------------------------
+
+KJ_TEST("HttpInputStream synchronous fixed-length reads stop at the next request") {
+  KJ_HTTP_TEST_SETUP_IO;
+
+  HttpHeaderTable table;
+  auto pipe = kj::newOneWayPipe();
+  auto input = newHttpInputStream(*pipe.in, table);
+  auto write = pipe.out->write(
+      "POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\nfoobarGET /next HTTP/1.1\r\n\r\n"_kjb);
+  auto req = input->readRequest().wait(waitScope);
+  write.wait(waitScope);
+
+  byte buf[8]{};
+  KJ_EXPECT(KJ_ASSERT_NONNULL(req.body->tryReadSync(arrayPtr(buf).first(3), 1)) == 3);
+  KJ_EXPECT(arrayPtr(buf).first(3) == "foo"_kjb);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(req.body->tryGetLength()) == 3);
+
+  // The remaining body is shorter than the minimum, despite more bytes in the parser.
+  KJ_EXPECT(KJ_ASSERT_NONNULL(req.body->tryReadSync(arrayPtr(buf), 8)) == 3);
+  KJ_EXPECT(arrayPtr(buf).first(3) == "bar"_kjb);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(req.body->tryGetLength()) == 0);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(req.body->tryReadSync(arrayPtr(buf), 1)) == 0);
+  auto next = input->readRequest().wait(waitScope);
+  KJ_EXPECT(next.url == "/next");
+}
+
+KJ_TEST("HttpInputStream synchronous fixed-length read with a partially buffered body") {
+  KJ_HTTP_TEST_SETUP_IO;
+
+  HttpHeaderTable table;
+  auto pipe = kj::newOneWayPipe();
+  auto input = newHttpInputStream(*pipe.in, table);
+  auto write = pipe.out->write("POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\nfoo"_kjb);
+  auto req = input->readRequest().wait(waitScope);
+  write.wait(waitScope);
+
+  byte buf[8]{};
+  KJ_EXPECT(req.body->tryReadSync(arrayPtr(buf), 4) == kj::none);
+  KJ_EXPECT(buf[0] == 0);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(req.body->tryReadSync(arrayPtr(buf), 1)) == 3);
+  KJ_EXPECT(arrayPtr(buf).first(3) == "foo"_kjb);
+  KJ_EXPECT(req.body->tryReadSync(arrayPtr(buf), 1) == kj::none);
+  auto rest = pipe.out->write("bar"_kjb);
+  KJ_EXPECT(req.body->readAllText().wait(waitScope) == "bar");
+  rest.wait(waitScope);
+}
 
 KJ_TEST("HttpInputStream requests") {
   KJ_HTTP_TEST_SETUP_IO;

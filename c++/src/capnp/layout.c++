@@ -2634,6 +2634,23 @@ CapTableReader* PointerReader::getCapTable() {
   return capTable;
 }
 
+kj::Maybe<uint> PointerReader::getSegmentId() const {
+  if (segment == nullptr || pointer == nullptr) return kj::none;
+  return segment->getSegmentId().value;
+}
+
+kj::ArrayPtr<const word> PointerReader::getMessageSegment(uint id) const {
+  if (segment == nullptr) return nullptr;
+  if (segment->getSegmentId() == SegmentId(id)) return segment->getArray();
+  auto s = segment->getArena()->tryGetSegment(SegmentId(id));
+  return s == nullptr ? nullptr : s->getArray();
+}
+
+bool PointerReader::chargeRead(uint64_t words) const {
+  if (segment == nullptr) return true;
+  return segment->amplifiedRead(bounded(words) * WORDS);
+}
+
 PointerReader PointerReader::imbue(CapTableReader* capTable) const {
   auto result = *this;
   result.capTable = capTable;
