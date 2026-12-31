@@ -64,7 +64,6 @@ private:
   kj::Promise<void> writeQueue = kj::READY_NOW;
   kj::ForkedPromise<void> errorPromise;
   kj::Own<kj::PromiseFulfiller<void>> errorFulfiller;
-  kj::Promise<void> readTask;
 
   struct AwaitedResponse {
     CallContext<DynamicStruct, DynamicStruct> context;
@@ -73,6 +72,7 @@ private:
   kj::HashMap<uint, AwaitedResponse> awaitedResponses;
 
   kj::TaskSet tasks;
+  kj::SingleTask readTask;
 
   class CapabilityImpl;
 

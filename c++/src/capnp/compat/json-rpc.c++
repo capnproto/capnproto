@@ -106,9 +106,6 @@ JsonRpc::JsonRpc(Transport& transport, DynamicCapability::Client interfaceParam,
       interface(kj::mv(interfaceParam)),
       errorPromise(paf.promise.fork()),
       errorFulfiller(kj::mv(paf.fulfiller)),
-      readTask(readLoop().eagerlyEvaluate([this](kj::Exception&& e) {
-        errorFulfiller->reject(kj::mv(e));
-      })),
       tasks(*this) {
   codec.handleByAnnotation(interface.getSchema());
   codec.handleByAnnotation<json::RpcMessage>();
@@ -125,6 +122,10 @@ JsonRpc::JsonRpc(Transport& transport, DynamicCapability::Client interfaceParam,
     }
     methodMap.insert(name, method);
   }
+
+  readTask.start(readLoop()).catch_([this](kj::Exception&& e) {
+    errorFulfiller->reject(kj::mv(e));
+  });
 }
 
 DynamicCapability::Client JsonRpc::getPeer(InterfaceSchema schema) {

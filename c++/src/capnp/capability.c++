@@ -319,17 +319,18 @@ class QueuedPipeline final: public PipelineHook {
 
 public:
   QueuedPipeline(kj::Promise<kj::Maybe<kj::Rc<PipelineHook>>>&& promiseParam)
-      : promise(promiseParam.fork()),
-        selfResolutionOp(promise.addBranch().then(
-            [this](kj::Maybe<kj::Rc<PipelineHook>> inner) {
-          KJ_IF_SOME(i, inner) {
-            redirect = kj::mv(i);
-          } else {
-            redirect = newBrokenPipeline(noPipelineException());
-          }
-        }, [this](kj::Exception&& exception) {
-          redirect = newBrokenPipeline(kj::mv(exception));
-        }).eagerlyEvaluate(nullptr)) {}
+      : promise(promiseParam.fork()) {
+    selfResolutionOp.start(promise.addBranch()).then(
+        [this](kj::Maybe<kj::Rc<PipelineHook>> inner) {
+      KJ_IF_SOME(i, inner) {
+        redirect = kj::mv(i);
+      } else {
+        redirect = newBrokenPipeline(noPipelineException());
+      }
+    }, [this](kj::Exception&& exception) {
+      redirect = newBrokenPipeline(kj::mv(exception));
+    });
+  }
 
   kj::Rc<ClientHook> getPipelinedCap(kj::ArrayPtr<const PipelineOp> ops) override {
     auto copy = kj::heapArrayBuilder<PipelineOp>(ops.size());
@@ -346,9 +347,6 @@ private:
 
   kj::Maybe<kj::Rc<PipelineHook>> redirect;
   // Once the promise resolves, this will become non-null and point to the underlying object.
-
-  kj::Promise<void> selfResolutionOp;
-  // Represents the operation which will set `redirect` when possible.
 
   kj::HashMap<kj::Array<PipelineOp>, kj::Rc<ClientHook>> clientMap;
   // If the same pipelined cap is requested twice, we have to return the same object. This is
@@ -392,6 +390,9 @@ private:
   // In order to avoid this problem, it's necessary for QR1 and QR2 to be the same object, so that
   // they share the same call queue. In this case, M2 is correctly enqueued onto QR2 *after* M1 was
   // enqueued on QR1, and so the method calls are delivered in the correct order.
+
+  kj::SingleTask selfResolutionOp;
+  // Represents the operation which will set `redirect` when possible.
 };
 
 class QueuedClient final: public ClientHook {
@@ -400,12 +401,14 @@ class QueuedClient final: public ClientHook {
 
 public:
   QueuedClient(kj::Promise<kj::Rc<ClientHook>>&& promiseParam)
-      : promise(promiseParam.fork()),
-        resolveOp(promise.addBranch().then([this](kj::Rc<ClientHook>&& inner) {
-          return resolve(kj::mv(inner));
-        }, [this](kj::Exception&& exception) {
-          return resolve(newBrokenCap(kj::mv(exception)));
-        }).eagerlyEvaluate(nullptr)) {}
+      : promise(promiseParam.fork()) {
+    resolveOp.start(promise.addBranch()).then(
+        [this](kj::Rc<ClientHook>&& inner) {
+      resolve(kj::mv(inner));
+    }, [this](kj::Exception&& exception) {
+      resolve(newBrokenCap(kj::mv(exception)));
+    });
+  }
 
   Request<AnyPointer, AnyPointer> newCall(
       uint64_t interfaceId, uint16_t methodId, kj::Maybe<MessageSize> sizeHint,
@@ -544,7 +547,7 @@ private:
     CallHints hints;
   };
 
-  kj::Promise<void> resolve(kj::Rc<ClientHook> inner) {
+  void resolve(kj::Rc<ClientHook> inner) {
     // Forward queued calls in order, pausing depth-first after any call with a pipeline when more
     // calls follow so its pipelined capabilities resolve before the next call is forwarded.
     // Because `resolveOp` is the first branch of `promise`, all of its depth-first continuations
@@ -555,14 +558,17 @@ private:
       queue.remove(call);
       if (call.hasPipeline() && !queue.empty()) {
         call.forward(*inner);
-        return kj::yieldDepthFirst().then([this, inner = kj::mv(inner)]() mutable {
-          return resolve(kj::mv(inner));
+        resolveOp.start(kj::yieldDepthFirst()).then(
+            [this, inner = kj::mv(inner)]() mutable {
+          resolve(kj::mv(inner));
+        }, [](kj::Exception&& e) {
+          KJ_LOG(ERROR, e);
         });
+        return;
       }
       call.forward(*inner);
     }
     redirect = kj::mv(inner);
-    return kj::READY_NOW;
   }
 
   kj::Maybe<kj::Rc<ClientHook>> redirect;
@@ -578,7 +584,7 @@ private:
   // `whenMoreResolved()` branch runs after `resolveOp` drains `queue` and sets `redirect`, and
   // before any queued call returns (which involves at least an `evalLater()`).
 
-  kj::Promise<void> resolveOp;
+  kj::SingleTask resolveOp;
 };
 
 kj::Rc<ClientHook> QueuedPipeline::getPipelinedCap(kj::Array<PipelineOp>&& ops) {

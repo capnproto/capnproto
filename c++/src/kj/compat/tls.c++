@@ -313,19 +313,20 @@ public:
   }
 
   void shutdownWrite() override {
-    KJ_REQUIRE(shutdownTask == kj::none, "already called shutdownWrite()");
+    KJ_REQUIRE(!writeShutdown, "already called shutdownWrite()");
 
     // TODO(2.0): shutdownWrite() is problematic because it doesn't return a promise. It was
     //   designed to assume that it would only be called after all writes are finished and that
     //   there was no reason to block at that point, but SSL sessions don't fit this since they
     //   actually have to send a shutdown message.
-    shutdownTask = sslCall([this]() {
+    shutdownTask.start(sslCall([this]() {
       // The first SSL_shutdown() call is expected to return 0 and may flag a misleading error.
       int result = SSL_shutdown(ssl);
       return result == 0 ? 1 : result;
-    }).ignoreResult().eagerlyEvaluate([](kj::Exception&& e) {
+    })).then([](size_t) {}, [](kj::Exception&& e) {
       KJ_LOG(ERROR, e);
     });
+    writeShutdown = true;
   }
 
   void abortRead() override {
@@ -355,10 +356,11 @@ private:
   kj::AsyncIoStream& inner;
   kj::Own<kj::AsyncIoStream> ownInner;
 
-  kj::Maybe<kj::Promise<void>> shutdownTask;
+  bool writeShutdown = false;
 
   ReadyInputStreamWrapper readBuffer;
   ReadyOutputStreamWrapper writeBuffer;
+  kj::SingleTask shutdownTask;
 
   kj::Promise<size_t> tryReadInternal(
       void* buffer, size_t minBytes, size_t maxBytes, size_t alreadyDone) {
@@ -375,7 +377,7 @@ private:
 
   Promise<void> writeInternal(kj::ArrayPtr<const byte> first,
                               kj::ArrayPtr<const kj::ArrayPtr<const byte>> rest) {
-    KJ_REQUIRE(shutdownTask == kj::none, "already called shutdownWrite()");
+    KJ_REQUIRE(!writeShutdown, "already called shutdownWrite()");
 
     // SSL_write() with a zero-sized input returns 0, but a 0 return is documented as indicating
     // an error. So, we need to avoid zero-sized writes entirely.
@@ -535,11 +537,10 @@ public:
       TlsContext &tls, Own<ConnectionReceiver> inner,
       kj::Maybe<TlsErrorHandler> acceptErrorHandler)
       : tls(tls), inner(kj::mv(inner)),
-        acceptLoopTask(acceptLoop().eagerlyEvaluate([this](Exception &&e) {
-          onAcceptFailure(kj::mv(e));
-        })),
         acceptErrorHandler(kj::mv(acceptErrorHandler)),
-        tasks(*this) {}
+        tasks(*this) {
+    startAccept();
+  }
 
   void taskFailed(Exception&& e) override {
     KJ_IF_SOME(handler, acceptErrorHandler){
@@ -601,27 +602,29 @@ private:
     queue.rejectAll(KJ_REQUIRE_NONNULL(maybeInnerException).clone());
   }
 
-  Promise<void> acceptLoop() {
+  void startAccept() {
     // Accept one connection and queue up the next accept on our TaskSet.
+    acceptLoopTask.start(inner->acceptAuthenticated())
+        .then([this](AuthenticatedStream&& stream) {
+          onAcceptSuccess(kj::mv(stream));
 
-    return inner->acceptAuthenticated().then(
-        [this](AuthenticatedStream&& stream) {
-      onAcceptSuccess(kj::mv(stream));
-
-      // Queue up the next accept loop immediately without waiting for SSL_accept()/wrapServer().
-      return acceptLoop();
-    });
+          // Queue up the next accept loop immediately without waiting for SSL_accept()/wrapServer().
+          startAccept();
+        })
+        .catch_([this](Exception&& e) {
+          onAcceptFailure(kj::mv(e));
+        });
   }
 
   TlsContext& tls;
   Own<ConnectionReceiver> inner;
 
-  Promise<void> acceptLoopTask;
   ProducerConsumerQueue<AuthenticatedStream> queue;
   kj::Maybe<TlsErrorHandler> acceptErrorHandler;
   TaskSet tasks;
 
   Maybe<Exception> maybeInnerException;
+  SingleTask acceptLoopTask;
 };
 
 class TlsNetworkAddress final: public kj::NetworkAddress {
