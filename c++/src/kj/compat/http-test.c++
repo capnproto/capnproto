@@ -3254,10 +3254,13 @@ KJ_TEST("WebSocket masked lengths, fragment alignments, and zero-byte masks") {
 
 class WebSocketErrorCatcher : public WebSocketErrorHandler {
 public:
+  kj::Vector<kj::String> descriptions;
   kj::Vector<kj::WebSocket::ProtocolError> errors;
 
   kj::Exception handleWebSocketProtocolError(kj::WebSocket::ProtocolError protocolError) override {
     auto exception = KJ_EXCEPTION(FAILED, protocolError.description);
+    // `description` is only valid during this call, so keep a copy.
+    protocolError.description = descriptions.add(kj::str(protocolError.description));
     errors.add(kj::mv(protocolError));
     return exception;
   }
