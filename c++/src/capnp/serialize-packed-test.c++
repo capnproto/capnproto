@@ -23,6 +23,7 @@
 #include <kj/debug.h>
 #include <kj/compat/gtest.h>
 #include <string>
+#include <vector>
 #include <stdlib.h>
 #include "test-util.h"
 
@@ -585,6 +586,245 @@ TEST(Packed, RoundTripHugeStringEvenSegmentCountLazy) {
 }
 
 // TODO(test):  Test error cases.
+
+TEST(Packed, AllTagPatterns) {
+  // Build one stream containing all 256 tag patterns with distinct non-zero byte values
+  // (including 0x01, 0x7f, 0x80, 0xfe, 0xff to exercise SWAR high-bit and sign edges).
+  std::vector<byte> unpacked;
+  std::vector<byte> expectedPacked;
+
+  for (uint tag = 0; tag < 256; ++tag) {
+    uint8_t wordBytes[8]{};
+    expectedPacked.push_back(static_cast<byte>(tag));
+    for (uint bit = 0; bit < 8; ++bit) {
+      if ((tag & (1u << bit)) != 0u) {
+        // Cycle through edge byte values: 0x01, 0x7f, 0x80, 0xfe, 0xff, plus unique mixes.
+        uint8_t val = static_cast<uint8_t>(((tag * 37u + bit * 53u) & 0xffu));
+        if (bit == 0) {
+          val = (tag & 1u) ? uint8_t(0x80) : uint8_t(0x01);
+        } else if (bit == 7) {
+          val = uint8_t(0xff);
+        } else if (val == 0) {
+          val = uint8_t(0x7f);
+        }
+        wordBytes[bit] = val;
+        expectedPacked.push_back(val);
+      }
+    }
+    for (uint bit = 0; bit < 8; ++bit) {
+      unpacked.push_back(wordBytes[bit]);
+    }
+    if (tag == 0 || tag == 0xffu) {
+      // Tag 0x00 is immediately followed by tag 0x01 (non-zero), so zero run length is 0.
+      // Tag 0xff is at the end of the stream, so literal run length is 0.
+      expectedPacked.push_back(0);
+    }
+  }
+
+  expectPacksTo(kj::arrayPtr(unpacked.data(), unpacked.size()),
+                kj::arrayPtr(expectedPacked.data(), expectedPacked.size()));
+
+  // Also test non-power-of-two chunk sizes around the 10-byte fast/slow threshold.
+  TestPipe pipe;
+  {
+    kj::BufferedOutputStreamWrapper bufferedOut(pipe);
+    PackedOutputStream packedOut(bufferedOut);
+    kj::Array<word> aligned = kj::heapArray<word>(unpacked.size() / sizeof(word));
+    memcpy(aligned.begin(), unpacked.data(), unpacked.size());
+    packedOut.write(aligned.asBytes());
+  }
+
+  kj::Array<byte> roundTrip = kj::heapArray<byte>(unpacked.size());
+  for (size_t chunk : {size_t(3), size_t(7), size_t(9), size_t(10), size_t(11), size_t(17)}) {
+    pipe.resetRead(chunk);
+    {
+      PackedInputStream packedIn(pipe);
+      packedIn.InputStream::read(roundTrip);
+      EXPECT_TRUE(pipe.allRead());
+    }
+    EXPECT_TRUE(memcmp(roundTrip.begin(), unpacked.data(), unpacked.size()) == 0);
+
+    pipe.resetRead(chunk);
+    {
+      PackedInputStream packedIn(pipe);
+      packedIn.skip(unpacked.size());
+      EXPECT_TRUE(pipe.allRead());
+    }
+  }
+}
+
+TEST(Packed, ZeroAndLiteralRunBoundaries) {
+  // Zero runs spanning 1, 255, 256, 257, and 513 total words (count byte wraps at 255 extra words).
+  for (size_t zeroWords : {size_t(1), size_t(2), size_t(255), size_t(256), size_t(257),
+                           size_t(513)}) {
+    std::vector<byte> unpacked(zeroWords * sizeof(word), byte(0));
+    std::vector<byte> expectedPacked;
+    size_t remaining = zeroWords;
+    while (remaining > 0) {
+      size_t run = kj::min(remaining - 1, size_t(255));
+      expectedPacked.push_back(0);
+      expectedPacked.push_back(static_cast<byte>(run));
+      remaining -= 1 + run;
+    }
+    expectPacksTo(kj::arrayPtr(unpacked.data(), unpacked.size()),
+                  kj::arrayPtr(expectedPacked.data(), expectedPacked.size()));
+  }
+
+  // Literal (0xff) runs spanning 1, 255, 256, 257, and 513 total words.
+  for (size_t litWords : {size_t(1), size_t(2), size_t(255), size_t(256), size_t(257),
+                          size_t(513)}) {
+    std::vector<byte> unpacked(litWords * sizeof(word));
+    for (size_t i = 0; i < unpacked.size(); ++i) {
+      unpacked[i] = static_cast<byte>((i % 251u) + 1u);
+    }
+    std::vector<byte> expectedPacked;
+    size_t pos = 0;
+    while (pos < litWords) {
+      expectedPacked.push_back(0xffu);
+      for (size_t b = 0; b < 8; ++b) {
+        expectedPacked.push_back(unpacked[pos * 8 + b]);
+      }
+      ++pos;
+      size_t run = kj::min(litWords - pos, size_t(255));
+      expectedPacked.push_back(static_cast<byte>(run));
+      for (size_t w = 0; w < run; ++w) {
+        for (size_t b = 0; b < 8; ++b) {
+          expectedPacked.push_back(unpacked[(pos + w) * 8 + b]);
+        }
+      }
+      pos += run;
+    }
+    expectPacksTo(kj::arrayPtr(unpacked.data(), unpacked.size()),
+                  kj::arrayPtr(expectedPacked.data(), expectedPacked.size()));
+  }
+
+  // Inside a 0xff literal run, every single-zero-byte position (0..7) MUST continue the run,
+  // while every pair of two zero bytes (i, j) MUST break the run.
+  for (uint z0 = 0; z0 < 8; ++z0) {
+    std::vector<byte> unpacked{
+        1, 2, 3, 4, 5, 6, 7, 8,
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    };
+    unpacked[8 + z0] = 0;
+    std::vector<byte> expectedPacked{0xffu, 1, 2, 3, 4, 5, 6, 7, 8, 1};
+    for (uint b = 0; b < 8; ++b) {
+      expectedPacked.push_back(unpacked[8 + b]);
+    }
+    expectPacksTo(kj::arrayPtr(unpacked.data(), unpacked.size()),
+                  kj::arrayPtr(expectedPacked.data(), expectedPacked.size()));
+  }
+
+  for (uint z0 = 0; z0 < 8; ++z0) {
+    for (uint z1 = z0 + 1; z1 < 8; ++z1) {
+      std::vector<byte> unpacked{
+          1, 2, 3, 4, 5, 6, 7, 8,
+          0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+      };
+      unpacked[8 + z0] = 0;
+      unpacked[8 + z1] = 0;
+      uint8_t tag2 = static_cast<uint8_t>(0xffu ^ (1u << z0) ^ (1u << z1));
+      std::vector<byte> expectedPacked{0xffu, 1, 2, 3, 4, 5, 6, 7, 8, 0, tag2};
+      for (uint b = 0; b < 8; ++b) {
+        if (b != z0 && b != z1) {
+          expectedPacked.push_back(unpacked[8 + b]);
+        }
+      }
+      expectPacksTo(kj::arrayPtr(unpacked.data(), unpacked.size()),
+                    kj::arrayPtr(expectedPacked.data(), expectedPacked.size()));
+    }
+  }
+}
+
+TEST(Packed, SmallOutputBufferBoundaries) {
+  // Stress PackedOutputStream::write when inner.getWriteBuffer() returns small buffers across the
+  // 10-byte slowBuffer threshold and literal-run overruns.
+  class SmallBufferedOutputStream final: public kj::BufferedOutputStream {
+  public:
+    explicit SmallBufferedOutputStream(size_t bufSize): buf(kj::heapArray<byte>(bufSize)) {}
+
+    kj::ArrayPtr<byte> getWriteBuffer() override {
+      return buf;
+    }
+
+    void write(kj::ArrayPtr<const byte> data) override {
+      output.insert(output.end(), data.begin(), data.end());
+    }
+
+    std::vector<byte> output;
+  private:
+    kj::Array<byte> buf;
+  };
+
+  // Mix of zero runs, all 256 tags, and a multi-word literal run.
+  std::vector<word> words(400);
+  uint8_t* raw = reinterpret_cast<uint8_t*>(words.data());
+  kj::arrayPtr(raw, words.size() * sizeof(word)).fill(0);
+  for (uint tag = 0; tag < 256; ++tag) {
+    for (uint bit = 0; bit < 8; ++bit) {
+      if ((tag & (1u << bit)) != 0u) {
+        raw[(16 + tag) * 8 + bit] = static_cast<uint8_t>(bit + 1u);
+      }
+    }
+  }
+  // 64 dense non-zero words at the end to force literal-run buffer overrun.
+  for (size_t i = 300 * 8; i < 364 * 8; ++i) {
+    raw[i] = static_cast<uint8_t>((i % 250u) + 1u);
+  }
+  kj::ArrayPtr<const byte> unpacked(raw, words.size() * sizeof(word));
+
+  TestPipe refPipe;
+  {
+    kj::BufferedOutputStreamWrapper bufferedOut(refPipe);
+    PackedOutputStream packedOut(bufferedOut);
+    packedOut.write(unpacked);
+  }
+
+  for (size_t bufSize : {size_t(1), size_t(2), size_t(8), size_t(9), size_t(10), size_t(11),
+                         size_t(16), size_t(19), size_t(20), size_t(21), size_t(32)}) {
+    SmallBufferedOutputStream smallOut(bufSize);
+    {
+      PackedOutputStream packedOut(smallOut);
+      packedOut.write(unpacked);
+    }
+    EXPECT_EQ(refPipe.getData().size(), smallOut.output.size());
+    EXPECT_TRUE(memcmp(refPipe.getData().data(), smallOut.output.data(),
+                       smallOut.output.size()) == 0);
+  }
+}
+
+TEST(Packed, PartialTryReadAndSkip) {
+  // Verify tryRead with minBytes < maxBytes stops cleanly at word boundaries and aligns with skip.
+  std::vector<word> words(64);
+  uint8_t* raw = reinterpret_cast<uint8_t*>(words.data());
+  for (size_t w = 0; w < words.size(); ++w) {
+    for (size_t b = 0; b < 8; ++b) {
+      raw[w * 8 + b] = ((w + b) % 3 == 0) ? static_cast<uint8_t>(w + b + 1) : 0;
+    }
+  }
+  kj::ArrayPtr<const byte> unpacked(raw, words.size() * sizeof(word));
+
+  TestPipe pipe(13);
+  {
+    kj::BufferedOutputStreamWrapper bufferedOut(pipe);
+    PackedOutputStream packedOut(bufferedOut);
+    packedOut.write(unpacked);
+  }
+
+  std::vector<byte> result(unpacked.size(), byte(0));
+  size_t totalRead = 0;
+  {
+    PackedInputStream packedIn(pipe);
+    while (totalRead < unpacked.size()) {
+      size_t got = packedIn.tryRead(
+          kj::arrayPtr(result.data() + totalRead, unpacked.size() - totalRead), sizeof(word));
+      EXPECT_GE(got, sizeof(word));
+      EXPECT_EQ(got % sizeof(word), 0u);
+      totalRead += got;
+    }
+    EXPECT_TRUE(pipe.allRead());
+  }
+  EXPECT_TRUE(memcmp(result.data(), unpacked.begin(), unpacked.size()) == 0);
+}
 
 }  // namespace
 }  // namespace _ (private)
