@@ -7,37 +7,48 @@ def kj_configure():
     Creates kj-defines cc_library with all necessary preprocessor defines.
     """
 
-    # Flags to configure KJ library build.
+    # Flags to configure KJ library build. Most are marked scope = "universal", so that tools built
+    # in the exec configuration (such as code generators) see the same KJ features and API as the
+    # target. With Bazel 10, flags no longer reach the exec configuration otherwise.
     bool_flag(
         name = "openssl",
         build_setting_default = False,
+        scope = "universal",
     )
 
     bool_flag(
         name = "zlib",
         build_setting_default = False,
+        scope = "universal",
     )
 
     bool_flag(
         name = "brotli",
         build_setting_default = False,
+        scope = "universal",
     )
 
     bool_flag(
         name = "libdl",
         build_setting_default = False,
+        scope = "universal",
     )
 
     bool_flag(
         name = "deprecate_kj_if_maybe",
         build_setting_default = True,
+        scope = "universal",
     )
 
     bool_flag(
         name = "deprecate_empty_maybe_from_nullptr",
         build_setting_default = True,
+        scope = "universal",
     )
 
+    # Not marked scope = "universal" as this is commonly set based on whether the target
+    # configuration is compiled using optimizations or not, which should not affect the host
+    # configuration.
     bool_flag(
         name = "debug_memory",
         build_setting_default = False,
@@ -46,6 +57,7 @@ def kj_configure():
     bool_flag(
         name = "assert_arrayptr_counters",
         build_setting_default = False,
+        scope = "universal",
     )
 
     # KJ_IREQUIRE checks are always enabled. This flag is kept for compatibility with existing
@@ -53,8 +65,12 @@ def kj_configure():
     bool_flag(
         name = "kj_enable_irequire",
         build_setting_default = True,
+        scope = "universal",
     )
 
+    # Deliberately not marked scope = "universal": This requires hardware support for CRC32 to be
+    # enabled, it should be possible to only enable that for the target configuration so that host
+    # configuration build settings can stay consistent.
     bool_flag(
         name = "kj_crc32_hash",
         build_setting_default = False,

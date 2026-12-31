@@ -6,6 +6,9 @@ def capnp_configure():
 
     # Define some methods for generated capnp code in source file instead of header, reducing
     # header parsing overhead but reducing inlining opportunities. Recommended for debug builds.
+    # Not marked scope = "universal" as this is commonly set based on whether the target
+    # configuration is compiled using optimizations or not, which should not affect the host
+    # configuration.
     bool_flag(
         name = "capnp_no_inline_accessors",
         build_setting_default = False,
@@ -15,6 +18,7 @@ def capnp_configure():
     bool_flag(
         name = "gen_rust",
         build_setting_default = False,
+        scope = "universal",
     )
 
     # Settings to use in select() expressions

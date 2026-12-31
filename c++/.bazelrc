@@ -3,6 +3,11 @@ common --verbose_failures
 
 test --test_timeout=1,5,30,30
 
+# Bazel 10 forward compatibility: Don't propagate starlark flag settings to the exec config, unless
+# they have universal scope.
+build --incompatible_exclude_starlark_flags_from_exec_config
+build --incompatible_no_implicit_file_export
+
 # Debug build configuration with maximum runtime checks
 build:dbg -c dbg
 build:dbg --config=max-debug-info
