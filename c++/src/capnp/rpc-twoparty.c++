@@ -24,6 +24,12 @@
 #include <kj/debug.h>
 #include <kj/io.h>
 
+#if _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#endif
+
 namespace capnp {
 
 TwoPartyVatNetwork::TwoPartyVatNetwork(
@@ -143,8 +149,22 @@ public:
   }
 
   void setFds(kj::Array<int> fds) override {
-    if (network.fdPolicy.sendsFds) {
-      this->fds = kj::mv(fds);
+    if (network.fdPolicy.sendsFds && fds.size() > 0) {
+      // The message is written later. Until then the capabilities that own these FDs may let go of
+      // them (a membrane revoked, for instance) and the numbers be reused for other files, which
+      // would be sent instead. So the message has its own copies, closed with it.
+      auto copies = kj::heapArrayBuilder<kj::OwnFd>(fds.size());
+      for (int& fd: fds) {
+        int copy;
+#if _WIN32
+        KJ_SYSCALL(copy = _dup(fd));
+#else
+        KJ_SYSCALL(copy = fcntl(fd, F_DUPFD_CLOEXEC, 0));
+#endif
+        copies.add(kj::OwnFd(copy));
+        fd = copy;
+      }
+      this->fds = fds.attach(copies.finish());
     }
   }
 
