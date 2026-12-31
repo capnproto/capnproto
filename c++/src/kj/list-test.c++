@@ -209,5 +209,60 @@ KJ_TEST("List remove while iterating") {
   }
 }
 
+KJ_TEST("List remove from wrong list leaves owning list intact") {
+  List<TestElement, &TestElement::link> listA;
+  List<TestElement, &TestElement::link> listB;
+  List<TestElement, &TestElement::link> emptyList;
+
+  TestElement foo(1);
+  TestElement bar(2);
+  TestElement baz(3);
+
+  listA.add(foo);
+  KJ_DEFER(if (foo.link.isLinked()) listA.remove(foo));
+  listB.add(baz);
+  KJ_DEFER(if (baz.link.isLinked()) listB.remove(baz));
+
+  // Removing a sole element from an empty or non-empty wrong list throws without mutating listA.
+  KJ_EXPECT_THROW_MESSAGE("different list", emptyList.remove(foo));
+  KJ_EXPECT_THROW_MESSAGE("different list", listB.remove(foo));
+  KJ_EXPECT(emptyList.empty());
+  KJ_EXPECT(emptyList.size() == 0);
+  KJ_EXPECT(!listA.empty());
+  KJ_EXPECT(listA.size() == 1);
+  KJ_EXPECT(&listA.front() == &foo);
+  KJ_EXPECT(foo.link.isLinked());
+
+  // Removing a non-tail element from an empty wrong list throws without underflowing emptyList or
+  // detaching foo from listA.
+  listA.add(bar);
+  KJ_DEFER(if (bar.link.isLinked()) listA.remove(bar));
+  KJ_EXPECT_THROW_MESSAGE("different list", emptyList.remove(foo));
+  KJ_EXPECT(emptyList.empty());
+  KJ_EXPECT(emptyList.size() == 0);
+  KJ_EXPECT(listA.size() == 2);
+
+  // Removing the tail of a multi-element list from a non-empty wrong list throws without detaching
+  // bar from foo in listA.
+  KJ_EXPECT_THROW_MESSAGE("different list", listB.remove(bar));
+  KJ_EXPECT(listA.size() == 2);
+  {
+    auto iter = listA.begin();
+    KJ_ASSERT(iter != listA.end());
+    KJ_EXPECT(&*iter == &foo);
+    ++iter;
+    KJ_ASSERT(iter != listA.end());
+    KJ_EXPECT(&*iter == &bar);
+    ++iter;
+    KJ_EXPECT(iter == listA.end());
+  }
+
+  // Subsequent removals from the true owning list still succeed cleanly.
+  listA.remove(bar);
+  listA.remove(foo);
+  KJ_EXPECT(listA.empty());
+  KJ_EXPECT(listA.size() == 0);
+}
+
 }  // namespace
 }  // namespace kj

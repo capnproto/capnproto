@@ -117,11 +117,13 @@ public:
 
   void remove(T& element) {
     if ((element.*link).prev == nullptr) _::throwRemovedNotPresent();
-    *((element.*link).prev) = (element.*link).next;
+    if (head == kj::none) _::throwRemovedWrongList();
     KJ_IF_SOME(n, (element.*link).next) {
+      *((element.*link).prev) = n;
       (n.*link).prev = (element.*link).prev;
     } else {
       if (tail != &((element.*link).next)) _::throwRemovedWrongList();
+      *((element.*link).prev) = kj::none;
       tail = (element.*link).prev;
     }
     (element.*link).next = kj::none;
