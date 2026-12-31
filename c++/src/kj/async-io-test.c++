@@ -1651,7 +1651,6 @@ KJ_TEST("AsyncInputStream::readAllText() / readAllBytes()") {
 
   auto bigText = strArray(kj::repeat("foo bar baz"_kj, 12345), ",");
   size_t inputSizes[] = { 0, 1, 256, 4096, 8191, 8192, 8193, 10000, bigText.size() };
-  size_t blockSizes[] = { 1, 4, 256, 4096, 8192, bigText.size() };
   uint64_t limits[] = {
     0, 1, 256,
     bigText.size() / 2,
@@ -1661,26 +1660,28 @@ KJ_TEST("AsyncInputStream::readAllText() / readAllBytes()") {
     kj::maxValue
   };
 
+  // readAllText() and readAllBytes() always read with minBytes == maxBytes, and the mock never
+  // returns fewer than minBytes before EOF, so its block size makes no difference here.
+  constexpr size_t blockSize = 1;
+
   for (size_t inputSize: inputSizes) {
-    for (size_t blockSize: blockSizes) {
-      for (uint64_t limit: limits) {
-        KJ_CONTEXT(inputSize, blockSize, limit);
-        auto textSlice = bigText.asBytes().first(inputSize);
-        auto readAllText = [&]() {
-          MockAsyncInputStream input(textSlice, blockSize);
-          return input.readAllText(limit).wait(ws);
-        };
-        auto readAllBytes = [&]() {
-          MockAsyncInputStream input(textSlice, blockSize);
-          return input.readAllBytes(limit).wait(ws);
-        };
-        if (limit > inputSize) {
-          KJ_EXPECT(readAllText().asBytes() == textSlice);
-          KJ_EXPECT(readAllBytes() == textSlice);
-        } else {
-          KJ_EXPECT_THROW_MESSAGE("Reached limit before EOF.", readAllText());
-          KJ_EXPECT_THROW_MESSAGE("Reached limit before EOF.", readAllBytes());
-        }
+    for (uint64_t limit: limits) {
+      KJ_CONTEXT(inputSize, limit);
+      auto textSlice = bigText.asBytes().first(inputSize);
+      auto readAllText = [&]() {
+        MockAsyncInputStream input(textSlice, blockSize);
+        return input.readAllText(limit).wait(ws);
+      };
+      auto readAllBytes = [&]() {
+        MockAsyncInputStream input(textSlice, blockSize);
+        return input.readAllBytes(limit).wait(ws);
+      };
+      if (limit > inputSize) {
+        KJ_EXPECT(readAllText().asBytes() == textSlice);
+        KJ_EXPECT(readAllBytes() == textSlice);
+      } else {
+        KJ_EXPECT_THROW_MESSAGE("Reached limit before EOF.", readAllText());
+        KJ_EXPECT_THROW_MESSAGE("Reached limit before EOF.", readAllBytes());
       }
     }
   }

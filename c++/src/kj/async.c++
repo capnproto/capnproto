@@ -56,7 +56,7 @@
 #endif
 
 #if _WIN32 || __CYGWIN__
-#include <windows.h>  // for Sleep(0) and fibers
+#include <windows.h>  // for fibers
 #include <kj/windows-sanity.h>
 #else
 
@@ -68,10 +68,6 @@
 #include <sys/mman.h>  // mmap(), for allocating new stacks
 #include <unistd.h>    // sysconf()
 #include <errno.h>
-#endif
-
-#if !_WIN32
-#include <sched.h>    // just for sched_yield()
 #endif
 
 #if !KJ_NO_RTTI
@@ -749,10 +745,11 @@ struct Executor::Impl {
     List<_::XThreadPaf, &_::XThreadPaf::link> fulfilled;
     // Set of XThreadPafs that have been fulfilled by another thread.
 
-    bool waitingForCancel = false;
-    // True if this thread is currently blocked waiting for some other thread to pump its
-    // cancellation queue. If that other thread tries to block on *this* thread, then it could
-    // deadlock -- it must take precautions against this.
+    uint cancelWaitGeneration = 0;
+    // Incremented each time this thread, while blocked waiting for some other thread to pump its
+    // cancellation queue, has pumped its own. A thread blocked waiting on *this* thread to cancel
+    // something wakes up when this changes, so that it pumps its own queue in turn: this thread,
+    // or one it is waiting on, may be waiting for that. See XThreadEvent::ensureDoneOrCanceled().
 
     bool isDispatchNeeded() const {
       return !start.empty() || !cancel.empty() || !replies.empty() || !fulfilled.empty();
@@ -940,17 +937,23 @@ void XThreadEvent::ensureDoneOrCanceled() {
           // If, while waiting for other threads to process our cancellation request, we have
           // cancellation requests queued back to this thread, we must process them. Otherwise,
           // we could deadlock with two threads waiting on each other to process cancellations.
+          // The request we're waiting on may also be stuck behind such a cycle: the other thread
+          // may be processing it right now and be blocked canceling something on a third thread,
+          // which in turn waits on us.
           //
-          // We don't have a terribly good way to detect this, except to check if the remote
-          // thread is itself waiting for cancellations and, if so, wake ourselves up to check for
-          // cancellations to process. This will busy-loop but at least it should eventually
-          // resolve assuming fair scheduling.
+          // So each time around the loop, we pump our own cancellation queue and then increment
+          // our `cancelWaitGeneration`. Between pumps we sleep until our request is done or the
+          // other thread's generation changes, which means it has pumped its own queue since we
+          // last looked -- possibly queuing requests to us, or completing work that a request to
+          // us was waiting on. That wakes every thread in a cycle of waiting threads in turn:
+          // a thread which was asleep has, by definition, a target whose last increment preceded
+          // its own, and the increments can't all precede each other around a cycle.
           //
-          // To make things extra-annoying, in order to update our waitingForCancel flag, we have
-          // to lock our own executor state, but we can't take both locks at once, so we have to
-          // release the other lock in the meantime.
+          // To make things extra-annoying, in order to update our own state, we have to lock our
+          // own executor state, but we can't take both locks at once, so we have to release the
+          // other lock in the meantime.
 
-          // Make sure we unset waitingForCancel on the way out.
+          // Process any cancellations queued to us on the way out.
           KJ_DEFER({
             lock = {};
 
@@ -958,7 +961,6 @@ void XThreadEvent::ensureDoneOrCanceled() {
             KJ_DEFER(selfExecutor.impl->processAsyncCancellations(eventsToCancelOutsideLock));
 
             auto selfLock = selfExecutor.impl->state.lockExclusive();
-            selfLock->waitingForCancel = false;
             selfLock->dispatchCancels(eventsToCancelOutsideLock);
 
             // We don't need to re-take the lock on the other executor here; it's not used again
@@ -966,46 +968,32 @@ void XThreadEvent::ensureDoneOrCanceled() {
           });
 
           while (kj::atomicLoad(&state, kj::AtomicMemoryOrder::ACQUIRE) != DONE) {
-            bool otherThreadIsWaiting = lock->waitingForCancel;
+            // Read the other thread's generation before pumping our own queue. If it pumps after
+            // this point, then the wait below doesn't block.
+            uint otherGeneration = lock->cancelWaitGeneration;
 
-            // Make sure our waitingForCancel is on and dispatch any pending cancellations on this
-            // thread.
+            // Dispatch any pending cancellations on this thread, then announce that we have.
             lock = {};
             {
               Vector<_::XThreadEvent*> eventsToCancelOutsideLock;
               KJ_DEFER(selfExecutor.impl->processAsyncCancellations(eventsToCancelOutsideLock));
 
               auto selfLock = selfExecutor.impl->state.lockExclusive();
-              selfLock->waitingForCancel = true;
 
               // Note that we don't have to proactively delete the PromiseNodes extracted from
               // the canceled events because those nodes belong to this thread and can't possibly
               // continue executing while we're blocked here.
               selfLock->dispatchCancels(eventsToCancelOutsideLock);
-            }
-
-            if (otherThreadIsWaiting) {
-              // We know the other thread was waiting for cancellations to complete a moment ago.
-              // We may have just processed the necessary cancellations in this thread, in which
-              // case the other thread needs a chance to receive control and notice this. Or, it
-              // may be that the other thread is waiting for some third thread to take action.
-              // Either way, we should yield control here to give things a chance to settle.
-              // Otherwise we could end up in a tight busy loop.
-#if _WIN32
-              Sleep(0);
-#else
-              sched_yield();
-#endif
+              ++selfLock->cancelWaitGeneration;
             }
 
             // OK now we can take the original lock again.
             lock = targetExecutor->impl->state.lockExclusive();
 
-            // OK, now we can wait for the other thread to either process our cancellation or
-            // indicate that it is waiting for remote cancellation.
+            // Wait for the other thread to either process our cancellation or pump its own queue.
             lock.wait([&](const Executor::Impl::State& executorState) {
               return kj::atomicLoad(&state, kj::AtomicMemoryOrder::ACQUIRE) == DONE ||
-                  executorState.waitingForCancel;
+                  executorState.cancelWaitGeneration != otherGeneration;
             });
           }
         } else {
