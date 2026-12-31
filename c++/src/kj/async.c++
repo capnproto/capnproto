@@ -2332,7 +2332,7 @@ Event::~Event() noexcept {  // intentionally noexcept
   if (KJ_UNLIKELY(threadLocalCurrentlyFiring == this)) {
     // If this fails, we'll abort due to `noexcept`. That's good because otherwise we're likely to
     // be in a use-after-free situation.
-    KJ_FAIL_REQUIRE("Promise callback destroyed itself.");
+    KJ_FAIL_REQUIRE("Promise callback destroyed itself.", location);
   }
   disarm();
 }

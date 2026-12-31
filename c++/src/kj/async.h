@@ -237,13 +237,12 @@ public:
   // *Advanced implementation tips:*  Most users will never need to worry about the below, but
   // it is good to be aware of.
   //
-  // As an optimization, if the callback function `func` does _not_ return another promise, then
-  // execution of `func` itself may be delayed until its result is known to be needed.  The
-  // expectation here is that `func` is just doing some transformation on the results, not
-  // scheduling any other actions, therefore the system doesn't need to be proactive about
-  // evaluating it.  This way, a chain of trivial then() transformations can be executed all at
-  // once without repeatedly re-scheduling through the event loop.  Use the `eagerlyEvaluate()`
-  // method to suppress this behavior.
+  // If the callback function `func` does _not_ return another promise, then execution of `func`
+  // is deferred until its result is actually requested by a consumer (`get()`).  Originally an
+  // optimization so a chain of trivial then() transformations can run together without repeatedly
+  // re-scheduling through the event loop, this deferral is now relied upon for correctness by
+  // `kj::SingleTask` (which clears its slot before evaluating lazy continuations on the input
+  // promise).  Use the `eagerlyEvaluate()` method to suppress this behavior.
   //
   // On the other hand, if `func` _does_ return another promise, then the system evaluates `func`
   // as soon as possible, because the promise it returns might be for a newly-scheduled
@@ -963,11 +962,28 @@ class SingleTask: private AsyncObject {
   // reentrancy/busy guard), and exceptions thrown by callbacks are logged and swallowed rather
   // than propagated.
   //
-  // Put reentrant work in the callbacks, not in the input promise. The slot is cleared when
-  // the terminal event fires, BEFORE evaluating lazy continuations and destroying the input.
-  // From then on delivery cannot be canceled, even by cleanup that destroys the slot. Ensure
-  // any borrows used in delivery survive that cleanup. Earlier stages (e.g. a coroutine or a
-  // continuation returning a promise) can run while still pending and must not cancel themselves.
+  // When the terminal event fires, the slot is cleared BEFORE evaluating lazy continuations and
+  // destroying the input. From then on delivery cannot be canceled, even by cleanup that destroys
+  // the slot. Ensure any borrows used in delivery survive that cleanup.
+  //
+  // Only code that runs after the slot is cleared may start or replace a task, call cancel(), or
+  // destroy the SingleTask. Such code includes the callbacks passed to SingleTask's then() and
+  // catch_(), as well as any trailing continuations on the input promise that do not return a
+  // promise. Eagerly evaluated stages (such as a coroutine body, a continuation that returns a
+  // promise, or anything before that continuation) run before the terminal event fires, while the
+  // slot still owns the task, and must not modify or destroy the SingleTask.
+  //
+  // SingleTask's callbacks must return void because returning a promise would run the callback
+  // eagerly, before the slot is cleared. Prefer them over input continuations for work that
+  // modifies or destroys the SingleTask so that this is checked at compile time.
+  //
+  //   // WRONG: Returning a promise makes this input continuation run while `task` is still
+  //   // pending, so `destroySelf()` (or canceling/replacing `task`) aborts. Passing this
+  //   // lambda to SingleTask's then() instead fails to compile.
+  //   task.start(readNext().then([this](Message msg) -> kj::Promise<void> {
+  //     if (msg.isClose()) { destroySelf(); return kj::READY_NOW; }
+  //     return handleAsync(kj::mv(msg));
+  //   })).catch_([this](kj::Exception&& e) { abort(kj::mv(e)); });
   //
   // Typical usage:
   //

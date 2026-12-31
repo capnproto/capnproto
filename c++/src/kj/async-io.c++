@@ -2443,24 +2443,24 @@ private:
   }
 
   void ensurePulling() {
-    if (!pullTask.isPending()) {
-      pullTask.start(pullLoop())
-          .then([this]() {
-            // Re-check in case a sink was added while pullLoop() was winding down.
-            if (analyzeSinks() != kj::none) {
-              ensurePulling();
-            }
-          })
-          .catch_([this](Exception&& exception) {
-            // Exception from our loop, not from inner tryRead(). Something is broken; tell
-            // everybody!
-            for (auto& branch: branches) {
-              KJ_IF_SOME(sink, branch.sink) {
-                sink.reject(KJ_EXCEPTION(FAILED, "Exception in tee loop", exception));
-              }
-            }
-          });
+    if (!pulling) {
+      pulling = true;
+      UnwindDetector unwind;
+      KJ_DEFER(if (unwind.isUnwinding()) pulling = false);
+      pullPromise = pull();
     }
+  }
+
+  Promise<void> pull() {
+    return pullLoop().eagerlyEvaluate([this](Exception&& exception) {
+      // Exception from our loop, not from inner tryRead(). Something is broken; tell everybody!
+      pulling = false;
+      for (auto& branch: branches) {
+        KJ_IF_SOME(sink, branch.sink) {
+          sink.reject(KJ_EXCEPTION(FAILED, "Exception in tee loop", exception));
+        }
+      }
+    });
   }
 
   constexpr static size_t MAX_BLOCK_SIZE = 1 << 14;  // 16k
@@ -2470,7 +2470,8 @@ private:
   Maybe<uint64_t> length;
   List<Branch, &Branch::link> branches;
   Maybe<Stoppage> stoppage;
-  SingleTask pullTask;
+  Promise<void> pullPromise = READY_NOW;
+  bool pulling = false;
 
 private:
   Promise<void> pullLoop() {
@@ -2496,6 +2497,7 @@ private:
 
       if (need == kj::none) {
         // No more sinks, stop pulling.
+        pulling = false;
         return READY_NOW;
       }
 
