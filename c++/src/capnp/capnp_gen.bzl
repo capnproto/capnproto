@@ -7,9 +7,11 @@ capnp_provider = provider("Capnproto Provider", fields = {
 })
 
 def _workspace_path(label, path):
-    if label.repo_root == "":
+    # Label.repo_root was introduced in Bazel 9; fall back to workspace_root for Bazel 7/8.
+    repo_root = label.repo_root if hasattr(label, "repo_root") else label.workspace_root
+    if repo_root == "":
         return path
-    return label.repo_root + "/" + path
+    return repo_root + "/" + path
 
 def _capnp_gen_impl(ctx):
     label = ctx.label
