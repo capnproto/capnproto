@@ -57,6 +57,13 @@ public:
     // Clients at both levels call `HttpService.request()` and accept streamed, inline and returned
     // responses. A LEVEL_3 server may send an inline response or return one, if the request
     // advertises support for it.
+    //
+    // Clients at both levels also send a request body in `HttpRequest.inlineBody` if it is small,
+    // has a known size and can be read without waiting. So every server they can reach has to
+    // understand that field first, and can't be rolled back past that point while clients are
+    // sending it. An older server ignores the field, and a handler that reads the body then hangs
+    // until the client cancels. A server that calls `RpcSystem::setFlowLimit()` must leave room for
+    // inline bodies, since they count against the limit until `request()` completes.
 
     // There used to be a LEVEL_1, which used `startRequest()`, the original version of the
     // protocol. Support for this level was removed in the v2 branch in order to simplify the code.
@@ -92,7 +99,7 @@ public:
   };
 
   static constexpr size_t MAX_INLINE_BODY_SIZE = 16384;
-  // The largest response body that LEVEL_3 sends inline.
+  // The largest body that is sent inline, in a request or in a response (LEVEL_3).
 
   HttpOverCapnpFactory(ByteStreamFactory& streamFactory, HeaderIdBundle headerIds,
                        OptimizationLevel peerOptimizationLevel);

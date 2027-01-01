@@ -3254,10 +3254,13 @@ KJ_TEST("WebSocket masked lengths, fragment alignments, and zero-byte masks") {
 
 class WebSocketErrorCatcher : public WebSocketErrorHandler {
 public:
+  kj::Vector<kj::String> descriptions;
   kj::Vector<kj::WebSocket::ProtocolError> errors;
 
   kj::Exception handleWebSocketProtocolError(kj::WebSocket::ProtocolError protocolError) override {
     auto exception = KJ_EXCEPTION(FAILED, protocolError.description);
+    // `description` is only valid during this call, so keep a copy.
+    protocolError.description = descriptions.add(kj::str(protocolError.description));
     errors.add(kj::mv(protocolError));
     return exception;
   }
@@ -7266,6 +7269,114 @@ KJ_TEST("newHttpClient from HttpService") {
   for (auto& testCase: PIPELINE_TESTS) {
     testHttpClient(waitScope, table, *client, testCase);
   }
+}
+
+class EchoAfterHeadersService final: public HttpService {
+  // Sends the response headers before reading the request body, then echoes the body.
+public:
+  explicit EchoAfterHeadersService(HttpHeaderTable& headerTable): headerTable(headerTable) {}
+
+  Promise<void> request(
+      HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+      kj::AsyncInputStream& requestBody, Response& response) override {
+    auto length = requestBody.tryGetLength();
+    auto body = response.send(200, "OK", HttpHeaders(headerTable), length);
+    co_await requestBody.pumpTo(*body);
+  }
+
+private:
+  HttpHeaderTable& headerTable;
+};
+
+void testRequestWithBody(HttpClient& client, HttpHeaderTable& headerTable, WaitScope& waitScope) {
+  for (kj::Maybe<uint64_t> length: {kj::Maybe<uint64_t>(uint64_t(6)), kj::Maybe<uint64_t>()}) {
+    auto pipe = newOneWayPipe(length);
+    auto promise = client.requestWithBody(
+        HttpMethod::POST, "/", HttpHeaders(headerTable), kj::mv(pipe.in));
+
+    // The response starts before any of the body is written, and the body is read after that.
+    auto response = promise.wait(waitScope);
+    KJ_EXPECT(response.statusCode == 200);
+    KJ_EXPECT(response.body->tryGetLength() == length);
+    auto write = pipe.out->write("foobar"_kjb).then([&]() { pipe.out = nullptr; })
+        .eagerlyEvaluate(nullptr);
+    KJ_EXPECT(response.body->readAllText().wait(waitScope) == "foobar");
+    write.wait(waitScope);
+  }
+
+  // Dropping the response drops the request body.
+  auto pipe = newOneWayPipe();
+  {
+    auto response = client.requestWithBody(
+        HttpMethod::POST, "/", HttpHeaders(headerTable), kj::mv(pipe.in)).wait(waitScope);
+  }
+  KJ_EXPECT(pipe.out->whenWriteDisconnected().poll(waitScope));
+}
+
+KJ_TEST("HttpClient::requestWithBody() over a connection") {
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+
+  HttpHeaderTable table;
+  EchoAfterHeadersService service(table);
+  HttpServer server(timer, table, service);
+  auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+
+  auto client = newHttpClient(table, *pipe.ends[1]);
+  testRequestWithBody(*client, table, waitScope);
+}
+
+KJ_TEST("HttpClient::requestWithBody() fails if the body does before the response starts") {
+  class FailingStream final: public kj::AsyncInputStream {
+  public:
+    kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+      return KJ_EXCEPTION(FAILED, "the body's stream failed");
+    }
+  };
+  class ShortStream final: public kj::AsyncInputStream {
+  public:
+    kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+      return size_t(0);
+    }
+    kj::Maybe<uint64_t> tryGetLength() override { return uint64_t(6); }
+  };
+  class NeverRespondingService final: public HttpService {
+  public:
+    Promise<void> request(
+        HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+        kj::AsyncInputStream& requestBody, Response& response) override {
+      co_await requestBody.readAllBytes();
+      KJ_FAIL_EXPECT("the server should not get the whole body");
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
+  };
+
+  KJ_HTTP_TEST_SETUP_IO;
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  HttpHeaderTable table;
+  NeverRespondingService service;
+
+  auto post = [&](kj::Own<kj::AsyncInputStream> body) {
+    auto pipe = KJ_HTTP_TEST_CREATE_2PIPE;
+    HttpServer server(timer, table, service);
+    auto listenTask = server.listenHttp(kj::mv(pipe.ends[0]));
+    auto client = newHttpClient(table, *pipe.ends[1]);
+    client->requestWithBody(HttpMethod::POST, "/", HttpHeaders(table), kj::mv(body))
+        .wait(waitScope);
+  };
+
+  KJ_EXPECT_THROW_MESSAGE("the body's stream failed", post(kj::heap<FailingStream>()));
+  KJ_EXPECT_THROW_MESSAGE("request body ended before its declared size",
+      post(kj::heap<ShortStream>()));
+}
+
+KJ_TEST("HttpClient::requestWithBody() on an HttpService") {
+  KJ_HTTP_TEST_SETUP_IO;
+  HttpHeaderTable table;
+  EchoAfterHeadersService service(table);
+  auto client = newHttpClient(service);
+  testRequestWithBody(*client, table, waitScope);
 }
 
 KJ_TEST("newHttpClient from HttpService WebSockets") {

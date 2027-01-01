@@ -6589,6 +6589,31 @@ private:
 
 }  // namespace
 
+kj::Promise<HttpClient::Response> HttpClient::requestWithBody(
+    HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+    kj::Own<kj::AsyncInputStream> body) {
+  auto length = body->tryGetLength();
+  auto req = request(method, url, headers, length);
+  auto pump = body->pumpTo(*req.body).then([length](uint64_t amount) {
+    KJ_IF_SOME(l, length) {
+      if (amount < l) {
+        kj::throwException(KJ_EXCEPTION(DISCONNECTED,
+            "request body ended before its declared size", amount, l));
+      }
+    }
+  }).attach(kj::mv(req.body), kj::mv(body)).fork();
+
+  // If the body fails, the server may keep waiting for the rest of it and never respond.
+  auto failure = pump.addBranch().then([]() -> kj::Promise<Response> { return kj::NEVER_DONE; });
+
+  // The server may respond before it has read the whole body, so keep pumping until the caller is
+  // done with the response.
+  return req.response.then([pump = pump.addBranch()](Response&& response) mutable {
+    response.body = response.body.attach(kj::mv(pump));
+    return kj::mv(response);
+  }).exclusiveJoin(kj::mv(failure));
+}
+
 kj::Promise<HttpClient::WebSocketResponse> HttpClient::openWebSocket(
     kj::StringPtr url, const HttpHeaders& headers) {
   return request(HttpMethod::GET, url, headers, kj::none)
@@ -7647,13 +7672,21 @@ public:
 
   Request request(HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
                   kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
+    auto pipe = newOneWayPipe(expectedBodySize);
+    return {
+      kj::mv(pipe.out),
+      requestWithBody(method, url, headers, kj::mv(pipe.in))
+    };
+  }
+
+  kj::Promise<Response> requestWithBody(
+      HttpMethod method, kj::StringPtr url, const HttpHeaders& headers,
+      kj::Own<kj::AsyncInputStream> body) override {
     // We have to clone the URL and headers because HttpService implementation are allowed to
     // assume that they remain valid until the service handler completes whereas HttpClient callers
     // are allowed to destroy them immediately after the call.
     auto urlCopy = kj::str(url);
     auto headersCopy = kj::heap(headers.clone());
-
-    auto pipe = newOneWayPipe(expectedBodySize);
 
     // TODO(cleanup): The ownership relationships here are a mess. Can we do something better
     //   involving a PromiseAdapter, maybe?
@@ -7663,14 +7696,11 @@ public:
     auto requestPaf = kj::newPromiseAndFulfiller<kj::Promise<void>>();
     responder->setPromise(kj::mv(requestPaf.promise));
 
-    auto promise = service.request(method, urlCopy, *headersCopy, *pipe.in, *responder)
-        .attach(kj::mv(pipe.in), kj::mv(urlCopy), kj::mv(headersCopy));
+    auto promise = service.request(method, urlCopy, *headersCopy, *body, *responder)
+        .attach(kj::mv(body), kj::mv(urlCopy), kj::mv(headersCopy));
     requestPaf.fulfiller->fulfill(kj::mv(promise));
 
-    return {
-      kj::mv(pipe.out),
-      paf.promise.attach(kj::mv(responder))
-    };
+    return paf.promise.attach(kj::mv(responder));
   }
 
   kj::Promise<WebSocketResponse> openWebSocket(
