@@ -41,6 +41,12 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
+      - name: check for @capnp-cpp self-references
+        run: |
+          if grep -rn --include='*.bazel' --include='*.bzl' '@capnp-cpp' c++; then
+            echo "Use repository-relative labels, not @capnp-cpp//" >&2
+            exit 1
+          fi
       - name: install dependencies
         run: eval "$INSTALL_DEPS" && install_deps 20 && sudo apt-get install --no-upgrade --no-install-recommends -y gcc-15
       - name: test
