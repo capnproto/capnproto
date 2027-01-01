@@ -31,6 +31,7 @@
 #endif
 
 #include "rpc-twoparty.h"
+#include "membrane.h"
 #include "test-util.h"
 #include <capnp/rpc.capnp.h>
 #include <kj/debug.h>
@@ -1032,6 +1033,128 @@ KJ_TEST("attached FD outlives a capability dropped before the message is written
   wroteFd.promise.wait(io.waitScope);
   KJ_EXPECT(gate.statSucceeded);
   KJ_EXPECT((gate.mode & S_IFMT) == S_IFSOCK, gate.mode);
+}
+
+class RevocableFdPolicy final: public MembranePolicy {
+  // Lets everything through, FDs included, until `revoked` rejects.
+
+public:
+  explicit RevocableFdPolicy(kj::Promise<void> revoked): revoked(revoked.fork()) {}
+
+  kj::Maybe<Capability::Client> inboundCall(
+      uint64_t interfaceId, uint16_t methodId, Capability::Client target) override {
+    return kj::none;
+  }
+  kj::Maybe<Capability::Client> outboundCall(
+      uint64_t interfaceId, uint16_t methodId, Capability::Client target) override {
+    return kj::none;
+  }
+  kj::Maybe<kj::Promise<void>> onRevoked() override { return revoked.addBranch(); }
+  bool allowFdPassthrough() override { return true; }
+
+private:
+  kj::ForkedPromise<void> revoked;
+};
+
+KJ_TEST("attached FD outlives a membrane revoked before the message is written") {
+  // Revoking a membrane drops the capability inside it, even while a queued message still holds a
+  // reference to the membrane's own capability. The message must be written with the right FD all
+  // the same.
+
+  auto io = kj::setupAsyncIo();
+  auto pipe = io.provider->newCapabilityPipe();
+
+  int socketFds[2]{};
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, socketFds));
+  kj::OwnFd peerEnd(socketFds[0]);
+  kj::OwnFd heldEnd(socketFds[1]);
+
+  auto sawFdWrite = kj::newPromiseAndFulfiller<void>();
+  auto release = kj::newPromiseAndFulfiller<void>();
+  auto wroteFd = kj::newPromiseAndFulfiller<void>();
+  auto destroyed = kj::newPromiseAndFulfiller<void>();
+  auto revoker = kj::newPromiseAndFulfiller<void>();
+
+  AsyncCapabilityMessageStream serverStream(*pipe.ends[0]);
+  FdWriteGate gate(serverStream, kj::mv(sawFdWrite.fulfiller), kj::mv(release.promise),
+      kj::mv(wroteFd.fulfiller));
+  TwoPartyVatNetwork network(gate, 1, rpc::twoparty::Side::SERVER);
+  auto rpcServer = makeRpcServer(network, membrane(
+      test::TestMoreStuff::Client(
+          kj::heap<FdCapHolder>(kj::mv(heldEnd), kj::mv(destroyed.fulfiller))),
+      kj::rc<RevocableFdPolicy>(kj::mv(revoker.promise))));
+
+  TwoPartyClient client(*pipe.ends[1], 1);
+  auto promise = client.bootstrap().castAs<test::TestMoreStuff>().getHeldRequest().send();
+
+  // Wait until the server has built its Return message and chosen the FD to attach to it.
+  sawFdWrite.promise.wait(io.waitScope);
+
+  // Revoke the membrane. The capability inside closes its FD.
+  revoker.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "revoked"));
+  KJ_EXPECT(destroyed.promise.poll(io.waitScope));
+
+  // Let the write proceed, and confirm the peer is being handed the socket we meant to send.
+  release.fulfiller->fulfill();
+  wroteFd.promise.wait(io.waitScope);
+  KJ_EXPECT(gate.statSucceeded);
+  KJ_EXPECT((gate.mode & S_IFMT) == S_IFSOCK, gate.mode);
+}
+
+KJ_TEST("revoking a membrane doesn't leak an unrelated file that reuses the FD's number") {
+  // Like the previous test, but another file is given the number before the message is written. The
+  // peer must receive the file that was attached, not the one which has that number by then.
+
+  auto io = kj::setupAsyncIo();
+  auto pipe = io.provider->newCapabilityPipe();
+
+  // The file we mean to send. Whoever receives it reads "public".
+  int socketFds[2]{};
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, socketFds));
+  kj::OwnFd peerEnd(socketFds[0]);
+  kj::OwnFd heldEnd(socketFds[1]);
+  int number = heldEnd.get();
+  kj::FdOutputStream(peerEnd.get()).write("public"_kjb);
+
+  // A file which is never attached to any message. Whoever gets hold of it reads "secret".
+  int secretFds[2]{};
+  KJ_SYSCALL(kj::miniposix::pipe(secretFds));
+  kj::OwnFd secretIn(secretFds[0]);
+  kj::OwnFd secretOut(secretFds[1]);
+  kj::FdOutputStream(secretOut.get()).write("secret"_kjb);
+
+  auto sawFdWrite = kj::newPromiseAndFulfiller<void>();
+  auto release = kj::newPromiseAndFulfiller<void>();
+  auto wroteFd = kj::newPromiseAndFulfiller<void>();
+  auto destroyed = kj::newPromiseAndFulfiller<void>();
+  auto revoker = kj::newPromiseAndFulfiller<void>();
+
+  AsyncCapabilityMessageStream serverStream(*pipe.ends[0]);
+  FdWriteGate gate(serverStream, kj::mv(sawFdWrite.fulfiller), kj::mv(release.promise),
+      kj::mv(wroteFd.fulfiller));
+  TwoPartyVatNetwork network(gate, 1, rpc::twoparty::Side::SERVER);
+  auto rpcServer = makeRpcServer(network, membrane(
+      test::TestMoreStuff::Client(
+          kj::heap<FdCapHolder>(kj::mv(heldEnd), kj::mv(destroyed.fulfiller))),
+      kj::rc<RevocableFdPolicy>(kj::mv(revoker.promise))));
+
+  TwoPartyClient client(*pipe.ends[1], 1);
+  auto promise = client.bootstrap().castAs<test::TestMoreStuff>().getHeldRequest().send();
+  sawFdWrite.promise.wait(io.waitScope);
+
+  // Revoke the membrane, which closes the FD, and give its number to the secret file.
+  revoker.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "revoked"));
+  KJ_ASSERT(destroyed.promise.poll(io.waitScope));
+  KJ_SYSCALL(dup2(secretIn.get(), number));
+  kj::OwnFd reused(number);
+
+  release.fulfiller->fulfill();
+  auto cap = promise.wait(io.waitScope).getCap();
+  int received = KJ_ASSERT_NONNULL(cap.getFd().wait(io.waitScope));
+
+  char buffer[6]{};
+  kj::FdInputStream(received).read(kj::asBytes(buffer));
+  KJ_EXPECT(kj::heapString(buffer, sizeof(buffer)) == "public");
 }
 
 class BorrowedFdCap final: public test::TestInterface::Server {
