@@ -23,6 +23,7 @@
 
 #include "async-prelude.h"
 #include <kj/exception.h>
+#include <kj/list.h>
 #include <kj/refcount.h>
 
 KJ_BEGIN_HEADER
@@ -1104,6 +1105,10 @@ private:
 // =======================================================================================
 // Cross-thread execution.
 
+namespace _ {
+class CrossThreadWakeable;
+}
+
 class Executor {
   // Executes code on another thread's event loop.
   //
@@ -1221,6 +1226,7 @@ private:
   // To avoid including mutex.h...
 
   friend class EventLoop;
+  friend class _::CrossThreadWakeable;
   friend class _::XThreadEvent;
   friend class _::XThreadPaf;
 
@@ -1301,6 +1307,42 @@ public:
 };
 
 namespace _ {  // private
+
+class CrossThreadWakeable {
+  // Private, allocation-free notification for adapters that work directly with KJ's Event
+  // internals. Like Event, this is not a stable application API.
+
+public:
+  bool tryEnqueue(const Executor& executor);
+  // May be called from any thread, even without an EventLoop. Returns false if the target loop
+  // has exited. If EventPort::wake() throws (e.g. UNIMPLEMENTED), the node is removed and the
+  // exception propagates. On success, exactly one callback runs on the target thread unless
+  // tryDequeue() removes the node first.
+  //
+  // Keep this object alive and do not enqueue it again while queued. The node is unlinked before
+  // either callback, so it can be re-enqueued or destroyed there.
+
+  bool tryDequeue(const Executor& executor);
+  // Call on the target loop's thread, even outside a WaitScope or during cancelOnLoopExit().
+  // Returns true if the node was removed without invoking either callback, even during dispatch
+  // or cancellation of its batch. Once the loop has been destroyed, returns false on any thread.
+  // Stop all producers before tearing down an adapter. Takes linear time in the queue size.
+
+  virtual void runOnEventLoop() = 0;
+  // Called outside the executor lock during wait() or poll(). May arm an Event. If callbacks
+  // throw, the executor finishes the batch and propagates the first exception unless dispatch
+  // itself is unwinding. It logs any callback exceptions it cannot propagate.
+
+  virtual void cancelOnLoopExit() noexcept = 0;
+  // Called instead if the loop exits before dispatch. The loop is no longer current.
+
+protected:
+  ~CrossThreadWakeable() noexcept(false) = default;
+
+private:
+  ListLink<CrossThreadWakeable> link;
+  friend class kj::Executor;
+};
 
 class TraceBuilder;
 
@@ -1598,6 +1640,7 @@ private:
   friend class _::Event;
   friend class WaitScope;
   friend class Executor;
+  friend class _::CrossThreadWakeable;
   friend class _::XThreadEvent;
   friend class _::XThreadPaf;
   friend class _::FiberBase;
