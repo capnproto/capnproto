@@ -242,11 +242,13 @@ includecapnpcompat_HEADERS =                                   \
 
 if BUILD_KJ_TLS
 MAYBE_KJ_TLS_LA=libkj-tls.la
+MAYBE_KJ_TLS_LIBS=-lssl -lcrypto
 MAYBE_KJ_TLS_TESTS=                                            \
   src/kj/compat/readiness-io-test.c++                          \
   src/kj/compat/tls-test.c++
 else
 MAYBE_KJ_TLS_LA=
+MAYBE_KJ_TLS_LIBS=
 MAYBE_KJ_TLS_TESTS=
 endif
 
@@ -564,6 +566,7 @@ capnp_test_LDADD =                                             \
   libkj-async.la                                               \
   libkj-test.la                                                \
   libkj.la                                                     \
+  $(MAYBE_KJ_TLS_LIBS)                                         \
   $(ASYNC_LIBS)                                                \
   $(PTHREAD_LIBS)
 
