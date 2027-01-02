@@ -714,6 +714,15 @@ private:
     bool isTailCall = false;
     // Is this a tail call?  If so, we don't expect to receive results in the `Return`.
 
+    kj::HashSet<kj::Array<PipelineOp>> pipelinedOps;
+    // Pipeline transforms on which calls or descriptors were sent while awaiting `Return`.
+    // Used in `handleReturn()` to embargo capabilities extracted directly from the awaited
+    // `Return.results` so they cannot overtake earlier pipelined calls.
+
+    uint64_t embargoTag = 0;
+    // Monotonically assigned per-question identity (non-zero once pipelinedOps is non-empty)
+    // so EmbargoedReturnClient never falsely matches a later question that reuses QuestionId.
+
     bool skipFinish = false;
     // If true, don't send a Finish message.
     //
@@ -875,6 +884,8 @@ private:
   kj::Maybe<kj::Function<kj::String(const kj::Exception&)>&> traceEncoder;
 
   kj::Own<RpcSystemBrand> brand;
+  char embargoBrand = 0;
+  uint64_t nextReturnEmbargoTag = 0;
 
   kj::TaskSet tasks;
 
@@ -1003,6 +1014,7 @@ private:
     }
 
     virtual bool promiseResolvedToThis(bool receivedCall) { return false; }
+    virtual uint64_t getPipelinedQuestionTag() { return 0; }
     // Called to indicate that an RPC promise was resolved (via a `Resolve` message we received)
     // to point to this client (i.e. the `CapDescriptor` for the resolution pointed to another
     // import table entry). `receivedCall` is true if the resolving promise had received calls
@@ -1290,8 +1302,13 @@ private:
                    kj::Array<PipelineOp>&& ops)
         : RpcClient(connectionState), questionRef(kj::mv(questionRef)), ops(kj::mv(ops)) {}
 
+    uint64_t getPipelinedQuestionTag() override {
+      return questionRef->getEmbargoTag();
+    }
+
     WriteDescriptorResult writeDescriptor(rpc::CapDescriptor::Builder descriptor,
                                           OutgoingFds& fds) override {
+      questionRef->recordPipelinedOps(ops);
       auto promisedAnswer = descriptor.initReceiverAnswer();
       promisedAnswer.setQuestionId(questionRef->getId());
       promisedAnswer.adoptTransform(fromPipelineOps(
@@ -1304,6 +1321,7 @@ private:
 
     kj::Maybe<kj::Rc<ClientHook>> writeTarget(
         rpc::MessageTarget::Builder target) override {
+      questionRef->recordPipelinedOps(ops);
       auto builder = target.initPromisedAnswer();
       builder.setQuestionId(questionRef->getId());
       builder.adoptTransform(fromPipelineOps(Orphanage::getForMessageContaining(builder), ops));
@@ -1327,6 +1345,51 @@ private:
   private:
     kj::Own<QuestionRef> questionRef;
     kj::Array<PipelineOp> ops;
+  };
+
+  class EmbargoedReturnClient final: public ClientHook {
+    // Wraps a local promise client enforcing a loopback embargo on a capability extracted
+    // from a `Return.results` message whose question had pipelined calls.
+    //
+    // Branded with `connectionState.embargoBrand` (distinct from the RPC network brand) so it
+    // behaves like a normal local promise client when passed across any connection, while
+    // allowing `PromiseClient::resolve()` for the exact same question instance (identified by
+    // monotonic `embargoTag`, never aliased by QuestionId reuse) to share the embargo instead
+    // of issuing a duplicate `Disembargo`.
+  public:
+    EmbargoedReturnClient(const void* brand, uint64_t embargoTag, kj::Rc<ClientHook> inner)
+        : ClientHook(brand), embargoTag(embargoTag), inner(kj::mv(inner)) {}
+
+    bool matchesTag(uint64_t tag) const {
+      return tag != 0 && tag == embargoTag;
+    }
+
+    Request<AnyPointer, AnyPointer> newCall(
+        uint64_t interfaceId, uint16_t methodId, kj::Maybe<MessageSize> sizeHint,
+        CallHints hints) override {
+      return inner->newCall(interfaceId, methodId, sizeHint, hints);
+    }
+    VoidPromiseAndPipeline call(uint64_t interfaceId, uint16_t methodId,
+                                kj::Rc<CallContextHook> context, CallHints hints) override {
+      return inner->call(interfaceId, methodId, kj::mv(context), hints);
+    }
+    kj::Maybe<ClientHook&> getResolved() override {
+      return inner->getResolved();
+    }
+    kj::Maybe<kj::Promise<kj::Rc<ClientHook>>> whenMoreResolved() override {
+      return inner->whenMoreResolved();
+    }
+    kj::Maybe<int> getFd() override {
+      return inner->getFd();
+    }
+    void debugInfo(kj::Vector<kj::ConstString>& chain) override {
+      chain.add("embargoedReturn"_kjc);
+      inner->debugInfo(chain);
+    }
+
+  private:
+    uint64_t embargoTag;
+    kj::Rc<ClientHook> inner;
   };
 
   class PromiseClient final: public RpcClient {
@@ -1517,6 +1580,12 @@ private:
         // us so wouldn't reflect the disembargo. Luckily, there's no need: call ordering is
         // irrelevant for these since they are just going to reject all calls anyway, so we
         // do not need to worry about embargoing them.
+      } else if (replacement->isBrand(&connectionState->embargoBrand) &&
+                 kj::downcast<EmbargoedReturnClient>(*replacement).matchesTag(
+                     kj::downcast<RpcClient>(*cap).getPipelinedQuestionTag())) {
+        // This capability was already embargoed in `handleReturn()` for this exact question
+        // instance. Sharing it avoids a duplicate `Disembargo` and keeps calls on the pipelined
+        // promise and calls on the awaited response in the same FIFO embargo queue.
       } else {
         // The new capability is local, or on another connection that we forward to. The peer
         // can only have described the latter as `receiverHosted` or `receiverAnswer`, meaning
@@ -2451,6 +2520,24 @@ private:
 
     inline QuestionId getId() const { return id; }
 
+    inline uint64_t getEmbargoTag() const { return embargoTag; }
+
+    void recordPipelinedOps(kj::ArrayPtr<const PipelineOp> ops) {
+      KJ_IF_SOME(c, connectionState) {
+        KJ_IF_SOME(question, c->questions.find(id)) {
+          if (question.isAwaitingReturn) {
+            if (question.embargoTag == 0) {
+              question.embargoTag = ++c->nextReturnEmbargoTag;
+              embargoTag = question.embargoTag;
+            }
+            if (!question.pipelinedOps.contains(ops)) {
+              question.pipelinedOps.insert(kj::heapArray(ops));
+            }
+          }
+        }
+      }
+    }
+
     void fulfill(kj::Rc<RpcResponse> response) {
       KJ_IF_SOME(f, fulfiller) {
         f->fulfill(kj::mv(response));
@@ -2484,6 +2571,7 @@ private:
   private:
     kj::Maybe<kj::Own<RpcConnectionState>> connectionState;
     QuestionId id;
+    uint64_t embargoTag = 0;
     kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Promise<kj::Rc<RpcResponse>>>>> fulfiller;
   };
 
@@ -4006,6 +4094,117 @@ private:
     KJ_UNREACHABLE;
   }
 
+  class CapIndexExtractor final: public _::CapTableReader {
+  public:
+    explicit CapIndexExtractor(uint tableSize): tableSize(tableSize) {}
+
+    kj::Maybe<uint> foundIndex;
+
+    kj::Maybe<kj::Rc<ClientHook>> extractCap(uint index) override {
+      if (index < tableSize) {
+        foundIndex = index;
+        return newBrokenCap("index probe");
+      }
+      return kj::none;
+    }
+
+    uint size() override { return tableSize; }
+
+  private:
+    uint tableSize;
+  };
+
+  kj::Maybe<uint> findPipelinedCapIndex(
+      AnyPointer::Reader content, kj::ArrayPtr<const PipelineOp> ops, uint capTableSize) {
+    _::PointerReader pointer = _::PointerHelpers<AnyPointer>::getInternalReader(content);
+    for (auto& op: ops) {
+      switch (op.type) {
+        case PipelineOp::Type::NOOP:
+          break;
+        case PipelineOp::Type::GET_POINTER_FIELD:
+          if (pointer.getPointerType() != PointerType::STRUCT) {
+            return kj::none;
+          }
+          pointer = pointer.getStruct(nullptr).getPointerField(bounded(op.pointerIndex) * POINTERS);
+          break;
+      }
+    }
+    if (pointer.getPointerType() != PointerType::CAPABILITY) {
+      return kj::none;
+    }
+    CapIndexExtractor extractor(capTableSize);
+    (void)pointer.imbue(&extractor).getCapability();
+    return extractor.foundIndex;
+  }
+
+  void embargoReturnCaps(
+      QuestionId questionId,
+      uint64_t embargoTag,
+      kj::HashSet<kj::Array<PipelineOp>>& pipelinedOps,
+      AnyPointer::Reader content,
+      kj::Array<kj::Maybe<kj::Rc<ClientHook>>>& capTableArray) {
+    // Group pipelined transforms by resolved cap table index so that if multiple distinct
+    // transforms alias the same cap table entry, every transform gets a Disembargo while
+    // sharing a single FIFO embargo queue on that cap table entry.
+    kj::HashMap<uint, kj::Vector<kj::ArrayPtr<const PipelineOp>>> opsByCapIdx;
+    for (auto& ops: pipelinedOps) {
+      KJ_IF_SOME(capIdx, findPipelinedCapIndex(content, ops, capTableArray.size())) {
+        opsByCapIdx.findOrCreate(capIdx, [&]() {
+          return kj::HashMap<uint, kj::Vector<kj::ArrayPtr<const PipelineOp>>>::Entry {
+            capIdx, kj::Vector<kj::ArrayPtr<const PipelineOp>>()
+          };
+        }).add(ops.asPtr());
+      }
+    }
+
+    for (auto& entry: opsByCapIdx) {
+      KJ_IF_SOME(cap, capTableArray[entry.key]) {
+        bool needsEmbargo = false;
+        KJ_IF_SOME(rpcCap, unwrapIfSameConnection(*cap)) {
+          needsEmbargo = rpcCap.promiseResolvedToThis(true);
+        } else if (cap->isNull() || cap->isError()) {
+          needsEmbargo = false;
+        } else {
+          needsEmbargo = true;
+        }
+
+        if (needsEmbargo && connection.is<Connected>()) {
+          kj::Vector<kj::Promise<void>> disembargoPromises;
+          for (auto ops: entry.value) {
+            auto msg = connection.get<Connected>().connection->newOutgoingMessage(
+                messageSizeHint<rpc::Disembargo>() + MESSAGE_TARGET_SIZE_HINT);
+            auto disembargo = msg->getBody().initAs<rpc::Message>().initDisembargo();
+            auto promisedAnswer = disembargo.initTarget().initPromisedAnswer();
+            promisedAnswer.setQuestionId(questionId);
+            promisedAnswer.adoptTransform(fromPipelineOps(
+                Orphanage::getForMessageContaining(promisedAnswer), ops));
+
+            EmbargoId embargoId;
+            Embargo& embargo = embargoes.next(embargoId);
+            disembargo.getContext().setSenderLoopback(embargoId);
+
+            auto paf = kj::newPromiseAndFulfiller<void>();
+            embargo.fulfiller = kj::mv(paf.fulfiller);
+            {
+              KJ_ON_SCOPE_FAILURE(embargoes.erase(embargoId, embargo));
+              msg->send();
+            }
+            disembargoPromises.add(kj::mv(paf.promise));
+          }
+
+          kj::Promise<void> allDisembargoed = disembargoPromises.size() == 1
+              ? kj::mv(disembargoPromises[0])
+              : kj::joinPromises(disembargoPromises.releaseAsArray());
+          auto embargoPromise = allDisembargoed.then([inner = kj::mv(cap)]() mutable {
+            return kj::mv(inner);
+          });
+          cap = kj::rc<EmbargoedReturnClient>(
+              &embargoBrand, embargoTag, newLocalPromiseClient(kj::mv(embargoPromise)));
+        }
+      }
+    }
+  }
+
   void handleReturn(kj::Own<IncomingRpcMessage>&& message, const rpc::Return::Reader& ret) {
     // Transitive destructors can end up manipulating the question table and invalidating our
     // pointer into it, so make sure these destructors run later.
@@ -4048,6 +4247,7 @@ private:
     KJ_IF_SOME(question, questions.find(questionId)) {
       KJ_REQUIRE(question.isAwaitingReturn, "Duplicate Return.");
       question.isAwaitingReturn = false;
+      KJ_DEFER(question.pipelinedOps.clear());
 
       if (ret.getReleaseParamCaps()) {
         exportsToRelease = kj::mv(question.paramExports);
@@ -4067,6 +4267,10 @@ private:
 
             auto payload = ret.getResults();
             auto capTableArray = receiveCaps(payload.getCapTable(), message->getAttachedFds());
+            if (question.pipelinedOps.size() > 0) {
+              embargoReturnCaps(questionId, question.embargoTag, question.pipelinedOps,
+                                payload.getContent(), capTableArray);
+            }
             questionRef.fulfill(kj::rc<RpcResponseImpl>(
                 *this, kj::addRef(questionRef), kj::mv(message),
                 kj::mv(capTableArray), payload.getContent()));

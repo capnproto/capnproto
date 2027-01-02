@@ -3808,6 +3808,210 @@ bool RpcFuzzRun::run(uint steps, bool dump) {
   return ok;
 }
 
+class RecordingCallOrder final: public test::TestCallOrder::Server {
+public:
+  RecordingCallOrder(kj::Vector<uint>& order): order(order) {}
+
+  kj::Promise<void> getCallSequence(GetCallSequenceContext context) override {
+    order.add(context.getParams().getExpected());
+    context.getResults().setN(count++);
+    return kj::READY_NOW;
+  }
+
+private:
+  kj::Vector<uint>& order;
+  uint count = 0;
+};
+
+static void runAwaitedReceiverHostedTest(bool callOnAwaitedResult) {
+  TestContext context;
+  auto& ws = context.waitScope;
+
+  auto client = context.connect().getTestMoreStuffRequest().send().getCap();
+  client.getCallSequenceRequest().send().wait(ws);
+
+  kj::Vector<uint> order;
+  auto la = test::TestCallOrder::Client(kj::heap<RecordingCallOrder>(order));
+
+  auto req = client.echoRequest();
+  req.setCap(la);
+  auto q = req.send();
+
+  auto p = q.getCap();
+  auto c1 = getCallSequence(p, 1);
+
+  auto response = q.wait(ws);
+
+  kj::Maybe<RemotePromise<test::TestCallOrder::GetCallSequenceResults>> c2;
+  if (callOnAwaitedResult) {
+    auto r0 = response.getCap();
+    c2 = getCallSequence(r0, 2);
+  } else {
+    ws.poll();
+    c2 = getCallSequence(p, 2);
+  }
+
+  auto n1 = c1.wait(ws).getN();
+  auto n2 = KJ_ASSERT_NONNULL(c2).wait(ws).getN();
+
+  KJ_EXPECT(order.size() == 2);
+  KJ_EXPECT(order[0] == 1 && order[1] == 2,
+            "E-order violated: La saw c2 before c1", kj::strArray(order, ","), n1, n2);
+}
+
+KJ_TEST("awaited receiverHosted result is embargoed after pipelined call") {
+  runAwaitedReceiverHostedTest(true);
+}
+
+KJ_TEST("control: pipelined promise is embargoed after resolution") {
+  runAwaitedReceiverHostedTest(false);
+}
+
+KJ_TEST("awaited receiverHosted result and pipelined promise share embargo FIFO order") {
+  TestContext context;
+  auto& ws = context.waitScope;
+
+  auto client = context.connect().getTestMoreStuffRequest().send().getCap();
+  client.getCallSequenceRequest().send().wait(ws);
+
+  kj::Vector<uint> order;
+  auto la = test::TestCallOrder::Client(kj::heap<RecordingCallOrder>(order));
+
+  auto req = client.echoRequest();
+  req.setCap(la);
+  auto q = req.send();
+
+  auto p = q.getCap();
+  auto c1 = getCallSequence(p, 1);
+
+  auto response = q.wait(ws);
+  auto r0 = response.getCap();
+  auto c2 = getCallSequence(r0, 2);
+  auto c3 = getCallSequence(p, 3);
+  auto c4 = getCallSequence(r0, 4);
+
+  auto n1 = c1.wait(ws).getN();
+  auto n2 = c2.wait(ws).getN();
+  auto n3 = c3.wait(ws).getN();
+  auto n4 = c4.wait(ws).getN();
+
+  KJ_EXPECT(order.size() == 4);
+  KJ_EXPECT(order[0] == 1 && order[1] == 2 && order[2] == 3 && order[3] == 4,
+            "E-order violated across awaited cap and pipelined promise",
+            kj::strArray(order, ","), n1, n2, n3, n4);
+}
+
+KJ_TEST("awaited receiverHosted result stays embargoed when pipelined promise is dropped before Return") {
+  TestContext context;
+  auto& ws = context.waitScope;
+
+  auto client = context.connect().getTestMoreStuffRequest().send().getCap();
+  client.getCallSequenceRequest().send().wait(ws);
+
+  kj::Vector<uint> order;
+  auto la = test::TestCallOrder::Client(kj::heap<RecordingCallOrder>(order));
+
+  kj::Maybe<RemotePromise<test::TestCallOrder::GetCallSequenceResults>> c1;
+  kj::Maybe<kj::Promise<Response<test::TestMoreStuff::EchoResults>>> plainPromise;
+  {
+    // Destroy both `p` (PromiseClient) and `q` (RpcPipeline) before waiting for Return.
+    auto req = client.echoRequest();
+    req.setCap(la);
+    auto q = req.send();
+    auto p = q.getCap();
+    c1 = getCallSequence(p, 1);
+    plainPromise = kj::Promise<Response<test::TestMoreStuff::EchoResults>>(kj::mv(q));
+  }
+
+  auto response = KJ_ASSERT_NONNULL(plainPromise).wait(ws);
+  auto r0 = response.getCap();
+  auto c2 = getCallSequence(r0, 2);
+
+  auto n1 = KJ_ASSERT_NONNULL(c1).wait(ws).getN();
+  auto n2 = c2.wait(ws).getN();
+
+  KJ_EXPECT(order.size() == 2);
+  KJ_EXPECT(order[0] == 1 && order[1] == 2,
+            "E-order violated after dropping pipeline before Return",
+            kj::strArray(order, ","), n1, n2);
+}
+
+KJ_TEST("awaited receiverHosted and pipelined promise send exactly one Disembargo before Finish") {
+  TestContext context;
+  auto& ws = context.waitScope;
+
+  auto client = context.connect().getTestMoreStuffRequest().send().getCap();
+  client.getCallSequenceRequest().send().wait(ws);
+
+  uint senderLoopbackDisembargos = 0;
+  bool sawDisembargoOnPromisedAnswer = false;
+  bool sawFinish = false;
+  bool sawFinishBeforeDisembargo = false;
+  kj::Maybe<uint32_t> echoQuestionId;
+  context.alice.vatNetwork.onSend([&](MessageBuilder& builder) {
+    auto msg = builder.getRoot<rpc::Message>();
+    if (msg.isCall()) {
+      auto call = msg.getCall();
+      // Record the first echo() question ID after setup.
+      if (echoQuestionId == kj::none && call.getParams().getCapTable().size() == 1) {
+        echoQuestionId = call.getQuestionId();
+      }
+    } else if (msg.isDisembargo()) {
+      auto d = msg.getDisembargo();
+      if (d.getContext().isSenderLoopback()) {
+        ++senderLoopbackDisembargos;
+        if (d.getTarget().isPromisedAnswer()) {
+          KJ_IF_SOME(qid, echoQuestionId) {
+            if (d.getTarget().getPromisedAnswer().getQuestionId() == qid) {
+              sawDisembargoOnPromisedAnswer = true;
+            }
+          }
+        }
+      }
+    } else if (msg.isFinish()) {
+      KJ_IF_SOME(qid, echoQuestionId) {
+        if (msg.getFinish().getQuestionId() == qid) {
+          sawFinish = true;
+          if (!sawDisembargoOnPromisedAnswer) {
+            sawFinishBeforeDisembargo = true;
+          }
+        }
+      }
+    }
+    return true;
+  });
+
+  kj::Vector<uint> order;
+  auto la = test::TestCallOrder::Client(kj::heap<RecordingCallOrder>(order));
+
+  {
+    auto req = client.echoRequest();
+    req.setCap(la);
+    auto q = req.send();
+    auto p = q.getCap();
+    auto c1 = getCallSequence(p, 1);
+
+    auto c2 = [&]() {
+      auto response = q.wait(ws);
+      auto r0 = response.getCap();
+      return getCallSequence(r0, 2);
+    }();
+    auto c3 = getCallSequence(p, 3);
+
+    KJ_EXPECT(c1.wait(ws).getN() == 0);
+    KJ_EXPECT(c2.wait(ws).getN() == 1);
+    KJ_EXPECT(c3.wait(ws).getN() == 2);
+  }
+  // Flush outgoing Finish for the destroyed echo question.
+  client.getCallSequenceRequest().send().wait(ws);
+
+  KJ_EXPECT(order.size() == 3 && order[0] == 1 && order[1] == 2 && order[2] == 3);
+  KJ_EXPECT(senderLoopbackDisembargos == 1, senderLoopbackDisembargos);
+  KJ_EXPECT(sawDisembargoOnPromisedAnswer);
+  KJ_EXPECT(sawFinish);
+  KJ_EXPECT(!sawFinishBeforeDisembargo);
+}
+
 uint64_t rpcFuzzEnv(const char* name, uint64_t defaultValue) {
   const char* value = getenv(name);
   return value == nullptr ? defaultValue : strtoull(value, nullptr, 0);
