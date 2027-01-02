@@ -929,6 +929,18 @@ public:
   // Implementations of tailCall() should typically call directTailCall() and then fulfill the
   // promise fulfiller for onTailCall() with the returned pipeline.
 
+  virtual bool canCallerReach(ClientHook& cap) { return false; }
+  // Returns true if the caller could call `cap` without going through this vat, that is, if the
+  // call came over the network that `cap` is on. If so, resolving a promise to `cap` cuts this vat
+  // out of the path. Otherwise, calls to `cap` would still be proxied through here.
+  //
+  // This doesn't say that `cap` is close to the caller. On a two-party network, it means that `cap`
+  // was received over the same connection as the call. The peer may host `cap`, but it may also
+  // proxy both the call and `cap` for other vats, and there is no way to tell.
+  //
+  // May return false for a promise that hasn't resolved yet, even if it later resolves to a
+  // capability that the caller can reach.
+
   inline kj::Rc<CallContextHook> addRef() { return addRefToThis(); }
 
   template <typename Params, typename Results>

@@ -63,14 +63,37 @@ class ByteStreamFactory {
   // between RPC ByteStreams and KJ streams.
 
 public:
+  enum class SubstreamHost {
+    // When a ByteStream is pumped into another one, the sender is pointed at a substream of the
+    // destination. This says who implements that substream.
+
+    RELAY,
+    // The process that pumps. It sees the end of the stream as soon as the sender ends it, so it
+    // can end its own output without waiting for the destination. If the sender turns out to be
+    // able to reach the destination without the relay, the destination takes over, unless its
+    // capability is not a promise. Such a destination may not implement `getSubstream()`.
+
+    DESTINATION
+    // The destination, through `ByteStream.getSubstream()`. Its `SubstreamCallback.ended()` call
+    // tells the relay that the stream ended, which takes a round trip if the destination is remote.
+  };
+
+  ByteStreamFactory(): ByteStreamFactory(SubstreamHost::RELAY) {}
+  explicit ByteStreamFactory(SubstreamHost substreamHost): substreamHost(substreamHost) {}
+
   capnp::ByteStream::Client kjToCapnp(kj::Own<kj::AsyncOutputStream> kjStream);
   capnp::ByteStream::Client kjToCapnp(
       kj::Own<kj::AsyncOutputStream> kjStream, kj::Maybe<kj::Own<kj::TlsStarterCallback>> tlsStarter);
   kj::Own<kj::AsyncOutputStream> capnpToKj(capnp::ByteStream::Client capnpStream);
+  // Destroying the returned stream ends `capnpStream` cleanly, so that the receiver believes it got
+  // everything. It doesn't if abortWrite() was called, or if a pump from a ByteStream into this
+  // stream failed or was canceled. Otherwise, if the stream may have to stop midway, use
+  // capnpToKjExplicitEnd().
 
   kj::Own<ExplicitEndOutputStream> capnpToKjExplicitEnd(capnp::ByteStream::Client capnpStream);
 
 private:
+  SubstreamHost substreamHost;
   CapabilityServerSet<capnp::ByteStream> streamSet;
 
   class StreamServerBase;

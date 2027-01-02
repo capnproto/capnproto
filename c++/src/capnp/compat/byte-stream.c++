@@ -123,6 +123,11 @@ public:
 
   virtual kj::Promise<void> directExplicitEnd() = 0;
   // Like directEnd() but used in cases where an explicit end() call actually was made.
+
+  virtual kj::Maybe<capnp::ByteStream::Client> redirectIfCloser(CallContextHook& caller) = 0;
+  // If this stream only forwards to another stream that the caller can reach without us, makes it
+  // redirect there. Returns the stream that calls to this one now go to, or none if this stream
+  // handles them itself. Must not be called during a write.
 };
 
 class ByteStreamFactory::SubstreamImpl final: public StreamServerBase {
@@ -148,14 +153,43 @@ public:
                 uint64_t limit,
                 kj::PromiseFulfillerPair<void> paf = kj::newPromiseAndFulfiller<void>())
       // Writes go to `throughParentParam`, a stream on `ownParent`, instead of to a stream
-      // borrowed from the parent. See getSubstream().
+      // borrowed from the parent. See getSubstream() and PathProber::pumpToShorterPath().
       : factory(factory),
         throughParent(kj::mv(throughParentParam)),
         state(Streaming {kj::none, kj::mv(ownParent), *KJ_ASSERT_NONNULL(throughParent),
                          kj::mv(callback), kj::none}),
         limit(limit),
         resolveFulfiller(kj::mv(paf.fulfiller)),
-        resolvePromise(paf.promise.fork()) {}
+        resolvePromise(paf.promise.fork()) {
+    // If the parent's capability is not a promise, it never tells us that it broke, so we only find
+    // out at the next write. We can't use getSubstream() to have it drop a callback instead: see
+    // isPromise().
+    parentTask = state.get<Streaming>().ownParent.whenResolved()
+        .eagerlyEvaluate([this](kj::Exception&& e) { breakStream(kj::mv(e)); });
+  }
+
+  ~SubstreamImpl() noexcept(false) {
+    unlinkPump();
+  }
+
+  class PumpGuard {
+    // Attached to the promise for a pump that writes through a SubstreamImpl. If the pump is
+    // canceled, breaks the substream, so that the sender can't keep writing to the destination.
+  public:
+    explicit PumpGuard(SubstreamImpl& substreamParam): substream(substreamParam) {
+      substreamParam.pumpGuard = *this;
+    }
+    ~PumpGuard() noexcept(false) {
+      KJ_IF_SOME(s, substream) {
+        s.breakStream(KJ_EXCEPTION(DISCONNECTED, "the pump from this stream was canceled"));
+      }
+    }
+    KJ_DISALLOW_COPY_AND_MOVE(PumpGuard);
+
+  private:
+    kj::Maybe<SubstreamImpl&> substream;
+    friend class SubstreamImpl;
+  };
 
   // ---------------------------------------------------------------------------
   // implements StreamServerBase
@@ -164,11 +198,41 @@ public:
     completed += written;
     KJ_ASSERT(completed <= limit);
     auto borrowed = kj::mv(state.get<Borrowed>());
+    KJ_IF_SOME(exception, broken) {
+      state = Redirected { kj::mv(exception) };
+      resolveFulfiller->fulfill();
+      return;
+    }
     state = kj::mv(borrowed.originalState);
 
     if (completed == limit) {
       limitReached();
     }
+  }
+
+  kj::Maybe<capnp::ByteStream::Client> redirectIfCloser(CallContextHook& caller) override {
+    KJ_IF_SOME(redirected, state.tryGet<Redirected>()) {
+      return redirected.replacement;
+    }
+
+    if (throughParent != kj::none && writesInFlight == 0) {
+      KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+        // If our parent is also in this process and only forwards, go by where it forwards to.
+        auto target = streaming.ownParent;
+        for (;;) {
+          auto& local = KJ_UNWRAP_OR(factory.streamSet.tryGetLocalServerSync(target), break);
+          target = KJ_UNWRAP_OR(
+              kj::downcast<StreamServerBase>(local).redirectIfCloser(caller), break);
+        }
+
+        if (isPromise(target) && caller.canCallerReach(*ClientHook::from(target))) {
+          redirectTo(kj::mv(target));
+          return state.get<Redirected>().replacement;
+        }
+      }
+    }
+
+    return kj::none;
   }
 
   ShortestPath getShortestPath() override {
@@ -205,6 +269,7 @@ public:
         // ... whatever.
       }
       KJ_CASE_ONEOF(streaming, Streaming) {
+        unlinkPump();
         auto req = streaming.callback.endedRequest(MessageSize {4, 0});
         req.setByteCount(completed);
         req.send().detach([](kj::Exception&&){});
@@ -231,6 +296,7 @@ public:
         return kj::READY_NOW;
       }
       KJ_CASE_ONEOF(streaming, Streaming) {
+        unlinkPump();
         auto req = streaming.callback.endedRequest(MessageSize {4, 0});
         req.setByteCount(completed);
         auto promise = req.sendIgnoringResult();
@@ -255,6 +321,8 @@ public:
   }
 
   kj::Promise<void> write(WriteContext context) override {
+    redirectIfCloser(CallContextHook::from(context));
+
     auto params = context.getParams();
     auto data = params.getBytes();
 
@@ -273,12 +341,18 @@ public:
       KJ_CASE_ONEOF(streaming, Streaming) {
         if (completed + data.size() < limit) {
           completed += data.size();
-          return streaming.stream.write(data);
+          if (throughParent == kj::none) return streaming.stream.write(data);
+
+          ++writesInFlight;
+          return streaming.stream.write(data)
+              .attach(kj::defer([this]() { --writesInFlight; }));
         } else {
           // This write passes the limit.
           uint64_t remainder = limit - completed;
           auto leftover = data.slice(remainder);
+          ++writesInFlight;
           return streaming.stream.write(data.first(remainder))
+              .attach(kj::defer([this]() { --writesInFlight; }))
               .then([this, leftover]() -> kj::Promise<void> {
             completed = limit;
             limitReached();
@@ -315,6 +389,7 @@ public:
         // cannot be falsely invoked after the stream is destroyed.
         auto drop = kj::mv(streaming.tlsStarter);
 
+        unlinkPump();
         auto req = streaming.callback.endedRequest(MessageSize {4, 0});
         req.setByteCount(completed);
         auto result = req.sendIgnoringResult();
@@ -367,6 +442,8 @@ public:
   }
 
   kj::Promise<void> getSubstream(GetSubstreamContext context) override {
+    redirectIfCloser(CallContextHook::from(context));
+
     KJ_SWITCH_ONEOF(state) {
       KJ_CASE_ONEOF(redirected, Redirected) {
         auto params = context.getParams();
@@ -390,12 +467,17 @@ public:
 
         KJ_ASSERT(completed <= limit);
         uint64_t remaining = limit - completed;
-        if (requestedLimit > remaining && !isUnbounded(remaining)) {
-          // The new substream could write past our limit before it gives our stream back, and
-          // we only count its bytes when it does. Our own pump would then wait for the new
-          // substream to end, even after our limit's worth of bytes had been written. So instead
-          // of lending it our stream, have it write through our capability, which counts each
-          // write against our limit and redirects once we reach it.
+        if (throughParent != kj::none ||
+            (requestedLimit > remaining && !isUnbounded(remaining))) {
+          // Don't lend our stream to the new substream. Have it write through our capability
+          // instead, for one of two reasons:
+          // * We write through our parent's capability, so we may have to redirect or break at any
+          //   time, which we can't do while another substream borrows our stream.
+          // * Our limit is lower than the new substream's. It could write past our limit before it
+          //   gives our stream back, and we only count its bytes when it does. Our own pump would
+          //   then wait for the new substream to end, even after our limit's worth of bytes had
+          //   been written. Our capability counts each write against our limit and redirects once
+          //   we reach it.
           results.setSubstream(factory.streamSet.add(kj::heap<SubstreamImpl>(
               factory, thisCap(), factory.capnpToKjExplicitEnd(thisCap()), kj::mv(callback),
               requestedLimit)));
@@ -445,7 +527,106 @@ private:
   kj::Own<kj::PromiseFulfiller<void>> resolveFulfiller;
   kj::ForkedPromise<void> resolvePromise;
 
+  kj::Maybe<PumpGuard&> pumpGuard;
+  // Set while we are part of a pump that someone could cancel.
+
+  uint writesInFlight = 0;
+  // Number of write() calls that are writing to `state`'s stream.
+
+  // The rest is only used if we write through our parent's capability:
+
+  kj::Maybe<kj::Exception> broken;
+  // Set if breakStream() was called while our stream was borrowed.
+
+  kj::Promise<void> parentTask = nullptr;
+  // Waits for our parent's capability to resolve, to find out if it broke.
+
+  void unlinkPump() {
+    KJ_IF_SOME(guard, pumpGuard) {
+      guard.substream = kj::none;
+      pumpGuard = kj::none;
+    }
+  }
+
+  void breakStream(kj::Exception&& exception) {
+    // Makes further calls fail, so that the sender finds out, and drops the callback, so that the
+    // pump that we are part of ends without waiting for another write.
+    unlinkPump();
+
+    KJ_IF_SOME(borrowed, state.tryGet<Borrowed>()) {
+      dropCallback(kj::mv(borrowed.originalState.callback));
+      borrowed.originalState.callback = exception.clone();
+      broken = kj::mv(exception);
+    } else KJ_IF_SOME(streaming, state.tryGet<Streaming>()) {
+      dropCallback(kj::mv(streaming.callback));
+      state = Redirected { kj::mv(exception) };
+      resolveFulfiller->fulfill();
+    }
+  }
+
+  static void dropCallback(capnp::ByteStream::SubstreamCallback::Client callback) {
+    // The callback may be the last owner of the PathProber, and so of a pump that is on the stack.
+    kj::evalLater([callback = kj::mv(callback)]() {}).detach([](kj::Exception&&) {});
+  }
+
+  static bool isPromise(capnp::ByteStream::Client& cap) {
+    // ByteStreamFactory's own streams always look like promises. Any other stream may come from an
+    // implementation that lacks getSubstream(), so we have to keep writing to it ourselves.
+    //
+    // A promise that is still on its way to such a stream can't be told apart. If we redirect to
+    // one, the stream fails at the sender, and our pump doesn't complete.
+    auto hook = ClientHook::from(cap);
+    ClientHook* innermost = hook.get();
+    for (;;) {
+      innermost = &KJ_UNWRAP_OR(innermost->getResolved(), break);
+    }
+    return innermost->whenMoreResolved() != kj::none;
+  }
+
+  void redirectTo(capnp::ByteStream::Client target) {
+    // Redirects our caller to a new substream on `target`, which our writes so far went to.
+    // `target` is taken by value because it may come from `state`.
+    unlinkPump();
+
+    auto callback = kj::mv(state.get<Streaming>().callback);
+    dropCallback(callback);  // keeps it alive until later, in case `target` is broken
+    if (completed > 0) {
+      callback = kj::heap<ResumedCallback>(kj::mv(callback), completed);
+    }
+
+    auto req = target.getSubstreamRequest();
+    req.setCallback(kj::mv(callback));
+    req.setLimit(limit - completed);
+    state = Redirected { req.send().getSubstream() };
+    resolveFulfiller->fulfill();
+  }
+
+  class ResumedCallback final: public capnp::ByteStream::SubstreamCallback::Server {
+    // Callback for a substream that takes over after `offset` bytes were already written.
+  public:
+    ResumedCallback(capnp::ByteStream::SubstreamCallback::Client inner, uint64_t offset)
+        : inner(kj::mv(inner)), offset(offset) {}
+
+  protected:
+    kj::Promise<void> ended(EndedContext context) override {
+      auto req = inner.endedRequest(MessageSize {4, 0});
+      req.setByteCount(offset + context.getParams().getByteCount());
+      return context.tailCall(kj::mv(req));
+    }
+
+    kj::Promise<void> reachedLimit(ReachedLimitContext context) override {
+      return context.tailCall(inner.reachedLimitRequest(MessageSize {2, 0}));
+    }
+
+  private:
+    capnp::ByteStream::SubstreamCallback::Client inner;
+    uint64_t offset;
+  };
+
   void limitReached() {
+    if (state.is<Redirected>()) return;  // breakStream() was called during the last write
+
+    unlinkPump();
     auto& streaming = state.get<Streaming>();
     auto next = streaming.callback.reachedLimitRequest(capnp::MessageSize {2,0})
         .send().getNext();
@@ -590,6 +771,11 @@ public:
     KJ_UNREACHABLE;
   }
 
+  kj::Maybe<capnp::ByteStream::Client> redirectIfCloser(CallContextHook& caller) override {
+    return state.tryGet<capnp::ByteStream::Client>().map(
+        [](capnp::ByteStream::Client& stream) { return stream; });
+  }
+
   // ---------------------------------------------------------------------------
   // PathProber
 
@@ -629,27 +815,45 @@ public:
         currentParent.state = Ended();  // temporary, we'll set this properly below
         KJ_ASSERT(self.get() == this);
 
-        // Open a substream on the target stream.
-        auto req = target.getSubstreamRequest();
-        req.setLimit(limit);
         auto paf = kj::newPromiseAndFulfiller<uint64_t>();
         capnp::ByteStream::SubstreamCallback::Client callback =
             kj::heap<SubstreamCallbackImpl>(currentParent.factory,
                 kj::mv(self), kj::mv(paf.fulfiller), limit);
-        req.setCallback(callback);
 
-        // Now we hook up the incoming stream adapter to point directly to this substream, yay.
-        currentParent.state = req.send().getSubstream();
+        // Now we hook up the incoming stream adapter to point to a substream of the target, yay.
+        //
+        // We host the substream ourselves, and it writes through `target`. If `target` hosted it,
+        // `target` would have to call `callback` when the sender ends the substream, and until then
+        // our pump would not complete. That takes a round trip if `target` is remote. It wouldn't
+        // get the sender any closer to `target` either, because without a direct connection between
+        // them, its calls are proxied through us. The exception is a sender that can reach `target`
+        // without us, usually because both are in the same place. The substream redirects such a
+        // sender when it writes.
+        auto& factory = currentParent.factory;
+        if (factory.substreamHost == SubstreamHost::DESTINATION) {
+          auto req = target.getSubstreamRequest();
+          req.setLimit(limit);
+          req.setCallback(callback);
+          currentParent.state = req.send().getSubstream();
+          readyFulfiller->fulfill();
+
+          // If `target` is broken, send() already dropped the request, so `callback` is the last
+          // owner of this PathProber and of the pump in `task` that is still on the stack.
+          kj::evalLater([callback = kj::mv(callback)]() {}).detach([](kj::Exception&&) {});
+          return kj::mv(paf.promise);
+        }
+
+        auto through = factory.capnpToKjExplicitEnd(target);
+        auto substream = kj::heap<SubstreamImpl>(
+            factory, kj::mv(target), kj::mv(through), kj::mv(callback), limit);
+        auto guard = kj::heap<SubstreamImpl::PumpGuard>(*substream);
+        currentParent.state = factory.streamSet.add(kj::mv(substream));
 
         // Let the original CapnpToKjStreamAdapter know that it's safe to handle incoming requests.
         readyFulfiller->fulfill();
 
-        // If `target` is broken, send() already dropped the request, so `callback` is the last
-        // owner of this PathProber and of the pump in `task` that is still on the stack.
-        kj::evalLater([callback = kj::mv(callback)]() {}).detach([](kj::Exception&&) {});
-
         // It's now up to the SubstreamCallbackImpl to signal when the pump is done.
-        return kj::mv(paf.promise);
+        return paf.promise.attach(kj::mv(guard));
       } else {
         // We already completed a path-shortening. Probably SubstreamCallbackImpl::ended() was
         // eventually called, meaning the substream was ended without redirecting back to us. So,
@@ -982,7 +1186,7 @@ public:
         explicitEnd(explicitEnd) {}
 
   ~KjToCapnpStreamAdapter() noexcept(false) {
-    if (!explicitEnd) {
+    if (!explicitEnd && !inShortenedPump) {
       // HACK: KJ streams are implicitly ended on destruction, but the RPC stream needs a call. We
       //   use a detached promise for now, which is probably OK since capabilities are refcounted and
       //   asynchronously destroyed anyway.
@@ -995,6 +1199,13 @@ public:
     }
   }
 
+  void abortWrite(kj::Exception&& exception) override {
+    // Don't send end() on destruction. The receiver must not take this for a clean EOF.
+    explicitEnd = true;
+    aborted = true;
+    inner = kj::mv(exception);
+  }
+
   kj::Promise<void> end() override {
     if (!explicitEnd) {
       // It would seem someone calling us did a dynamic downcast and discovered that we are an
@@ -1003,14 +1214,23 @@ public:
       explicitEnd = true;
     }
 
-    KJ_IF_SOME(o, optimized) {
-      return o.directExplicitEnd();
-    } else {
-      return inner.endRequest(MessageSize {2, 0}).sendIgnoringResult();
+    KJ_IF_SOME(e, getPumpFailure()) {
+      // The pump's owner may take its failure for EOF: a KJ pipe ends when its writing end is
+      // dropped, whatever the reason.
+      return kj::mv(e);
     }
+
+    if (!aborted) {
+      KJ_IF_SOME(o, optimized) {
+        return o.directExplicitEnd();
+      }
+    }
+    return inner.endRequest(MessageSize {2, 0}).sendIgnoringResult();
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    KJ_IF_SOME(e, getPumpFailure()) return kj::mv(e);
+
     KJ_SWITCH_ONEOF(getShortestPath()) {
       KJ_CASE_ONEOF(promise, kj::Promise<void>) {
         return promise.then([this,buffer]() {
@@ -1052,6 +1272,8 @@ public:
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    KJ_IF_SOME(e, getPumpFailure()) return kj::mv(e);
+
     KJ_SWITCH_ONEOF(getShortestPath()) {
       KJ_CASE_ONEOF(promise, kj::Promise<void>) {
         return promise.then([this,pieces]() {
@@ -1111,7 +1333,14 @@ public:
       // Oh interesting, it turns we're hosting an incoming ByteStream which is pumping to this
       // outgoing ByteStream. We can let the Cap'n Proto RPC layer know that it can shorten the
       // path from one to the other.
-      return rpc.pumpToShorterPath(inner, amount);
+      //
+      // Until the pump completes, this stream can't end. Either the pump failed or it was canceled,
+      // and in both cases the receiver didn't get all of the data.
+      inShortenedPump = true;
+      return rpc.pumpToShorterPath(inner, amount).then([this](uint64_t actual) {
+        inShortenedPump = false;
+        return actual;
+      });
     } else {
       return pumpLoop(input, 0, amount);
     }
@@ -1134,6 +1363,18 @@ private:
 
   bool explicitEnd;
   // Did the creator promise to explicitly call end()?
+
+  bool inShortenedPump = false;
+  // Has a pump been started in tryPumpFrom() that took a shorter path and hasn't completed?
+
+  bool aborted = false;
+  // Has abortWrite() been called?
+
+  kj::Maybe<kj::Exception> getPumpFailure() {
+    // No other method may be called during a pump, so if one is, the pump failed or was canceled.
+    if (!inShortenedPump) return kj::none;
+    return KJ_EXCEPTION(DISCONNECTED, "a pump into this stream did not complete");
+  }
 
   kj::Promise<void> findShorterPath(capnp::ByteStream::Client& capnpClient) {
     // If the capnp stream turns out to resolve back to this process, shorten the path.
@@ -1188,6 +1429,13 @@ private:
           // from here. All we want to do now is watch for disconnect.
           auto promise = kjStream.stream.whenWriteDisconnected();
           kjStream.lender.returnStream(0);
+          KJ_IF_SOME(redirected, capnpServer.shortenPath()) {
+            // Or so it seems. A substream that writes through its parent's capability can still
+            // redirect. Then the new stream is the one to watch.
+            promise = promise.exclusiveJoin(redirected.then([this, &capnpServer](auto&&) {
+              return findShorterPath(capnpServer);
+            }));
+          }
           return promise;
         }
       }
@@ -1199,11 +1447,12 @@ private:
   }
 
   StreamServerBase::ShortestPath getShortestPath() {
-    KJ_IF_SOME(o, optimized) {
-      return o.getShortestPath();
-    } else {
-      return &inner;
+    if (!aborted) {
+      KJ_IF_SOME(o, optimized) {
+        return o.getShortestPath();
+      }
     }
+    return &inner;
   }
 
   kj::Promise<uint64_t> pumpLoop(kj::AsyncInputStream& input,

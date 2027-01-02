@@ -268,6 +268,8 @@ private:
   MembraneCapTableBuilder capTable;
 };
 
+}  // namespace
+
 class MembraneCallContextHook final: public CallContextHook {
 public:
   MembraneCallContextHook(kj::Rc<CallContextHook> inner,
@@ -328,6 +330,8 @@ public:
     };
   }
 
+  bool canCallerReach(ClientHook& cap) override;
+
 private:
   kj::Rc<CallContextHook> inner;
   kj::Rc<MembranePolicy> policy;
@@ -340,8 +344,6 @@ private:
   MembraneCapTableBuilder resultsCapTable;
   kj::Maybe<AnyPointer::Builder> results;
 };
-
-}  // namespace
 
 class MembraneHook final: public ClientHook {
 public:
@@ -559,6 +561,8 @@ public:
 #endif
 
 private:
+  friend class MembraneCallContextHook;
+
   kj::Rc<ClientHook> inner;
   kj::Rc<MembranePolicy> policy;
   bool reverse;
@@ -576,6 +580,25 @@ private:
     KJ_ASSERT(map.erase(inner.get()));
   }
 };
+
+bool MembraneCallContextHook::canCallerReach(ClientHook& cap) {
+  // The caller is on the other side of the membrane. It can only reach `cap` directly if `cap`
+  // came from that side too, in which case passing `cap` back unwraps it. See MembraneHook::wrap().
+  ClientHook* target = &cap;
+  for (;;) {
+    if (target->isBrand(MEMBRANE_BRAND)) {
+      auto& other = kj::downcast<MembraneHook>(*target);
+      if (&other.policy->rootPolicy() == &policy->rootPolicy() && other.reverse == reverse) {
+        return inner->canCallerReach(*other.inner);
+      }
+    }
+    KJ_IF_SOME(resolved, target->getResolved()) {
+      target = &resolved;
+    } else {
+      return false;
+    }
+  }
+}
 
 namespace {
 

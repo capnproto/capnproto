@@ -11,6 +11,11 @@ interface ByteStream {
   end @1 ();
   # Signals clean EOF. (If the ByteStream is dropped without calling this, then the stream was
   # prematurely canceled and so the body should not be considered complete.)
+  #
+  # A successful return doesn't mean that the final destination got the data. The stream may lead to
+  # a process that passes the data on, and that answers once it has sent everything. If the
+  # destination fails later, only that process finds out. An application that needs to know that its
+  # data was delivered needs its own confirmation from the receiver.
 
   getSubstream @2 (callback :SubstreamCallback,
                    limit :UInt64 = 0xffffffffffffffff) -> (substream :ByteStream);

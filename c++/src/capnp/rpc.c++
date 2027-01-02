@@ -3401,6 +3401,16 @@ private:
       }
       return kj::mv(result.promise);
     }
+    bool canCallerReach(ClientHook& cap) override {
+      ClientHook* target = &cap;
+      for (;;) {
+        KJ_IF_SOME(resolved, target->getResolved()) {
+          target = &resolved;
+        } else {
+          return connectionState->isSameNetwork(*target);
+        }
+      }
+    }
     ClientHook::VoidPromiseAndPipeline directTailCall(kj::Own<RequestHook>&& request) override {
       KJ_REQUIRE(response == kj::none,
                  "Can't call tailCall() after initializing the results struct.");
