@@ -10,7 +10,9 @@ set(capnp_sources_lite
   any.c++
   message.c++
   schema.capnp.c++
+  exception.capnp.c++
   stream.capnp.c++
+  exception.c++
   serialize.c++
   serialize-packed.c++
 )
@@ -41,11 +43,13 @@ set(capnp_headers
   dynamic.h
   schema.h
   schema.capnp.h
+  exception.capnp.h
   stream.capnp.h
   schema-lite.h
   schema-loader.h
   schema-parser.h
   pretty-print.h
+  exception.h
   serialize.h
   serialize-async.h
   serialize-packed.h
@@ -60,6 +64,7 @@ set(capnp_compat_headers
 set(capnp_schemas
   c++.capnp
   schema.capnp
+  exception.capnp
   stream.capnp
 )
 add_library(capnp ${capnp_sources})
@@ -263,6 +268,7 @@ if(BUILD_TESTING)
     message-test.c++
     encoding-test.c++
     orphan-test.c++
+    exception-test.c++
     serialize-test.c++
     serialize-packed-test.c++
     canonicalize-test.c++

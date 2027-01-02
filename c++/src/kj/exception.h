@@ -78,7 +78,7 @@ public:
 
     // IF YOU ADD A NEW VALUE:
     // - Update the stringifier.
-    // - Update Cap'n Proto's RPC protocol's Exception.Type enum.
+    // - Update Exception.Type and the conversion in capnp/exception.c++.
   };
 
   Exception(Type type, const char* file, int line, String description = nullptr) noexcept;
@@ -116,7 +116,13 @@ public:
 
     Context(const char* file, int line, String&& description, Maybe<Own<Context>>&& next)
         : file(file), line(line), description(mv(description)), next(mv(next)) {}
+    Context(String&& file, int line, String&& description, Maybe<Own<Context>>&& next)
+        : file(file.cStr()), line(line), description(mv(description)), next(mv(next)),
+          ownFile(mv(file)) {}
     Context(const Context& other) noexcept;
+
+  private:
+    String ownFile;  // Backs `file` when it isn't a static source filename.
   };
 
   inline Maybe<const Context&> getContext() const {
@@ -131,6 +137,9 @@ public:
   // Wraps the context in a new node.  This becomes the head node returned by getContext() -- it
   // is expected that contexts will be added in reverse order as the exception passes up the
   // callback stack.
+
+  void wrapContext(String&& file, int line, String&& description);
+  // Use when the filename must be owned by the exception, e.g. after deserialization.
 
   KJ_NOINLINE void extendTrace(uint ignoreCount, uint limit = kj::maxValue);
   // Append the current stack trace to the exception's trace, ignoring the first `ignoreCount`
