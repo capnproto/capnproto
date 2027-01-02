@@ -1188,7 +1188,7 @@ private:
   void fulfill(T&& value) override {
     if (waiting) {
       waiting = false;
-      result = ExceptionOr<T>(kj::mv(value));
+      result.value = kj::mv(value);
       setReady();
     }
   }
@@ -1196,7 +1196,7 @@ private:
   void reject(Exception&& exception) override {
     if (waiting) {
       waiting = false;
-      result = ExceptionOr<T>(false, kj::mv(exception));
+      result.addException(kj::mv(exception));
       setReady();
     }
   }
