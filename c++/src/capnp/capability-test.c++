@@ -1419,6 +1419,35 @@ KJ_TEST("RevocableServer") {
       revocable.getClient().waitForeverRequest().send().ignoreResult().wait(waitScope));
 }
 
+KJ_TEST("Canceler::wrap with Promise<Response<T>>") {
+  // Regression test for GCC 12-16 -Wmaybe-uninitialized false positive when wrapping
+  // Promise<Response<T>> in kj::Canceler.
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  int callCount = 0;
+  test::TestInterface::Client client(kj::heap<TestInterfaceImpl>(callCount));
+  kj::Canceler canceler;
+
+  {
+    auto req = client.fooRequest();
+    req.setI(123);
+    req.setJ(true);
+    kj::Promise<Response<test::TestInterface::FooResults>> promise = req.send();
+    auto wrapped = canceler.wrap(kj::mv(promise));
+    auto response = wrapped.wait(waitScope);
+    KJ_EXPECT(response.getX() == "foo");
+    KJ_EXPECT(callCount == 1);
+  }
+
+  {
+    auto paf = kj::newPromiseAndFulfiller<Response<test::TestInterface::FooResults>>();
+    auto wrapped = canceler.wrap(kj::mv(paf.promise));
+    canceler.cancel("canceled");
+    KJ_EXPECT_THROW_MESSAGE("canceled", wrapped.wait(waitScope));
+  }
+}
+
 }  // namespace
 }  // namespace _
 }  // namespace capnp

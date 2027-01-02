@@ -1203,6 +1203,25 @@ public:
   }
   inline NullableValue(decltype(nullptr)): isSet(false) {}
 
+  inline void moveAssign(NullableValue&& other) {
+    if (&other != this) {
+      // Careful about throwing destructors/constructors here.
+      if (isSet) {
+        isSet = false;
+        dtor(value);
+      }
+      if (other.isSet) {
+        ctor(value, kj::mv(other.value));
+        isSet = true;
+        other.isSet = false;
+        dtor(other.value);
+      }
+    } else if (isSet) {
+      isSet = false;
+      dtor(value);
+    }
+  }
+
   inline NullableValue& operator=(NullableValue&& other) {
     if (&other != this) {
       // Careful about throwing destructors/constructors here.
@@ -1404,7 +1423,7 @@ public:
   Maybe(T&& t): ptr(kj::mv(t)) {}
   Maybe(T& t): ptr(t) {}
   Maybe(const T& t): ptr(t) {}
-  Maybe(Maybe&& other): ptr(kj::mv(other.ptr)) { other = nullptr; }
+  Maybe(Maybe&& other): ptr(nullptr) { ptr.moveAssign(kj::mv(other.ptr)); }
   Maybe(const Maybe& other): ptr(other.ptr) {}
   Maybe(Maybe& other): ptr(other.ptr) {}
 
@@ -1444,7 +1463,7 @@ public:
   inline Maybe& operator=(T& other) { ptr = other; return *this; }
   inline Maybe& operator=(const T& other) { ptr = other; return *this; }
 
-  inline Maybe& operator=(Maybe&& other) { ptr = kj::mv(other.ptr); other = nullptr; return *this; }
+  inline Maybe& operator=(Maybe&& other) { ptr.moveAssign(kj::mv(other.ptr)); return *this; }
   inline Maybe& operator=(Maybe& other) { ptr = other.ptr; return *this; }
   inline Maybe& operator=(const Maybe& other) { ptr = other.ptr; return *this; }
 

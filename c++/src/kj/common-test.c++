@@ -420,6 +420,20 @@ TEST(Common, Maybe) {
   }
 
   {
+    // Test that a moved-out-of Maybe<T> is left empty after move assignment.
+    Maybe<CopyOrMove> m = CopyOrMove(123);
+    Maybe<CopyOrMove> n = CopyOrMove(456);
+    n = kj::mv(m);
+    KJ_EXPECT(m == nullptr);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(n).i == 123);
+
+    Maybe<CopyOrMove> empty;
+    n = kj::mv(empty);
+    KJ_EXPECT(n == nullptr);
+    KJ_EXPECT(empty == nullptr);
+  }
+
+  {
     Maybe<int> m1 = 123;
     Maybe<int> m2 = 123;
     Maybe<int> m3 = 456;
