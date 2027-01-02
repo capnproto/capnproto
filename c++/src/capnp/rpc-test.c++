@@ -3813,6 +3813,404 @@ uint64_t rpcFuzzEnv(const char* name, uint64_t defaultValue) {
   return value == nullptr ? defaultValue : strtoull(value, nullptr, 0);
 }
 
+KJ_TEST("Return.releaseParamCaps = true for released senderHosted param cap") {
+  TestContext context;
+
+  uint releaseParamCapsTrueCount = 0;
+  uint releaseMessageCount = 0;
+  context.bob.vatNetwork.onSend([&](MessageBuilder& builder) {
+    auto message = builder.getRoot<rpc::Message>().asReader();
+    if (message.isReturn()) {
+      auto ret = message.getReturn();
+      if (ret.isResults() && ret.getReleaseParamCaps()) {
+        ++releaseParamCapsTrueCount;
+      }
+    } else if (message.isRelease()) {
+      ++releaseMessageCount;
+    }
+    return true;
+  });
+
+  auto client = context.connect().getTestMoreStuffRequest().send().getCap();
+  client.whenResolved().wait(context.waitScope);
+  releaseParamCapsTrueCount = 0;
+  releaseMessageCount = 0;
+
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  bool destroyed = false;
+  auto destructionPromise = paf.promise.then([&]() { destroyed = true; }).eagerlyEvaluate(nullptr);
+
+  {
+    auto req = client.callFooRequest();
+    req.setCap(kj::heap<TestCapDestructor>(kj::mv(paf.fulfiller)));
+    KJ_EXPECT(req.send().wait(context.waitScope).getS() == "bar");
+  }
+
+  // The Return released the param cap inline before resuming the caller, with no Release message.
+  KJ_EXPECT(releaseParamCapsTrueCount == 1);
+  KJ_EXPECT(releaseMessageCount == 0);
+  KJ_EXPECT(destroyed);
+  destructionPromise.wait(context.waitScope);
+}
+
+KJ_TEST("Return.releaseParamCaps = true with multiple params and result cap reuses ImportIds before Finish") {
+  // Verifies two things:
+  // 1. Multiple distinct senderHosted param caps are released inline in Return.
+  // 2. When Return.results contains a capability (so noFinishNeeded is false and
+  //    PostReturnRpcPipeline keeps RpcCallContext alive until Finish), the param ImportClients
+  //    are still destroyed synchronously after sending Return so their ImportIds are erased from
+  //    the server's import table before the peer can reuse those ExportIds.
+  struct MultiCapServer final: public test::TestMoreStuff::Server {
+    int dummyCallCount = 0;
+    int dummyHandleCount = 0;
+
+    kj::Promise<void> writeToFd(WriteToFdContext context) override {
+      auto params = context.getParams();
+      auto req1 = params.getFdCap1().fooRequest();
+      req1.setI(123);
+      req1.setJ(true);
+      auto req2 = params.getFdCap2().fooRequest();
+      req2.setI(123);
+      req2.setJ(true);
+      auto r1 = co_await req1.send();
+      auto r2 = co_await req2.send();
+      KJ_EXPECT(r1.getX() == "foo");
+      KJ_EXPECT(r2.getX() == "foo");
+
+      // Return a fresh local capability so Return.results has capabilities (noFinishNeeded = false)
+      // and PostReturnRpcPipeline holds RpcCallContext alive until the client sends Finish.
+      context.getResults().setFdCap3(
+          kj::heap<TestInterfaceImpl>(dummyCallCount, dummyHandleCount));
+    }
+  };
+
+  struct NamedCap final: public test::TestInterface::Server {
+    uint& calls;
+    kj::Own<kj::PromiseFulfiller<void>> onDestroy;
+    NamedCap(uint& calls, kj::Own<kj::PromiseFulfiller<void>> onDestroy)
+        : calls(calls), onDestroy(kj::mv(onDestroy)) {}
+    ~NamedCap() noexcept(false) { onDestroy->fulfill(); }
+    kj::Promise<void> foo(FooContext context) override {
+      ++calls;
+      context.getResults().setX("foo");
+      return kj::READY_NOW;
+    }
+  };
+
+  TestContext context;
+  TestContext::Vat serverVat(context.network.add("multi"),
+                             test::TestMoreStuff::Client(kj::heap<MultiCapServer>()));
+
+  uint releaseParamCapsTrueCount = 0;
+  uint releaseMessageCount = 0;
+  serverVat.vatNetwork.onSend([&](MessageBuilder& builder) {
+    auto message = builder.getRoot<rpc::Message>().asReader();
+    if (message.isReturn()) {
+      auto ret = message.getReturn();
+      if (ret.isResults() && ret.getReleaseParamCaps()) {
+        ++releaseParamCapsTrueCount;
+      }
+    } else if (message.isRelease()) {
+      ++releaseMessageCount;
+    }
+    return true;
+  });
+
+  auto client = context.alice.connect<test::TestMoreStuff>("multi");
+  // Wait for bootstrap return so counts start at 0 for our test calls.
+  context.waitScope.poll();
+  releaseParamCapsTrueCount = 0;
+  releaseMessageCount = 0;
+
+  uint gen1CallsA = 0, gen1CallsB = 0;
+  bool gen1DestroyedA = false, gen1DestroyedB = false;
+  auto paf1A = kj::newPromiseAndFulfiller<void>();
+  auto paf1B = kj::newPromiseAndFulfiller<void>();
+  auto d1A = paf1A.promise.then([&]() { gen1DestroyedA = true; }).eagerlyEvaluate(nullptr);
+  auto d1B = paf1B.promise.then([&]() { gen1DestroyedB = true; }).eagerlyEvaluate(nullptr);
+
+  // Hold onto resp1 so Finish is NOT sent yet while we issue the second call.
+  auto req1 = client.writeToFdRequest();
+  req1.setFdCap1(kj::heap<NamedCap>(gen1CallsA, kj::mv(paf1A.fulfiller)));
+  req1.setFdCap2(kj::heap<NamedCap>(gen1CallsB, kj::mv(paf1B.fulfiller)));
+  auto resp1 = req1.send().wait(context.waitScope);
+
+  KJ_EXPECT(gen1CallsA == 1);
+  KJ_EXPECT(gen1CallsB == 1);
+  KJ_EXPECT(releaseParamCapsTrueCount == 1);
+  KJ_EXPECT(releaseMessageCount == 0);
+  KJ_EXPECT(gen1DestroyedA);
+  KJ_EXPECT(gen1DestroyedB);
+
+  // Issue a second call while resp1 (and thus Finish for call 1) is still held open.
+  // Alice reuses the freed ExportIds for these new capabilities.
+  uint gen2CallsA = 0, gen2CallsB = 0;
+  bool gen2DestroyedA = false, gen2DestroyedB = false;
+  auto paf2A = kj::newPromiseAndFulfiller<void>();
+  auto paf2B = kj::newPromiseAndFulfiller<void>();
+  auto d2A = paf2A.promise.then([&]() { gen2DestroyedA = true; }).eagerlyEvaluate(nullptr);
+  auto d2B = paf2B.promise.then([&]() { gen2DestroyedB = true; }).eagerlyEvaluate(nullptr);
+
+  {
+    auto req2 = client.writeToFdRequest();
+    req2.setFdCap1(kj::heap<NamedCap>(gen2CallsA, kj::mv(paf2A.fulfiller)));
+    req2.setFdCap2(kj::heap<NamedCap>(gen2CallsB, kj::mv(paf2B.fulfiller)));
+    req2.send().wait(context.waitScope);
+  }
+
+  KJ_EXPECT(gen2CallsA == 1);
+  KJ_EXPECT(gen2CallsB == 1);
+  KJ_EXPECT(releaseParamCapsTrueCount == 2);
+  KJ_EXPECT(releaseMessageCount == 0);
+  KJ_EXPECT(gen2DestroyedA);
+  KJ_EXPECT(gen2DestroyedB);
+
+  // Confirm resp1's returned capability still works before dropping resp1.
+  auto checkReq = resp1.getFdCap3().fooRequest();
+  checkReq.setI(123);
+  checkReq.setJ(true);
+  KJ_EXPECT(checkReq.send().wait(context.waitScope).getX() == "foo");
+}
+
+KJ_TEST("Return.releaseParamCaps = false when param cap is retained, echoed, duplicated, shared, promised, or receiverHosted") {
+  struct InspectServer final: public test::TestMoreStuff::Server {
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> blockGate;
+    kj::Maybe<test::TestInterface::Client> heldCap;
+
+    kj::Promise<void> callFoo(CallFooContext context) override {
+      auto cap = context.getParams().getCap();
+      KJ_IF_SOME(gate, blockGate) {
+        auto paf = kj::newPromiseAndFulfiller<void>();
+        gate->fulfill();
+        blockGate = kj::mv(paf.fulfiller);
+        co_await paf.promise;
+      }
+      auto req = cap.fooRequest();
+      req.setI(123);
+      req.setJ(true);
+      auto resp = co_await req.send();
+      KJ_EXPECT(resp.getX() == "foo");
+      context.getResults().setS("bar");
+    }
+
+    kj::Promise<void> hold(HoldContext context) override {
+      heldCap = context.getParams().getCap();
+      return kj::READY_NOW;
+    }
+
+    kj::Promise<void> callHeld(CallHeldContext context) override {
+      auto req = KJ_ASSERT_NONNULL(heldCap).fooRequest();
+      req.setI(123);
+      req.setJ(true);
+      auto resp = co_await req.send();
+      KJ_EXPECT(resp.getX() == "foo");
+      context.getResults().setS("bar");
+    }
+
+    kj::Promise<void> echo(EchoContext context) override {
+      context.getResults().setCap(context.getParams().getCap());
+      return kj::READY_NOW;
+    }
+
+    kj::Promise<void> writeToFd(WriteToFdContext context) override {
+      auto params = context.getParams();
+      auto req1 = params.getFdCap1().fooRequest();
+      req1.setI(123);
+      req1.setJ(true);
+      KJ_EXPECT((co_await req1.send()).getX() == "foo");
+      auto req2 = params.getFdCap2().fooRequest();
+      req2.setI(123);
+      req2.setJ(true);
+      KJ_EXPECT((co_await req2.send()).getX() == "foo");
+    }
+  };
+
+  TestContext context;
+  auto serverImpl = kj::heap<InspectServer>();
+  auto& server = *serverImpl;
+  TestContext::Vat serverVat(context.network.add("inspect"),
+                             test::TestMoreStuff::Client(kj::mv(serverImpl)));
+
+  kj::Vector<bool> returnReleaseFlags;
+  serverVat.vatNetwork.onSend([&](MessageBuilder& builder) {
+    auto message = builder.getRoot<rpc::Message>().asReader();
+    if (message.isReturn() && message.getReturn().isResults()) {
+      returnReleaseFlags.add(message.getReturn().getReleaseParamCaps());
+    }
+    return true;
+  });
+
+  auto client = context.alice.connect<test::TestMoreStuff>("inspect");
+  context.waitScope.poll();
+  returnReleaseFlags.clear();
+
+  int localCallCount = 0;
+  int localHandleCount = 0;
+
+  // 1. Retained by server (hold): must NOT set releaseParamCaps = true.
+  {
+    auto req = client.holdRequest();
+    req.setCap(kj::heap<TestInterfaceImpl>(localCallCount, localHandleCount));
+    req.send().wait(context.waitScope);
+    KJ_ASSERT(returnReleaseFlags.size() == 1);
+    KJ_EXPECT(!returnReleaseFlags[0]);
+    KJ_EXPECT(client.callHeldRequest().send().wait(context.waitScope).getS() == "bar");
+    server.heldCap = kj::none;
+    returnReleaseFlags.clear();
+  }
+
+  // 2. Echoed in Return.results: must NOT set releaseParamCaps = true.
+  {
+    auto req = client.echoRequest();
+    req.setCap(kj::heap<TestCallOrderImpl>());
+    auto echoed = req.send().wait(context.waitScope).getCap();
+    KJ_ASSERT(returnReleaseFlags.size() == 1);
+    KJ_EXPECT(!returnReleaseFlags[0]);
+    KJ_EXPECT(echoed.getCallSequenceRequest().send().wait(context.waitScope).getN() == 0);
+    returnReleaseFlags.clear();
+  }
+
+  // 3. Duplicate senderHosted cap in the same call: must NOT set releaseParamCaps = true.
+  {
+    auto dupCap = test::TestInterface::Client(
+        kj::heap<TestInterfaceImpl>(localCallCount, localHandleCount));
+    auto req = client.writeToFdRequest();
+    req.setFdCap1(dupCap);
+    req.setFdCap2(kj::mv(dupCap));
+    req.send().wait(context.waitScope);
+    KJ_ASSERT(returnReleaseFlags.size() == 1);
+    KJ_EXPECT(!returnReleaseFlags[0]);
+    returnReleaseFlags.clear();
+  }
+
+  // 4. Shared senderHosted cap across two concurrent calls (remoteRefcount == 2):
+  //    neither call can release inline on return when remoteRefcount != 1 / isShared().
+  {
+    auto started = kj::newPromiseAndFulfiller<void>();
+    server.blockGate = kj::mv(started.fulfiller);
+
+    auto sharedCap = test::TestInterface::Client(
+        kj::heap<TestInterfaceImpl>(localCallCount, localHandleCount));
+    auto req1 = client.callFooRequest();
+    req1.setCap(sharedCap);
+    auto p1 = req1.send();
+
+    // Wait until call 1 has imported sharedCap on the server.
+    started.promise.wait(context.waitScope);
+    auto releaseCall1 = KJ_ASSERT_NONNULL(kj::mv(server.blockGate));
+
+    // Send call 2 with the same cap so server's ImportClient has remoteRefcount == 2.
+    auto started2 = kj::newPromiseAndFulfiller<void>();
+    server.blockGate = kj::mv(started2.fulfiller);
+    auto req2 = client.callFooRequest();
+    req2.setCap(kj::mv(sharedCap));
+    auto p2 = req2.send();
+    started2.promise.wait(context.waitScope);
+    auto releaseCall2 = KJ_ASSERT_NONNULL(kj::mv(server.blockGate));
+
+    releaseCall1->fulfill();
+    KJ_EXPECT(p1.wait(context.waitScope).getS() == "bar");
+    releaseCall2->fulfill();
+    KJ_EXPECT(p2.wait(context.waitScope).getS() == "bar");
+
+    KJ_ASSERT(returnReleaseFlags.size() == 2);
+    KJ_EXPECT(!returnReleaseFlags[0]);
+    KJ_EXPECT(!returnReleaseFlags[1]);
+    returnReleaseFlags.clear();
+  }
+
+  // 5. senderPromise resolved before Return: must NOT set releaseParamCaps = true (would
+  //    double-release after Resolve already caused ImportClient destruction).
+  {
+    auto paf = kj::newPromiseAndFulfiller<test::TestInterface::Client>();
+    auto req = client.callFooRequest();
+    req.setCap(kj::mv(paf.promise));
+    auto promise = req.send();
+    paf.fulfiller->fulfill(kj::heap<TestInterfaceImpl>(localCallCount, localHandleCount));
+    KJ_EXPECT(promise.wait(context.waitScope).getS() == "bar");
+    KJ_ASSERT(returnReleaseFlags.size() == 1);
+    KJ_EXPECT(!returnReleaseFlags[0]);
+    returnReleaseFlags.clear();
+  }
+
+  // 6. receiverHosted (server's own capability passed back): must NOT set releaseParamCaps = true.
+  {
+    kj::Vector<bool> bobReturnFlags;
+    context.bob.vatNetwork.onSend([&](MessageBuilder& builder) {
+      auto message = builder.getRoot<rpc::Message>().asReader();
+      if (message.isReturn() && message.getReturn().isResults()) {
+        bobReturnFlags.add(message.getReturn().getReleaseParamCaps());
+      }
+      return true;
+    });
+    auto bobBootstrap = context.connect();
+    auto bobMoreStuff = bobBootstrap.getTestMoreStuffRequest().send().getCap();
+    bobBootstrap.whenResolved().wait(context.waitScope);
+    bobMoreStuff.whenResolved().wait(context.waitScope);
+    bobReturnFlags.clear();
+
+    auto req = bobMoreStuff.callFooRequest();
+    req.setCap(bobBootstrap);
+    KJ_EXPECT(req.send().wait(context.waitScope).getS() == "bar");
+    KJ_ASSERT(bobReturnFlags.size() == 1);
+    KJ_EXPECT(!bobReturnFlags[0]);
+  }
+}
+
+KJ_TEST("Return.releaseParamCaps does not leak export when Return send() throws") {
+  TestContext context;
+
+  bool shouldThrowOnResultsReturn = false;
+  uint resultsReturnWithReleaseCount = 0;
+  uint exceptionReturnCount = 0;
+  uint releaseCount = 0;
+
+  context.bob.vatNetwork.onSend([&](MessageBuilder& builder) {
+    auto message = builder.getRoot<rpc::Message>().asReader();
+    if (message.isReturn()) {
+      auto ret = message.getReturn();
+      if (ret.isResults() && shouldThrowOnResultsReturn) {
+        if (ret.getReleaseParamCaps()) {
+          ++resultsReturnWithReleaseCount;
+        }
+        shouldThrowOnResultsReturn = false;
+        kj::throwException(KJ_EXCEPTION(FAILED, "simulated return send failure"));
+      } else if (ret.isException()) {
+        ++exceptionReturnCount;
+        KJ_EXPECT(!ret.getReleaseParamCaps());
+      }
+    } else if (message.isRelease()) {
+      ++releaseCount;
+    }
+    return true;
+  });
+
+  auto client = context.connect().getTestMoreStuffRequest().send().getCap();
+  context.waitScope.poll();
+  releaseCount = 0;
+
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  bool destroyed = false;
+  auto destructionPromise = paf.promise.then([&]() { destroyed = true; }).eagerlyEvaluate(nullptr);
+
+  shouldThrowOnResultsReturn = true;
+  auto req = client.callFooRequest();
+  req.setCap(kj::heap<TestCapDestructor>(kj::mv(paf.fulfiller)));
+  req.send().then([](auto&&) {
+    KJ_FAIL_ASSERT("expected simulated send failure");
+  }, [](kj::Exception&& e) {
+    KJ_EXPECT(e.getDescription().startsWith("remote exception: simulated return send failure"), e);
+  }).wait(context.waitScope);
+
+  // The failed Return attempted releaseParamCaps = true, fell back to sendErrorReturn() with
+  // releaseParamCaps = false, and Bob still sent a Release so Alice's cap was not leaked.
+  KJ_EXPECT(resultsReturnWithReleaseCount == 1);
+  KJ_EXPECT(exceptionReturnCount == 1);
+  destructionPromise.wait(context.waitScope);
+  KJ_EXPECT(destroyed);
+  KJ_EXPECT(releaseCount >= 1);
+}
+
 KJ_TEST("randomized call ordering and completion") {
   uint64_t firstSeed = rpcFuzzEnv("CAPNP_RPC_FUZZ_SEED", 1);
   uint64_t runs = rpcFuzzEnv("CAPNP_RPC_FUZZ_RUNS", 0);

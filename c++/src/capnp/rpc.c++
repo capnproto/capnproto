@@ -1238,6 +1238,23 @@ private:
       ++remoteRefcount;
     }
 
+    bool canReleaseInReturn() const {
+      // True when the calling RpcCallContext's paramsCapTable holds the sole strong local
+      // reference to this ImportClient and the peer holds a single remote reference for it.
+      // Under both conditions, signaling release via Return.releaseParamCaps = true accounts for
+      // the full remote refcount, and dropping paramsCapTable synchronously destroys this
+      // ImportClient and erases its `imports` table entry without sending a separate Release.
+      return !isShared() && remoteRefcount == 1;
+    }
+
+    void releaseInReturn() {
+      // Called only after the Return message with releaseParamCaps = true has been sent.
+      // Zeroes remoteRefcount so ~ImportClient() will not send a duplicate Release message when
+      // paramsCapTable is immediately dropped.
+      KJ_DASSERT(canReleaseInReturn());
+      remoteRefcount = 0;
+    }
+
     kj::Rc<ImportClient> addImportRef() {
       return addRefToThis();
     }
@@ -3146,11 +3163,32 @@ private:
 
   class RpcCallContext final: public CallContextHook {
   public:
+    enum class ParamCapDescriptors {
+      // Classification of the CapDescriptor variants in the incoming Call's params.capTable.
+      OTHER,
+      // Empty table, or contains at least one descriptor other than `senderHosted` / `none`
+      // (e.g. `senderPromise`, `thirdPartyHosted`, `receiverHosted`, or `receiverAnswer`).
+      ONLY_SENDER_HOSTED_OR_NONE,
+      // Non-empty table whose descriptors are exclusively `senderHosted` or `none`, so every
+      // non-null slot in `paramsCapTable` is guaranteed to be an `ImportClient`.
+    };
+
+    enum class ResultsDestination {
+      // Where the call's results should be sent (mirrors `Call.sendResultsTo`).
+      CALLER,
+      // Send results back to the caller in a normal `Return` message.
+      YOURSELF,
+      // Redirect results locally (`Call.sendResultsTo.yourself`) to be picked up by a subsequent
+      // `Return.takeFromOtherQuestion`.
+    };
+
     RpcCallContext(RpcConnectionState& connectionState, AnswerId answerId,
                    kj::Own<IncomingRpcMessage>&& request,
                    kj::Array<kj::Maybe<kj::Rc<ClientHook>>> capTableArray,
                    const AnyPointer::Reader& params,
-                   bool redirectResults, uint64_t interfaceId, uint16_t methodId,
+                   ParamCapDescriptors paramCapDescriptors,
+                   ResultsDestination resultsDestination,
+                   uint64_t interfaceId, uint16_t methodId,
                    ClientHook::CallHints hints)
         : connectionState(kj::addRef(connectionState)),
           answerId(answerId),
@@ -3161,8 +3199,9 @@ private:
           request(kj::mv(request)),
           paramsCapTable(kj::mv(capTableArray)),
           params(paramsCapTable.imbue(params)),
+          paramCapDescriptors(paramCapDescriptors),
           returnMessage(nullptr),
-          redirectResults(redirectResults) {
+          redirectResults(resultsDestination == ResultsDestination::YOURSELF) {
       connectionState.callWordsInFlight += requestSize;
     }
 
@@ -3251,8 +3290,9 @@ private:
 
         if (response == kj::none) getResults(MessageSize{0, 0});  // force initialization of response
 
+        bool releaseParamCaps = canReleaseParamCaps();
         returnMessage.setAnswerId(answerId);
-        returnMessage.setReleaseParamCaps(false);
+        returnMessage.setReleaseParamCaps(releaseParamCaps);
 
         auto& responseImpl = kj::downcast<RpcServerResponseImpl>(*KJ_ASSERT_NONNULL(response));
         if (!responseImpl.hasCapabilities()) {
@@ -3278,6 +3318,10 @@ private:
           responseSent = false;
           sendErrorReturn(kj::mv(exception));
           return;
+        }
+
+        if (releaseParamCaps) {
+          commitReleaseParamCaps();
         }
 
         if (responseImpl.hasCapabilities()) {
@@ -3364,6 +3408,10 @@ private:
       return params;
     }
     void releaseParams() override {
+      // Intentionally keep `paramsCapTable` alive until `sendReturn()`. LocalClient::call()
+      // invokes releaseParams() before or alongside sendReturn(); keeping paramsCapTable intact
+      // lets sendReturn() observe the ImportClients and release them inline via
+      // Return.releaseParamCaps = true instead of emitting separate Release messages.
       request = kj::none;
     }
     AnyPointer::Builder getResults(kj::Maybe<MessageSize> sizeHint) override {
@@ -3479,6 +3527,7 @@ private:
     kj::Maybe<kj::Own<IncomingRpcMessage>> request;
     ReaderCapabilityTable paramsCapTable;
     AnyPointer::Reader params;
+    ParamCapDescriptors paramCapDescriptors = ParamCapDescriptors::OTHER;
 
     // Response --------------------------------------------
 
@@ -3497,6 +3546,88 @@ private:
     kj::UnwindDetector unwindDetector;
 
     // -----------------------------------------------------
+
+    bool canReleaseParamCaps() const {
+      // Determines whether it is safe to set `Return.releaseParamCaps = true` on a normal
+      // `Return.results` message sent from `sendReturn()`.
+      //
+      // On the peer, `Return.releaseParamCaps = true` releases one export ref for every
+      // `senderHosted`, `senderPromise`, and `thirdPartyHosted` (vine) descriptor in the original
+      // `Call.params.capTable`, and does nothing for `none`, `receiverHosted`, or
+      // `receiverAnswer`. Setting it unconditionally breaks RPC in several ways, each ruled out
+      // below:
+      //
+      // 1. Caller expects a Return (normal non-pipeline-only call):
+      //    `sendReturn()` asserts `!redirectResults && !hints.onlyPromisePipeline`, so the peer
+      //    still has the question entry with `paramExports` intact. By the time `sendReturn()`
+      //    runs, the handler's coroutine/promise frame and attachments have already been destroyed
+      //    (by `ForkHubBase::fire()` / `TransformPromiseNode`), so only capabilities deliberately
+      //    retained past the call remain referenced.
+      //
+      // 2. No `senderPromise` or `thirdPartyHosted` descriptors (`ONLY_SENDER_HOSTED_OR_NONE`):
+      //    - For `senderPromise`, `paramsCapTable` holds a `PromiseClient`, not the underlying
+      //      `ImportClient`. If `Resolve` arrived before `sendReturn()`, `PromiseClient` already
+      //      destroyed the `ImportClient` and sent `Release`; setting `releaseParamCaps = true`
+      //      would double-release the export.
+      //    - For `thirdPartyHosted`, `paramsCapTable` holds a `DeferredThirdPartyClient`. Once
+      //      `Accept` completes, its vine `ImportClient` is destroyed and already sent `Release`
+      //      (double-release); if `Accept` is still in flight, releasing the vine early would tear
+      //      down the introducer's `Provide`.
+      //    - `receiverHosted` and `receiverAnswer` are also excluded here so every non-null slot
+      //      in `paramsCapTable` is guaranteed to be an `ImportClient` from
+      //      `import(id, /*isPromise=*/false, fd)`. Because `releaseParams()` keeps
+      //      `paramsCapTable` alive until `sendReturn()`, none of these `ImportClient`s can have
+      //      been destroyed or sent `Release` yet.
+      //
+      // 3. Every `ImportClient` satisfies `!isShared() && remoteRefcount == 1`:
+      //    - `!isShared()` (local refcount == 1) proves `paramsCapTable` is the sole owner of this
+      //      `ImportClient`. This rules out:
+      //        (a) capabilities retained by the server (e.g. callbacks, `startRequest()`,
+      //            `startWebSocket()`, membranes, or re-exports),
+      //        (b) capabilities echoed back in `Return.results` (since `RpcServerResponseImpl`'s
+      //            `capTable` holds a strong ref during `sendReturn()`), and
+      //        (c) duplicate `senderHosted` entries referencing the same `ImportId` within this
+      //            call (which would hold >= 2 refs in `paramsCapTable`).
+      //    - `remoteRefcount == 1` proves that releasing 1 ref via `Return.releaseParamCaps`
+      //      accounts for the entire remote refcount, so destroying the `ImportClient` in
+      //      `commitReleaseParamCaps()` sends no separate `Release` message and leaves no
+      //      unaccounted remote refs.
+      //
+      // 4. Atomicity and synchronous `imports` cleanup (enforced by `sendReturn()`):
+      //    This check mutates nothing. `commitReleaseParamCaps()` runs only after
+      //    `responseImpl.send()` succeeds (so a failed send falling back to `sendErrorReturn()`
+      //    does not leak exports), zeroes `remoteRefcount`, and immediately clears `paramsCapTable`
+      //    so each `ImportClient` is destroyed and erased from `imports` before `messageLoop()`
+      //    can read a subsequent message reusing that `ImportId` — even when
+      //    `PostReturnRpcPipeline` keeps this `RpcCallContext` alive until `Finish`.
+      if (paramCapDescriptors != ParamCapDescriptors::ONLY_SENDER_HOSTED_OR_NONE) return false;
+      bool hasAny = false;
+      for (auto& slot: paramsCapTable.getTable()) {
+        KJ_IF_SOME(cap, slot) {
+          if (!kj::downcast<const ImportClient>(*cap).canReleaseInReturn()) {
+            return false;
+          }
+          hasAny = true;
+        }
+      }
+      return hasAny;
+    }
+
+    void commitReleaseParamCaps() {
+      // Complete the inline param-cap release after `Return` with `releaseParamCaps = true` has
+      // been sent. Zeroes each ImportClient's remoteRefcount and clears every slot in
+      // `paramsCapTable` immediately so the ImportClients are destroyed (erasing their `imports`
+      // table entries without sending `Release` messages) even if `PostReturnRpcPipeline` keeps
+      // this RpcCallContext alive until `Finish`.
+      request = kj::none;
+      params = AnyPointer::Reader();
+      for (auto& slot: paramsCapTable.getTable()) {
+        KJ_IF_SOME(cap, slot) {
+          kj::downcast<ImportClient>(*cap).releaseInReturn();
+          slot = kj::none;
+        }
+      }
+    }
 
     bool isFirstResponder() {
       if (responseSent) {
@@ -3867,20 +3998,32 @@ private:
   void handleCall(kj::Own<IncomingRpcMessage>&& message, const rpc::Call::Reader& call) {
     kj::Rc<ClientHook> capability = getMessageTarget(call.getTarget());
 
-    bool redirectResults;
+    RpcCallContext::ResultsDestination resultsDestination;
     switch (call.getSendResultsTo().which()) {
       case rpc::Call::SendResultsTo::CALLER:
-        redirectResults = false;
+        resultsDestination = RpcCallContext::ResultsDestination::CALLER;
         break;
       case rpc::Call::SendResultsTo::YOURSELF:
-        redirectResults = true;
+        resultsDestination = RpcCallContext::ResultsDestination::YOURSELF;
         break;
       default:
         KJ_FAIL_REQUIRE("Unsupported `Call.sendResultsTo`.");
     }
 
     auto payload = call.getParams();
-    auto capTableArray = receiveCaps(payload.getCapTable(), message->getAttachedFds());
+    auto capDescriptors = payload.getCapTable();
+    auto paramCapDescriptors = capDescriptors.size() > 0
+        ? RpcCallContext::ParamCapDescriptors::ONLY_SENDER_HOSTED_OR_NONE
+        : RpcCallContext::ParamCapDescriptors::OTHER;
+    for (auto cap: capDescriptors) {
+      auto which = cap.which();
+      if (which != rpc::CapDescriptor::SENDER_HOSTED &&
+          which != rpc::CapDescriptor::NONE) {
+        paramCapDescriptors = RpcCallContext::ParamCapDescriptors::OTHER;
+        break;
+      }
+    }
+    auto capTableArray = receiveCaps(capDescriptors, message->getAttachedFds());
 
     AnswerId answerId = call.getQuestionId();
 
@@ -3888,11 +4031,14 @@ private:
 
     // Don't honor onlyPromisePipeline if results are redirected, because this situation isn't
     // useful in practice and would be complicated to handle "correctly".
-    if (redirectResults) hints.onlyPromisePipeline = false;
+    if (resultsDestination == RpcCallContext::ResultsDestination::YOURSELF) {
+      hints.onlyPromisePipeline = false;
+    }
 
     auto context = kj::rc<RpcCallContext>(
         *this, answerId, kj::mv(message), kj::mv(capTableArray), payload.getContent(),
-        redirectResults, call.getInterfaceId(), call.getMethodId(), hints);
+        paramCapDescriptors, resultsDestination,
+        call.getInterfaceId(), call.getMethodId(), hints);
 
     // No more using `call` after this point, as it now belongs to the context.
 
@@ -3914,7 +4060,7 @@ private:
 
       answer.pipeline = kj::mv(promiseAndPipeline.pipeline);
 
-      if (redirectResults) {
+      if (resultsDestination == RpcCallContext::ResultsDestination::YOURSELF) {
         answer.task = promiseAndPipeline.promise.then(
             [context=kj::mv(context)]() mutable {
               return context->consumeRedirectedResponse();
